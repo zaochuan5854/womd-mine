@@ -21,6 +21,7 @@
 | 評価 | `$WOMOMINE_DATA/eval/<評価名>/` |
 
 - `data/` はGitに入れない。WOMD由来のデータや画像もコミットしない。
+- キャッシュは1シーン平均約30 KB（実測）。全データでも約10 GBの見込みで、すべてローカルに置ける。
 - ローカルの空きは約63 GB。`$WOMOMINE_DATA` の合計は40 GB以下とし、常に15 GB以上の空きを残す。
 - NASは約8.5 MB/sと遅い。同じシャードを何度も読まず、同時読み込みは2本までにする。
 
@@ -130,6 +131,56 @@ class Conflict:
     pet: float | None                 # 秒。先に通った側の退出から後の側の進入まで
     first: Literal["subject", "opponent"] | None
 ```
+
+### T2: レーンの公開インターフェース（`lanes.py`）
+
+```python
+class TurnType(StrEnum): STRAIGHT; LEFT; RIGHT; UTURN
+
+@dataclass
+class CandidatePath:
+    points: np.ndarray        # (P,2)。現在位置から前方への折れ線
+    lane_ids: list[int]       # 通るレーン。レーン外の直進延長なら空
+    source: Literal["observed", "lane", "straight"]
+
+class LaneGraph:
+    def turn_type(self, lane_id: int) -> TurnType          # レーン形状の累積の向き変化から
+    def is_intersection_lane(self, lane_id: int) -> bool   # 他レーンと交差する接続レーン
+    def intersection_of(self, lane_id: int) -> int | None  # 交差点の番号（接続レーンの集まり）
+    def approach_exits(self, lane_id: int) -> set[TurnType] # その進入レーンから出られる向き
+    def is_dedicated_left(self, lane_id: int) -> bool      # 出口がLEFT（とUTURN）だけの進入レーン
+    def merge_points(self) -> list[MergePoint]             # B2の候補。交差点内は除く
+    def project(self, lane_id: int, xy) -> tuple[float, float]           # (s, d)
+    def point_at(self, lane_id: int, s: float) -> tuple[np.ndarray, float] # (xy, heading)
+
+def future_paths(scenario, graph, track: LaneTrack, agent: int, t: int,
+                 horizon_m: float = 60.0) -> list[CandidatePath]
+    # 観測の残りがあればそれを先頭に使い、足りない分をレーン接続で延長する。分岐ごとに1本
+```
+
+### T3: 競合・行動の公開インターフェース
+
+```python
+PathProvider = Callable[[int, int], list[CandidatePath]]   # (agent, t) -> 経路。T2に依存せず差し替え可能
+
+def find_conflicts(scenario, subject: int, paths: PathProvider | None = None,
+                   config=ConflictConfig()) -> list[Conflict]  # paths=None なら実現した競合だけ
+
+def slow_intervals(...), decel_intervals(...)               # 低速・停止、減速の区間
+def free_flow_arrival(scenario, agent, t_start, path, distance, speed_limit) -> float | None
+def yield_evidence(scenario, conflict, ...) -> Literal["strong", "weak", "none"]
+def required_decel(speed, distance, arrival_time) -> float
+def explained_by_leader(scenario, agent, interval, ...) -> bool  # 同一経路の前車による減速か
+```
+
+### T5: イベント・実行基盤
+
+- `events.Event` は仕様書 第7章の項目をすべて持つ。計算できない値は `None`。
+- `context.ScenarioContext` は次の節のとおり。他モジュールは呼ばれた時に読み込み、未実装でも単体試験できるようにする。
+- `signals.SignalView` は、レーンと時刻から `(SignalState, "recorded" | "imputed" | None)` を返す。記録が `UNKNOWN` か無い場合だけ補正データを使う。
+- 補正データは展開すると約29 GBになるので、**ZIPのまま必要な1ファイルだけを読む**。読んだ結果は `$WOMOMINE_DATA/signals/cache/<split>/` に圧縮保存する。
+
+### ScenarioContext
 
 `ScenarioContext` はシーンと、レーン割り当て・競合の計算結果を遅延計算して保持し、検出器どうしで共有する。
 
