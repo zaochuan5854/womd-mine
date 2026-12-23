@@ -44,6 +44,7 @@ class ScenarioContext:
         self._lane_tracks: dict[int, Any] = {}
         self._lane_tracks_all: dict[int, Any] | None = None
         self._conflicts: dict[int, list[Any]] = {}
+        self._future_paths: dict[tuple[int, int], list[Any]] = {}
         self._subjects: list[int] | None = None
 
     # -- trajectory interpolation -----------------------------------------
@@ -94,7 +95,7 @@ class ScenarioContext:
         else:
             from womomine import lanes  # lazy: other work stream
 
-            track = lanes.match_lanes(self.scenario, idx)
+            track = lanes.match_lanes(self.scenario, idx, graph=self.lane_graph)
         self._lane_tracks[idx] = track
         return track
 
@@ -112,6 +113,20 @@ class ScenarioContext:
                 i: self.lane_track(i) for i in range(n)
             }
         return self._lane_tracks_all
+
+    def future_paths(self, agent_index: int, t: int) -> list[Any]:
+        """Lane-based candidate paths of an agent from step ``t`` (cached).
+
+        This is the default ``PathProvider`` for potential conflicts.
+        """
+        key = (int(agent_index), int(t))
+        if key not in self._future_paths:
+            from womomine import lanes
+
+            self._future_paths[key] = lanes.future_paths(
+                self.scenario, self.lane_graph, self.lane_track(key[0]), key[0], key[1]
+            )
+        return self._future_paths[key]
 
     # -- conflicts ---------------------------------------------------------
 
@@ -134,6 +149,12 @@ class ScenarioContext:
             from womomine import conflict  # lazy: other work stream
 
             fn = conflict.find_conflicts
+        if paths is None and self._find_conflicts_fn is None:
+            paths = self.future_paths
+            if config is None:
+                result = fn(self.scenario, idx, paths=paths)
+                self._conflicts[idx] = result
+                return result
         if paths is None and config is None:
             result = fn(self.scenario, idx)
             self._conflicts[idx] = result

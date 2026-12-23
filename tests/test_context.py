@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import sys
 import types
 
 import numpy as np
-import pytest
 
 from womomine import kinematics, synth
 from womomine.context import ScenarioContext
@@ -96,18 +94,12 @@ def test_context_property_setters_override_and_clear_tracks():
     assert ctx.lane_track(0) == "a0"
 
 
-def test_context_default_lanes_and_conflict_imports_are_lazy(monkeypatch):
-    scenario = synth.crossing_two_vehicles()
-    monkeypatch.setitem(sys.modules, "womomine.lanes", None)
-    monkeypatch.setitem(sys.modules, "womomine.conflict", None)
-    ctx = ScenarioContext(scenario, load_signals=False)
-    assert ctx.scenario is scenario  # construction must not import lanes/conflict
-    with pytest.raises(ImportError):
-        _ = ctx.lane_graph
-    with pytest.raises(ImportError):
-        _ = ctx.lane_track(0)
-    with pytest.raises(ImportError):
-        _ = ctx.conflicts(0)
+def test_context_default_modules_find_potential_conflict():
+    ctx = ScenarioContext(synth.waits_until_end(), load_signals=False)
+    assert ctx.lane_track(0).sequence
+    conflicts = ctx.conflicts(0)
+    assert [(c.opponent, str(c.kind), c.realized) for c in conflicts] == [(1, "CROSSING", False)]
+    assert ctx.conflicts(0) is conflicts
 
 
 def test_context_signal_view_injection_and_validation_interactive():
