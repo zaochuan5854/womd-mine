@@ -1223,9 +1223,10 @@ def _classify_same_direction_lanes(
             shorter = chain_s if len(chain_s) < len(chain_o) else chain_o
             junction_lane = shorter[0]
             if _lane_pred_count(lane_map, junction_lane) > 1:
-                # The shorter side started downstream of a merge junction; its
-                # own upstream branch was not observed.
-                return ConflictKind.MERGING, False
+                # The shorter side started downstream of a merge junction, so its
+                # upstream branch was not observed. Any merge happened before the
+                # observation; what is visible is one vehicle behind the other.
+                return ConflictKind.FOLLOWING, False
         return ConflictKind.FOLLOWING, True
     # Different upstream branches joined at the shared lane: merging.
     return ConflictKind.MERGING, True
