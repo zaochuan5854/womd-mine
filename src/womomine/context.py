@@ -149,21 +149,46 @@ class ScenarioContext:
             from womomine import conflict  # lazy: other work stream
 
             fn = conflict.find_conflicts
+        default_call = paths is None and config is None
         if paths is None and self._find_conflicts_fn is None:
             paths = self.future_paths
-            if config is None:
-                result = fn(self.scenario, idx, paths=paths)
-                self._conflicts[idx] = result
-                return result
         if paths is None and config is None:
-            result = fn(self.scenario, idx)
-            self._conflicts[idx] = result
+            result = fn(
+                self.scenario,
+                idx,
+                lane_tracks=self.lane_track,
+                graph=self.lane_graph,
+            )
+            if default_call:
+                self._conflicts[idx] = result
             return result
         if paths is None:
-            return fn(self.scenario, idx, config=config)
+            return fn(
+                self.scenario,
+                idx,
+                config=config,
+                lane_tracks=self.lane_track,
+                graph=self.lane_graph,
+            )
         if config is None:
-            return fn(self.scenario, idx, paths=paths)
-        return fn(self.scenario, idx, paths=paths, config=config)
+            result = fn(
+                self.scenario,
+                idx,
+                paths=paths,
+                lane_tracks=self.lane_track,
+                graph=self.lane_graph,
+            )
+            if default_call:
+                self._conflicts[idx] = result
+            return result
+        return fn(
+            self.scenario,
+            idx,
+            paths=paths,
+            config=config,
+            lane_tracks=self.lane_track,
+            graph=self.lane_graph,
+        )
 
     def find_conflicts(
         self,

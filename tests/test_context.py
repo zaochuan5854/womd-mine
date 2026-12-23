@@ -65,7 +65,10 @@ def test_context_lazy_caching_and_injection():
     assert calls["match"] == 2
     # Conflicts cached for default calls; explicit kwargs bypass the cache.
     c1 = ctx.conflicts(0)
-    assert c1 == [{"subject": 0, "kwargs": {}}]
+    assert len(c1) == 1 and c1[0]["subject"] == 0
+    kw = c1[0]["kwargs"]
+    assert kw["lane_tracks"] == ctx.lane_track and kw["graph"] is fake_graph
+    assert "paths" not in kw and "config" not in kw
     assert ctx.conflicts(0) is c1
     assert ctx.find_conflicts(0) is c1
     assert calls["conflict"] == 1
