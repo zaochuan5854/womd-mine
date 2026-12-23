@@ -75,6 +75,25 @@ class IntentSource(StrEnum):
     INFERRED = "inferred"
 
 
+class Evidence(StrEnum):
+    """Why this opponent counts as a decision (spec 3.3), attributed per opponent."""
+
+    SUBJECT_STOPPED = "subject_stopped"
+    SUBJECT_DECEL = "subject_decel"
+    OPPONENT_STOPPED = "opponent_stopped"
+    OPPONENT_DECEL = "opponent_decel"
+    SHORT_PET = "short_pet"
+    ABORTED = "aborted"
+
+
+class ConflictLocation(StrEnum):
+    """Where a turning subject's path meets a pedestrian or cyclist (A3)."""
+
+    ENTRY_CROSSWALK = "entry_crosswalk"
+    EXIT_CROSSWALK = "exit_crosswalk"
+    ROADWAY = "roadway"
+
+
 TYPE_PRIORITY: tuple[EventType, ...] = (
     EventType.C3,
     EventType.A1,
@@ -205,6 +224,12 @@ def _coerce_signal_state(value, name: str = "signal_state") -> int | None:
 # Opponent
 
 
+def _ordered_evidence(values: Iterable[Evidence | str]) -> list[Evidence]:
+    """Validate, remove duplicates, and return evidence in definition order."""
+    found = {_coerce_enum(Evidence, v, "opponent.evidence") for v in values}
+    return [e for e in Evidence if e in found]
+
+
 @dataclass
 class Opponent:
     id: int
@@ -213,6 +238,8 @@ class Opponent:
     pet: float | None = None
     min_ttc: float | None = None
     max_decel: float | None = None
+    evidence: list[Evidence] = field(default_factory=list)
+    location: ConflictLocation | None = None
 
     def __post_init__(self) -> None:
         self.id = _check_int(self.id, "opponent.id")
@@ -224,6 +251,10 @@ class Opponent:
         self.pet = _check_float(self.pet, "opponent.pet", nonnegative=True)
         self.min_ttc = _check_float(self.min_ttc, "opponent.min_ttc", nonnegative=True)
         self.max_decel = _check_float(self.max_decel, "opponent.max_decel")
+        self.evidence = _ordered_evidence(self.evidence)
+        self.location = _coerce_enum(
+            ConflictLocation, self.location, "opponent.location", allow_none=True
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -233,6 +264,8 @@ class Opponent:
             "pet": self.pet,
             "min_ttc": self.min_ttc,
             "max_decel": self.max_decel,
+            "evidence": [str(e.value) for e in self.evidence],
+            "location": None if self.location is None else str(self.location.value),
         }
 
     @classmethod
@@ -244,6 +277,8 @@ class Opponent:
             pet=data.get("pet"),
             min_ttc=data.get("min_ttc"),
             max_decel=data.get("max_decel"),
+            evidence=data.get("evidence") or [],
+            location=data.get("location"),
         )
 
 
@@ -760,6 +795,9 @@ def _merge_opponents(existing: dict[int, Opponent], incoming: Opponent) -> None:
     elif incoming.min_ttc is not None:
         current.min_ttc = min(current.min_ttc, incoming.min_ttc)
     current.max_decel = _merge_decel(current.max_decel, incoming.max_decel)
+    current.evidence = _ordered_evidence([*current.evidence, *incoming.evidence])
+    if current.location is None:
+        current.location = incoming.location
 
 
 def _merge_non_none(first, second, *, combine="first"):

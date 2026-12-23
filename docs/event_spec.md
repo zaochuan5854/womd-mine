@@ -1,6 +1,6 @@
 # WOMD 高度判断シーン検出 仕様書
 
-版: 1.2（2026-12-24）
+版: 1.3（2026-12-24）
 用途: 非商用
 対象データ: Waymo Open Motion Dataset v1.3.1（`/mnt/nas_ro`、読み取り専用）
 
@@ -136,7 +136,7 @@ WOMDの信号状態は欠けが多いため、記録と軌跡の両方から `si
 |---|---|---|
 | A1 | 対向車ありの左折 | 主体が左折する、または左折専用レーンで待っている。`signal_control` が `permissive`、`uncontrolled`、`ambiguous` のどれか（3.6）。相手は対向の直進車または右折車 |
 | A2 | 右折時の合流判断 | 主体が右折する。`signal_control` が `red`、`uncontrolled`、`ambiguous` のどれか。相手は右折先のレーンへ向かう車両 |
-| A3 | 右左折時の横断者対応 | 主体が右左折する。相手は右左折先の横断歩道上、またはそこへ向かう歩行者・自転車。信号の状態は問わない |
+| A3 | 右左折時の横断者対応 | 主体が右左折する。相手は、停止線から曲がった先の横断歩道までの間で主体の経路を横切る、または横切ろうとする歩行者・自転車。信号の状態は問わない。場所を `location` に記録する: `exit_crosswalk`（曲がった先の横断歩道）、`entry_crosswalk`（曲がる前の横断歩道。主体の信号が赤の間の待ちは除く）、`roadway`（右折車の右側を直進する自転車など、横断歩道の外） |
 | A4 | 一時停止交差点の順番判断 | 主体と相手の両方のレーンに一時停止標識がある。両者の停止線への到着差が3秒以内 |
 | A5 | 無信号での横断・進入 | 信号がなく、A1・A2・A4に当たらない。相手は交差する道路の車両 |
 
@@ -194,12 +194,14 @@ D1は単独のイベントではなく、A〜Cに付けるタグである。A〜
 |---|---|
 | 識別 | `event_id`, `interaction_id`, `split`, `shard`, `scenario_id`, `type`, `also_matches` |
 | 主体 | `subject_id`, `is_sdc`, `is_ttp` |
-| 相手 | `opponents[]`: `id`, `object_type`, `passed_before_subject`, `pet`, `min_ttc`, `max_decel` |
+| 相手 | `opponents[]`: `id`, `object_type`, `passed_before_subject`, `pet`, `min_ttc`, `max_decel`, `evidence`, `location` |
 | 時刻 | `t_start`, `t_decision`, `t_conflict`, `t_end`（ステップ番号） |
 | 結果 | `outcome`, `yield_evidence` |
 | 難しさ | `min_pet`, `min_ttc`, `subject_max_decel`, `required_decel`, `wait_time`, `rejected_gaps`, `accepted_gap`, `num_opponents`, `occluded` |
 | 状況 | `signal_state`, `signal_control`, `signal_source`, `intent_source`, `d1_tag` |
 | 品質 | `left_censored`, `right_censored` |
+
+`evidence` は、その相手について成り立った3.3の証拠をすべて並べる（`subject_stopped`、`subject_decel`、`opponent_stopped`、`opponent_decel`、`short_pet`、`aborted`）。`short_pet` だけのイベントは影響の証拠が弱いので、評価で別に集計する。`location` はA3だけで使う。
 
 `accepted_gap` は、主体が競合領域に入る直前に通った相手と、次に来る相手との到着時刻の差とする。次の相手がいなければ `null` とし、直前の相手が通ってからの経過時間を入れない。
 
@@ -235,6 +237,7 @@ D1は単独のイベントではなく、A〜Cに付けるタグである。A〜
 
 ## 10. 変更履歴
 
+- **1.3**: A3の相手を、曲がる前の横断歩道と、右折時に直進する自転車にも広げた。初回確認の12件のうち2件が、明らかに譲っているのに旧定義では対象外だったため。相手ごとの `evidence` と `location` を追加。
 - **1.2**: A1の初回確認で、影響のない対向右折車を相手とする誤検出が多かったため、競合としない条件と、証拠を相手ごとに確認する規則を追加。対向が赤の左折を `protected` と明記し、`accepted_gap` を定義。
 - **1.1**: 信号の制御区分、`yield_evidence`、`intent_source`、`required_decel` を追加。適合率の条件を50件・80%から100件・85%へ引き上げ、再現率の目標と、独立した判定手順を追加。用途を非商用と確定。
 - **1.0**: 初版。

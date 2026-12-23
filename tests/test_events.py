@@ -401,3 +401,31 @@ def test_types_compete_for_overlapping_region_and_mutual_events_are_linked():
     assert [(e.subject_id, e.type) for e in out] == [(1, "A1"), (2, "A5")]
     assert "A5" in out[0].also_matches
     assert out[0].interaction_id == out[1].interaction_id
+
+
+def test_opponent_evidence_and_location_round_trip_and_merge():
+    a = Opponent(id=3, evidence=["short_pet", "subject_stopped", "short_pet"])
+    assert a.to_dict()["evidence"] == ["subject_stopped", "short_pet"]
+    assert Opponent.from_dict(a.to_dict()) == a
+    with pytest.raises(ValueError):
+        Opponent(id=3, evidence=["unknown"])
+
+    base = dict(scenario_id="s", type="A3", subject_id=1, region=(0.0, 0.0))
+    merged = deduplicate_events(
+        [
+            Event(opponents=[a], **base),
+            Event(
+                opponents=[Opponent(id=3, evidence=["opponent_decel"], location="exit_crosswalk")],
+                **base,
+            ),
+        ]
+    )
+    assert len(merged) == 1
+    opp = merged[0].opponents[0].to_dict()
+    assert opp["evidence"] == ["subject_stopped", "opponent_decel", "short_pet"]
+    assert opp["location"] == "exit_crosswalk"
+
+
+def test_opponent_from_older_record_without_evidence():
+    opp = Opponent.from_dict({"id": 5})
+    assert opp.evidence == [] and opp.location is None
