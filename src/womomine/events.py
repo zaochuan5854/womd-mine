@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from shapely.geometry import MultiPoint
 
 from womomine.signals import SignalControl, SignalSource
 from womomine.types import AgentType, SignalState
@@ -850,8 +851,118 @@ def _merge_event_group(events: list[Event], region: Any) -> Event:
     return merged
 
 
-def deduplicate_events(events: Iterable[Event]) -> list[Event]:
-    """Apply chapter 5 duplicate consolidation to a list of events."""
+@dataclass(frozen=True)
+class RegionMatchConfig:
+    """When two conflict regions count as the same place (event_spec chapter 5).
+
+    Regions differ slightly for every opponent, so equality is by overlap.
+    """
+
+    min_overlap_ratio: float = 0.3  # intersection area / smaller area
+    max_centroid_distance_m: float = 3.0  # about one lane width
+
+
+REGION_MATCH = RegionMatchConfig()
+
+
+def _region_polygon(region: Any) -> Any:
+    if region is None or isinstance(region, str | bytes):
+        return None
+    try:
+        arr = np.asarray(region, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) == 0 or not np.isfinite(arr).all():
+        return None
+    return MultiPoint(arr).convex_hull
+
+
+def _same_region(a: Any, b: Any, config: RegionMatchConfig) -> bool:
+    if a.centroid.distance(b.centroid) <= config.max_centroid_distance_m:
+        return True
+    smaller = min(a.area, b.area)
+    return smaller > 0 and a.intersection(b).area / smaller >= config.min_overlap_ratio
+
+
+def deduplicate_events(
+    events: Iterable[Event], config: RegionMatchConfig = REGION_MATCH
+) -> list[Event]:
+    """Apply chapter 5 consolidation, treating overlapping regions as one place.
+
+    Regions of the same subject are grouped by overlap (transitively). Events
+    without a region only match other events without one.
+    """
+    source = list(events)
+    clusters: dict[tuple, list[tuple[str, Any, list[Any]]]] = {}
+    originals: dict[str, Any] = {}
+    labelled: list[Event] = []
+    for ev in source:
+        polygon = _region_polygon(ev.region)
+        if polygon is None:
+            labelled.append(ev)
+            continue
+        key = (ev.split, ev.shard, ev.scenario_id, ev.subject_id)
+        groups = clusters.setdefault(key, [])
+        hits = [g for g in groups if any(_same_region(polygon, q, config) for q in g[2])]
+        if hits:
+            label, _, members = hits[0]
+            members.append(polygon)
+            for other in hits[1:]:  # this region bridges formerly separate groups
+                members.extend(other[2])
+                groups.remove(other)
+                labelled = [
+                    replace(e, region=label)
+                    if isinstance(e.region, str) and e.region == other[0]
+                    else e
+                    for e in labelled
+                ]
+        else:
+            label = f"region:{len(originals)}"
+            originals[label] = ev.region
+            groups.append((label, ev.region, [polygon]))
+        labelled.append(replace(ev, region=label))
+    result = _deduplicate_labelled(labelled)
+    return link_interactions(
+        replace(ev, region=originals[ev.region])
+        if isinstance(ev.region, str) and ev.region in originals
+        else ev
+        for ev in result
+    )
+
+
+def link_interactions(events: Iterable[Event]) -> list[Event]:
+    """Give mutual events (each subject is the other's opponent) one interaction_id."""
+    out = list(events)
+    parent = list(range(len(out)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            i = parent[i]
+        return i
+
+    for i, a in enumerate(out):
+        for j in range(i):
+            b = out[j]
+            if (
+                a.scenario_id == b.scenario_id
+                and a.subject_id in {o.id for o in b.opponents}
+                and b.subject_id in {o.id for o in a.opponents}
+            ):
+                parent[find(i)] = find(j)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(out)):
+        groups.setdefault(find(i), []).append(i)
+    for members in groups.values():
+        if len(members) > 1:
+            subjects = {out[i].subject_id for i in members}
+            shared = _compute_interaction_id(out[members[0]].scenario_id, min(subjects), subjects)
+            for i in members:
+                out[i] = replace(out[i], interaction_id=shared)
+    return out
+
+
+def _deduplicate_labelled(events: Iterable[Event]) -> list[Event]:
+    """Consolidate events whose equal ``region`` values mean the same place."""
     events_list = [ev for ev in events]
     if not events_list:
         return []

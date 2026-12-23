@@ -890,6 +890,7 @@ def classify_signal_control(
     waited_beyond_stop_line: bool = False,
     accepted_oncoming_gap: bool = False,
     other_lane_has_signal: bool = False,
+    opposing_through_go: bool | None = None,
 ) -> SignalClassification:
     """Classify signal control and evidence source per event_spec 3.6.
 
@@ -920,6 +921,12 @@ def classify_signal_control(
         Subject turned left through a gap in oncoming straight traffic.
     other_lane_has_signal:
         Another lane at the intersection has a signal record or state.
+    opposing_through_go:
+        Whether the opposing through movement is green at the decision step
+        (``None`` when unknown). Only used for left turns with an *imputed*
+        green: the imputed data agrees with recorded colors (~89 %) but does not
+        reproduce arrow versus round signals, so an imputed green alone cannot
+        separate protected from permissive turns.
 
     Yellow states inherit the closest previous known non-yellow state, or the
     next one when yellow starts the series. When a range contains a change
@@ -978,6 +985,18 @@ def classify_signal_control(
                 SignalControl.AMBIGUOUS, source, SignalState.UNKNOWN
             )
         state_enum = SignalState(state_value)
+        if (
+            is_left_turn
+            and source is SignalSource.IMPUTED
+            and state_value in (_ARROW_GO, _GO)
+        ):
+            if opposing_through_go is True or accepted_oncoming_gap or waited_beyond_stop_line:
+                control = SignalControl.PERMISSIVE
+            elif opposing_through_go is False:
+                control = SignalControl.PROTECTED
+            else:
+                control = SignalControl.AMBIGUOUS
+            return SignalClassification(control, source, state_enum)
         if state_value == _ARROW_GO:
             return SignalClassification(SignalControl.PROTECTED, source, state_enum)
         if state_value == _GO:

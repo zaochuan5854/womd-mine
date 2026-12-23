@@ -325,3 +325,23 @@ def test_real_training_00000_signal_cache_if_present():
     state, source = view.get(next(iter(view.recorded_lanes), -1), 0)
     assert isinstance(state, SignalState)
     assert source in (SignalSource.RECORDED, SignalSource.IMPUTED, None)
+
+
+def test_imputed_green_left_turn_needs_opposing_evidence():
+    from womomine.signals import classify_signal_control
+
+    for green in (3, 6):  # ARROW_GO and GO are not distinguishable when imputed
+        states = [green] * 91
+        imputed = ["imputed"] * 91
+
+        def control(states=states, imputed=imputed, **kwargs):
+            return classify_signal_control(
+                states, sources=imputed, is_left_turn=True, **kwargs
+            ).control
+
+        assert control() == "ambiguous"
+        assert control(opposing_through_go=True) == "permissive"
+        assert control(opposing_through_go=False) == "protected"
+        assert control(waited_beyond_stop_line=True) == "permissive"
+    recorded = classify_signal_control([3] * 91, is_left_turn=True, opposing_through_go=True)
+    assert recorded.control == "protected"

@@ -344,3 +344,60 @@ def test_dedup_merges_prepopulated_also_matches():
     assert len(out) == 1
     assert out[0].type == EventType.C3
     assert out[0].also_matches == [EventType.A1, EventType.B1]
+
+
+def _region_event(subject, opponent, region, type_="A1"):
+    from womomine.events import Event, Opponent
+
+    return Event(
+        split="training",
+        scenario_id="s",
+        type=type_,
+        subject_id=subject,
+        opponents=[Opponent(id=opponent, object_type="vehicle")],
+        region=region,
+    )
+
+
+def _square(x, y, half=1.5):
+    return [[x - half, y - half], [x + half, y - half], [x + half, y + half], [x - half, y + half]]
+
+
+def test_nearby_regions_merge_but_distant_ones_do_not():
+    from womomine.events import deduplicate_events
+
+    near = [_region_event(1, 2, _square(0, 0)), _region_event(1, 3, _square(1.0, 0.5))]
+    merged = deduplicate_events(near)
+    assert len(merged) == 1
+    assert [o.id for o in merged[0].opponents] == [2, 3]
+    assert not isinstance(merged[0].region, str)
+    far = [_region_event(1, 2, _square(0, 0)), _region_event(1, 3, _square(20, 0))]
+    assert len(deduplicate_events(far)) == 2
+
+
+def test_region_bridging_two_groups_merges_all():
+    from womomine.events import deduplicate_events
+
+    events = [
+        _region_event(1, 2, _square(0, 0)),
+        _region_event(1, 3, _square(5, 0)),
+        _region_event(1, 4, _square(2.5, 0)),
+    ]
+    merged = deduplicate_events(events)
+    assert len(merged) == 1
+    assert [o.id for o in merged[0].opponents] == [2, 3, 4]
+
+
+def test_types_compete_for_overlapping_region_and_mutual_events_are_linked():
+    from womomine.events import deduplicate_events
+
+    events = [
+        _region_event(1, 2, _square(0, 0), "A5"),
+        _region_event(1, 2, _square(0.4, 0), "A1"),
+        _region_event(1, 7, _square(0.2, 0), "A1"),
+        _region_event(2, 1, _square(0, 0), "A5"),
+    ]
+    out = deduplicate_events(events)
+    assert [(e.subject_id, e.type) for e in out] == [(1, "A1"), (2, "A5")]
+    assert "A5" in out[0].also_matches
+    assert out[0].interaction_id == out[1].interaction_id
