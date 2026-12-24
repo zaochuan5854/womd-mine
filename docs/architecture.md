@@ -107,8 +107,10 @@ class Scenario:
 | `viz` | `render_case(scenario, subject, opponents, ...) -> Path`、`describe_case(...) -> str` | T4 |
 | `signals` | `classify_signal_control(...)`、補正データの読み込み | T5 |
 | `detectors.<id>` | `detect(ctx: ScenarioContext) -> list[Event]` | イベントごと |
-| `events` | `Event`、重複整理、JSON Lines入出力 | T5 |
+| `events` | `Event`、重複整理、JSON Lines入出力（`score` を含む） | T5 |
+| `evidence.score` | `score_opponent(...)`、`score_parts(...)`、`ScoreConfig` | T5 |
 | `run` | 並列実行のコマンド | T5 |
+| `rank` | 保存済み run を `score` で並べるコマンド | T5 |
 
 ```python
 @dataclass
@@ -269,6 +271,8 @@ def explained_by_leader(scenario, agent, interval, ...) -> bool  # 同一経路�
 | `assess.py` | `agent_motion`、`pair_timing`、相手ごとの前車マスク、`rules` を順に呼び、`OpponentAssessment` にまとめる。判定の規則を持たない |
 | `summary.py` | 証拠のある相手だけを残してイベントの値にまとめる |
 
+`evidence/score.py` は相手1者の確からしさ（0〜1）を設計11.9の式で計算する。シーンや軌跡は読まず、`OpponentAssessment`、`EvidenceConfig`、主体の `IntentSource` だけを受け取る。`h` は証拠のしきい値、`L` は PET の上限を `EvidenceConfig` から取り、式固有の定数は `ScoreConfig` にまとめる。`score_parts` は主体・相手の反応、PET、中断、`M`（進路の確かさ）の部分値も返す。検出器は点数を知らず、`encounter.build_event` が `Opponent.score` に入れ、`Event.score` は相手の最大値として導く読み取り専用の値になる。`evidence_near_misses` は、緩めて成立した評価から**緩める前の設定**で点数を付け、`condition_near_miss` の点数は `None` とする。
+
 `assess_opponent` の流れは、主体・相手の `agent_motion` をそれぞれ取得し、領域に対する
 `pair_timing` を作り、前車マスクを組んで `rules` の各関数を呼び、`Finding` を
 `OpponentAssessment` に記録して証拠・棄却・難しさの値を組み立てる。別の相手を待って
@@ -357,6 +361,8 @@ summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
 ### T5: イベント・実行基盤
 
 - `events.Event` は仕様書 第7章の項目をすべて持つ。計算できない値は `None`。
+- `score` は相手・イベント・near-miss の JSON に小数4桁で丸めて出し、`Event.score` は相手の `score` の最大値から導く。`event_id` は `score` を除いてハッシュするので、点数導入前と同じイベントは同じ ID のまま。`from_dict` は点数付きの行も、`score` のない古い行も読める。重複統合で同じ相手がまとまるときは大きい方の `score` を残す。
+- `python -m womomine.rank --name <run> --split training [--shards ...] [--type A1,C1] [--min-score 0.6] [--max-score ...] [--top 50] [--per-scene] [--summary] [--csv PATH] [--render DIR] [--near-misses]` は、保存済みの run を `score` の降順（同点は `shard, scenario_id, subject_id, type, event_id`）で並べる。`--per-scene` はシーン内のイベント点数の降順タプル（最大値、同点は2番目以降）でシーンを並べ、イベント数も出す。`--render` は `viz.render_case` で順位と点数が分かるファイル名の図を作る。`validation` は `--final-eval` がないと拒否し、`score` のない古い run はエラーにする。`--near-misses` は、イベントの代わりに証拠のしきい値にわずかに届かなかった候補を同じ尺度で並べる。
 - `context.ScenarioContext` は次の節のとおり。他モジュールは呼ばれた時に読み込み、未実装でも単体試験できるようにする。
 - `signals.SignalView` は、レーンと時刻から `(SignalState, "recorded" | "imputed" | None)` を返す。記録が `UNKNOWN` か無い場合だけ補正データを使う。
 - 補正データは展開すると約29 GBになるので、**ZIPのまま必要な1ファイルだけを読む**。読んだ結果は `$WOMOMINE_DATA/signals/cache/<split>/` に圧縮保存する。
