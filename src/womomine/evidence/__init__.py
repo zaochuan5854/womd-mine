@@ -13,6 +13,7 @@ from .summary import summarize
 from .types import (
     DEFAULT_CONFIG,
     N_STEPS,
+    SAME_DIRECTION_CONFIG,
     EventSummary,
     EvidenceConfig,
     OpponentAssessment,
@@ -22,6 +23,7 @@ from .types import (
 
 __all__ = [
     "DEFAULT_CONFIG",
+    "SAME_DIRECTION_CONFIG",
     "N_STEPS",
     "EventSummary",
     "EvidenceConfig",

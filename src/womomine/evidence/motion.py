@@ -80,7 +80,9 @@ def _wait_speed_threshold(agent_type: int, cfg: EvidenceConfig) -> float:
 # relaxations of unrelated thresholds reuse the same motion.
 # Read only by ``rules``: they decide what counts as evidence and never change
 # where the agents were, how they moved or when they arrive.
-_RULE_ONLY_FIELDS = frozenset({"short_pet_s", "slow_min_s", "decel_drop_vehicle_mps"})
+_RULE_ONLY_FIELDS = frozenset(
+    {"short_pet_s", "slow_min_s", "decel_drop_vehicle_mps", "d1_pet_s"}
+)
 
 
 @lru_cache(maxsize=64)
