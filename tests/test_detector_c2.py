@@ -53,6 +53,18 @@ def test_straight_subject_stops_for_crosswalk_pedestrian():
     assert event.yield_evidence.value == "strong"
 
 
+def _wait_for_east_crosswalk_ped(start_m):
+    b = synth.SceneBuilder(_straight_map(), scenario_id="straight_wait")
+    b.add_agent(synth.route(0, "straight"), synth.stop_and_wait(6.0, 2.0), start_m)
+    b.add_agent(_east_crosswalk_ped(), synth.constant_speed(1.2), 0.0, **PED)
+    return _run(b.build())[0]
+
+
+def test_wait_counts_only_near_the_crossing_place():
+    assert len(_wait_for_east_crosswalk_ped(23.0)) == 1
+    assert _wait_for_east_crosswalk_ped(8.0) == []
+
+
 def test_pedestrian_waits_and_lets_subject_pass_first():
     b = synth.SceneBuilder(_straight_map(), scenario_id="ped_waits")
     b.add_agent(synth.route(0, "straight"), synth.constant_speed(6.0), 25.0)

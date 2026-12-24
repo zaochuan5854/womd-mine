@@ -80,20 +80,30 @@ def test_goes_first_before_pedestrian():
     assert [e.value for e in event.opponents[0].evidence] == ["short_pet"]
 
 
-def test_waiting_dedicated_left_turn_until_end_is_unresolved():
+def _dedicated_left_turn_waiting_from(start_m):
     route, _s0, _wait = _left_stop_before_exit_crosswalk()
     map_data = synth.build_cross_intersection_map(with_stop_signs=False)
     map_data.lanes[1].exit_lanes = [9]  # dedicated left turn
     b = synth.SceneBuilder(map_data, scenario_id="wait_exit")
-    b.add_agent(route, synth.stop_and_wait(6.0, 2.0), 16.0)
+    b.add_agent(route, synth.stop_and_wait(6.0, 2.0), start_m)
     b.add_agent(_north_ped(), synth.constant_speed(1.2), 0.0, **PED)
-    events, _near = _run(b.build())
+    return _run(b.build())[0]
+
+
+def test_waiting_dedicated_left_turn_until_end_is_unresolved():
+    events = _dedicated_left_turn_waiting_from(16.0)
     assert len(events) == 1
     event = events[0]
     assert event.outcome is Outcome.UNRESOLVED
     assert event.opponents[0].location is ConflictLocation.EXIT_CROSSWALK
     assert event.t_decision is None and event.t_conflict is None
     assert event.t_end == 90
+
+
+def test_waiting_before_the_junction_is_not_for_the_far_crosswalk():
+    # Same wait, but still on the approach lane: the exit crosswalk is across
+    # the junction and does not keep a driver there.
+    assert _dedicated_left_turn_waiting_from(10.0) == []
 
 
 def test_in_progress_turn_waiting_is_unresolved():
