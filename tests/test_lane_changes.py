@@ -236,12 +236,15 @@ def _two_lane_map_with_driveway(polygon: np.ndarray) -> MapData:
     return m
 
 
-def test_driveway_access_is_rejected_or_kept_as_doubt():
-    # Clear case: the lane-change path runs through the driveway polygon.
+def test_driveway_access_is_reported_as_doubt_not_dropped():
+    # A reason for the movement is recorded in doubts, never used to drop it.
     clear_poly = np.array([[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]])
     b = synth.SceneBuilder(_two_lane_map_with_driveway(clear_poly), scenario_id="driveway_clear")
     b.add_agent(synth.lane_change_route(), 8.0, 15.0)
-    assert _changes(b.build()) == []
+    changes = _changes(b.build())
+    assert len(changes) == 1
+    assert changes[0].stage is LaneChangeStage.COMPLETED
+    assert "driveway" in changes[0].doubts
 
     # Ambiguous: the path passes within 3 m of a driveway but not on it.
     doubtful_poly = np.array([[-2.0, -3.8], [2.0, -3.8], [2.0, -2.5], [-2.0, -2.5]])
@@ -254,12 +257,15 @@ def test_driveway_access_is_rejected_or_kept_as_doubt():
     assert "driveway" in ch.doubts
 
 
-def test_obstacle_avoidance_and_return_is_rejected_or_doubtful():
-    # Partial swerve around a stopped car: clearly avoidance, not a lane change.
+def test_obstacle_avoidance_and_return_is_reported_as_doubt():
+    # Partial swerve around a stopped car: reported with obstacle_avoidance.
     b = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="obstacle_partial")
     b.add_agent(_bump_path(1.3, center=5.0, half_width=6.0), 6.0, 0.0)
     b.add_agent(np.array([[6.0, -synth.OFFSET], [8.0, -synth.OFFSET]]), 0.0, 0.0)
-    assert _changes(b.build(), 0) == []
+    changes = _changes(b.build(), 0)
+    assert len(changes) == 1
+    assert changes[0].stage is LaneChangeStage.ABORTED
+    assert "obstacle_avoidance" in changes[0].doubts
 
     # Full-width swerve that returns: ambiguous, kept with an obstacle doubt.
     b = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="obstacle_full")
@@ -473,3 +479,379 @@ def test_lane_change_before_unconnected_lane_end_is_returned():
     assert changes[0].stage is LaneChangeStage.COMPLETED
     assert changes[0].from_lane == 1 and changes[0].to_lane == 2
     assert "near_merge_or_lane_end" not in changes[0].doubts
+
+
+# ---------------------------------------------------------------------------
+# Continuous lane paths: motion relative to the road, not a lane piece
+
+
+def test_centreline_bend_along_continuous_path_is_not_a_lane_change():
+    # Two lane paths whose centrelines bend smoothly; the vehicle follows the
+    # source centreline through the bend.  Measuring against one straight
+    # piece would make the bend look like a lateral movement.
+    xs = np.linspace(-30.0, 30.0, 121)
+    ys = np.where(
+        xs < -12.0,
+        0.0,
+        np.where(xs > 12.0, 3.0, 3.0 * synth._smoothstep((xs + 12.0) / 24.0)),
+    )
+    src = np.stack([xs, ys], axis=1)
+    tgt = np.stack([xs, ys + 3.5], axis=1)
+    m = MapData(
+        lanes={
+            1: Lane(
+                1, LaneType.SURFACE_STREET, 11.0, False, src.astype(np.float32), [], [], [], []
+            ),
+            2: Lane(
+                2, LaneType.SURFACE_STREET, 11.0, False, tgt.astype(np.float32), [], [], [], []
+            ),
+        },
+        stop_signs=[],
+        crosswalks={},
+        driveways={},
+        road_edges=[],
+        road_lines=[],
+    )
+    b = synth.SceneBuilder(m, scenario_id="bend")
+    b.add_agent(src, 6.0, 0.0)
+    assert _changes(b.build(), 0) == []
+
+
+def test_widening_neighbour_lane_is_not_a_lane_change():
+    xs = np.linspace(-30.0, 30.0, 61)
+    source = np.stack([xs, np.zeros_like(xs)], axis=1)
+    target = np.stack([xs, np.linspace(3.5, 7.5, len(xs))], axis=1)
+    m = MapData(
+        lanes={
+            1: Lane(
+                1, LaneType.SURFACE_STREET, 11.0, False, source.astype(np.float32), [], [], [], []
+            ),
+            2: Lane(
+                2, LaneType.SURFACE_STREET, 11.0, False, target.astype(np.float32), [], [], [], []
+            ),
+        },
+        stop_signs=[],
+        crosswalks={},
+        driveways={},
+        road_edges=[],
+        road_lines=[],
+    )
+    b = synth.SceneBuilder(m, scenario_id="widen")
+    b.add_agent(source, 6.0, 0.0)
+    assert _changes(b.build(), 0) == []
+
+
+def test_lane_change_across_short_lane_piece_breaks():
+    src1 = np.array([[-30.0, -synth.OFFSET], [0.0, -synth.OFFSET]], dtype=np.float32)
+    src2 = np.array([[0.0, -synth.OFFSET], [30.0, -synth.OFFSET]], dtype=np.float32)
+    tgt1 = np.array([[-30.0, synth.OFFSET], [0.0, synth.OFFSET]], dtype=np.float32)
+    tgt2 = np.array([[0.0, synth.OFFSET], [30.0, synth.OFFSET]], dtype=np.float32)
+    lanes = {
+        1: Lane(
+            1,
+            LaneType.SURFACE_STREET,
+            11.0,
+            False,
+            src1,
+            [],
+            [2],
+            [LaneNeighbor(11, 0, 1, 0, 1)],
+            [],
+        ),
+        2: Lane(
+            2,
+            LaneType.SURFACE_STREET,
+            11.0,
+            False,
+            src2,
+            [1],
+            [],
+            [LaneNeighbor(12, 0, 1, 0, 1)],
+            [],
+        ),
+        11: Lane(
+            11,
+            LaneType.SURFACE_STREET,
+            11.0,
+            False,
+            tgt1,
+            [],
+            [12],
+            [],
+            [LaneNeighbor(1, 0, 1, 0, 1)],
+        ),
+        12: Lane(
+            12,
+            LaneType.SURFACE_STREET,
+            11.0,
+            False,
+            tgt2,
+            [11],
+            [],
+            [],
+            [LaneNeighbor(2, 0, 1, 0, 1)],
+        ),
+    }
+    m = MapData(
+        lanes=lanes, stop_signs=[], crosswalks={}, driveways={}, road_edges=[], road_lines=[]
+    )
+    b = synth.SceneBuilder(m, scenario_id="short_pieces")
+    b.add_agent(synth.lane_change_route(), 8.0, 15.0)
+    changes = _changes(b.build(), 0)
+    assert len(changes) == 1
+    ch = changes[0]
+    assert ch.stage is LaneChangeStage.COMPLETED
+    assert ch.side == "left"
+    assert ch.from_lane in (1, 2)
+    assert ch.to_lane in (11, 12)
+    assert ch.from_lane != ch.to_lane
+
+
+def test_lane_change_on_curved_road_uses_relative_heading():
+    center = np.array([0.0, 0.0])
+    angles = np.linspace(-1.2, 1.2, 121)
+    lanes: dict[int, Lane] = {}
+    for lid, radius in ((1, 30.0), (2, 33.5)):
+        pts = center[None, :] + radius * np.stack([np.cos(angles), np.sin(angles)], axis=1)
+        lanes[lid] = Lane(
+            lid,
+            LaneType.SURFACE_STREET,
+            11.0,
+            False,
+            pts.astype(np.float32),
+            [],
+            [],
+            [],
+            [],
+        )
+    m = MapData(
+        lanes=lanes, stop_signs=[], crosswalks={}, driveways={}, road_edges=[], road_lines=[]
+    )
+    # Spiral from the outer lane to the inner lane over the middle of the arc.
+    a = np.linspace(-0.8, 0.8, 161)
+    shift = np.where(
+        a < -0.25,
+        0.0,
+        np.where(a > 0.25, 1.0, synth._smoothstep((a + 0.25) / 0.5)),
+    )
+    radius = 33.5 - 3.5 * shift
+    route = radius[:, None] * np.stack([np.cos(a), np.sin(a)], axis=1)
+    b = synth.SceneBuilder(m, scenario_id="curve_change")
+    b.add_agent(route, 5.0, 0.0)
+    changes = _changes(b.build(), 0)
+    assert len(changes) == 1
+    ch = changes[0]
+    assert ch.stage is LaneChangeStage.COMPLETED
+    assert ch.side == "left"
+    assert ch.from_lane == 2 and ch.to_lane == 1
+    assert "heading_change" not in ch.doubts
+
+
+def test_lane_change_just_before_a_merge_is_still_a_lane_change():
+    # Two approach lanes converge into one downstream lane at x=14.  The
+    # vehicle changes A->B crossing around x=9.5, leaving <5 m of A before the
+    # merge: a mode that used the upcoming merge to drop it would lose this.
+    xs_ab = np.linspace(-30.0, 12.0, 43)
+    tail_x = np.linspace(12.0, 14.0, 6)[1:]
+    a_tail = 1.75 * synth._smoothstep((tail_x - 12.0) / 2.0)
+    a_pts = np.concatenate(
+        [
+            np.stack([xs_ab, np.zeros_like(xs_ab)], axis=1),
+            np.stack([tail_x, a_tail], axis=1),
+        ],
+        axis=0,
+    )
+    b_pts = np.concatenate(
+        [
+            np.stack([xs_ab, np.full_like(xs_ab, 3.5)], axis=1),
+            np.stack([tail_x, 3.5 - a_tail], axis=1),
+        ],
+        axis=0,
+    )
+    c_xs = np.linspace(14.0, 35.0, 22)
+    c_pts = np.stack([c_xs, np.full_like(c_xs, 1.75)], axis=1)
+    lanes = {
+        1: Lane(1, LaneType.SURFACE_STREET, 11.0, False, a_pts.astype(np.float32), [], [3], [], []),
+        2: Lane(2, LaneType.SURFACE_STREET, 11.0, False, b_pts.astype(np.float32), [], [3], [], []),
+        3: Lane(
+            3, LaneType.SURFACE_STREET, 11.0, False, c_pts.astype(np.float32), [1, 2], [], [], []
+        ),
+    }
+    m = MapData(
+        lanes=lanes, stop_signs=[], crosswalks={}, driveways={}, road_edges=[], road_lines=[]
+    )
+    # Vehicle route: start on A at x=-15, change to B over x=7..12, then B/C.
+    pre_x = np.linspace(-15.0, 7.0, 23)
+    pre = np.stack([pre_x, np.zeros_like(pre_x)], axis=1)
+    trans_x = np.linspace(7.0, 12.0, 21)
+    trans = np.stack([trans_x, 3.5 * synth._smoothstep((trans_x - 7.0) / 5.0)], axis=1)
+    post = np.concatenate(
+        [
+            np.stack([tail_x, 3.5 - a_tail], axis=1),
+            c_pts,
+        ],
+        axis=0,
+    )
+    route = np.concatenate([pre, trans[1:], post], axis=0)
+    b = synth.SceneBuilder(m, scenario_id="pre_merge")
+    b.add_agent(route, 6.0, 0.0)
+    changes = _changes(b.build(), 0)
+    assert len(changes) == 1
+    ch = changes[0]
+    assert ch.stage is LaneChangeStage.COMPLETED
+    assert ch.from_lane == 1 and ch.to_lane == 2
+    assert ch.t_cross is not None
+
+
+def test_fork_branch_is_not_a_lane_change():
+    parent = np.array([[-20.0, 0.0], [0.0, 0.0]])
+    straight = np.array([[0.0, 0.0], [20.0, 0.0]])
+    branch = np.array([[0.0, 0.0], [5.0, 0.5], [10.0, 2.0], [20.0, 3.5]])
+    lanes = {
+        1: Lane(
+            1, LaneType.SURFACE_STREET, 11.0, False, parent.astype(np.float32), [], [2, 3], [], []
+        ),
+        2: Lane(
+            2, LaneType.SURFACE_STREET, 11.0, False, straight.astype(np.float32), [1], [], [], []
+        ),
+        3: Lane(
+            3, LaneType.SURFACE_STREET, 11.0, False, branch.astype(np.float32), [1], [], [], []
+        ),
+    }
+    m = MapData(
+        lanes=lanes, stop_signs=[], crosswalks={}, driveways={}, road_edges=[], road_lines=[]
+    )
+    route = np.concatenate([parent, branch[1:]], axis=0)
+    b = synth.SceneBuilder(m, scenario_id="fork_no_change")
+    b.add_agent(route, 4.0, 0.0)
+    assert _changes(b.build(), 0) == []
+
+
+def _cross_map_with_parallel_outgoing(out_lane_id: int, parallel_id: int, parallel_pts) -> MapData:
+    base = synth.build_cross_intersection_map()
+    lanes = {
+        int(k): Lane(
+            int(k),
+            v.type,
+            v.speed_limit_mps,
+            v.interpolating,
+            v.centerline.copy(),
+            list(v.entry_lanes),
+            list(v.exit_lanes),
+            list(v.left_neighbors),
+            list(v.right_neighbors),
+        )
+        for k, v in base.lanes.items()
+    }
+    lanes[parallel_id] = Lane(
+        parallel_id,
+        LaneType.SURFACE_STREET,
+        11.0,
+        False,
+        np.asarray(parallel_pts, dtype=np.float32),
+        [],
+        [],
+        [],
+        [],
+    )
+    _ = out_lane_id
+    return MapData(
+        lanes=lanes,
+        stop_signs=[],
+        crosswalks={},
+        driveways={},
+        road_edges=[],
+        road_lines=[],
+    )
+
+
+def _modified_route(
+    route: np.ndarray,
+    exit_xy: np.ndarray,
+    side_vec: np.ndarray,
+    start_m: float,
+    end_m: float,
+    shift_m: float,
+) -> np.ndarray:
+    p = synth.Path(route)
+    total = float(p.cumulative[-1])
+    # Locate the outgoing start point along the route.
+    s_exit, _ = synth.project_point(p, exit_xy)
+    ss = np.linspace(0.0, min(total, p.cumulative[-1]), 321)
+    xy, _ = p.sample(ss)
+    off = np.zeros(len(ss))
+    for i, s in enumerate(ss):
+        u = (s - (s_exit + start_m)) / max(1e-6, end_m - start_m)
+        if u <= 0.0:
+            off[i] = 0.0
+        elif u >= 1.0:
+            off[i] = shift_m
+        else:
+            off[i] = shift_m * float(synth._smoothstep(u))
+    out = xy + off[:, None] * side_vec[None, :]
+    return out
+
+
+def test_lane_change_right_after_turn_has_after_turn_doubt():
+    # Eastbound right turn into the southbound outgoing lane 20 (x=-1.75).
+    # A parallel southbound lane lies to its right (x=-5.25).
+    route = synth.route(0, "right")
+    parallel = np.array([[-5.25, -5.0], [-5.25, -30.0]])
+    m = _cross_map_with_parallel_outgoing(20, 90, parallel)
+    modified = _modified_route(
+        route,
+        np.array([-1.75, -5.0]),
+        np.array([-1.0, 0.0]),
+        1.0,
+        7.0,
+        3.5,
+    )
+    b = synth.SceneBuilder(m, scenario_id="after_turn")
+    b.add_agent(modified, 6.0, 0.0)
+    changes = _changes(b.build(), 0)
+    assert len(changes) == 1
+    ch = changes[0]
+    assert ch.side == "right"
+    assert ch.to_lane == 90
+    assert "after_turn" in ch.doubts
+
+
+def test_lane_change_after_straight_through_intersection_has_no_after_turn():
+    # Eastbound straight through the intersection to outgoing lane 17
+    # (y=-1.75); a parallel eastbound lane is to its right (y=-5.25).
+    route = synth.route(0, "straight")
+    parallel = np.array([[5.0, -5.25], [30.0, -5.25]])
+    m = _cross_map_with_parallel_outgoing(17, 91, parallel)
+    modified = _modified_route(
+        route,
+        np.array([5.0, -1.75]),
+        np.array([0.0, -1.0]),
+        1.0,
+        7.0,
+        3.5,
+    )
+    b = synth.SceneBuilder(m, scenario_id="after_straight")
+    b.add_agent(modified, 6.0, 0.0)
+    changes = _changes(b.build(), 0)
+    assert len(changes) == 1
+    ch = changes[0]
+    assert ch.side == "right"
+    assert ch.to_lane == 91
+    assert "after_turn" not in ch.doubts
+
+
+def test_aborted_requires_body_side_to_clearly_cross_boundary():
+    # 0.82 m centre shift: body side (half width ~0.95) just crosses the
+    # 1.75 m boundary, less than the 0.30 m clear clearance.
+    b = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="side_cross_light")
+    b.add_agent(_bump_path(0.82, center=0.0, half_width=8.0), 8.0, 0.0)
+    changes = _changes(b.build(), 0)
+    assert len(changes) == 1
+    assert changes[0].stage is LaneChangeStage.ABORTED
+    assert "small_lateral_shift" in changes[0].doubts
+
+    # A small in-lane wobble whose body side never reaches the boundary is
+    # not an aborted lane change.
+    b2 = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="in_lane_wobble")
+    b2.add_agent(_bump_path(0.60, center=0.0, half_width=8.0), 8.0, 0.0)
+    assert _changes(b2.build(), 0) == []
