@@ -58,6 +58,7 @@ from shapely.ops import nearest_points
 from womomine import geometry, kinematics, route_extension
 from womomine.context import ScenarioContext
 from womomine.events import IntentSource
+from womomine.maneuvers.turns import find_turns
 from womomine.types import AgentType, LaneType
 
 N_STEPS = 91
@@ -534,69 +535,6 @@ def _exact_lane_distances(
     travel_lane[steps] = out_trav_l
     any_dist[steps] = out_any
     return aligned_dist, aligned_lane, travel_dist, travel_lane, any_dist
-
-
-def _screen_candidate(
-    ctx: ScenarioContext,
-    agent: int,
-    index: _RoadIndex,
-    valid: np.ndarray,
-    steps: np.ndarray,
-    xy: np.ndarray,
-    speed: np.ndarray,
-    config: RoadAccessConfig,
-) -> bool:
-    """Cheap necessary condition before exact lane distances."""
-    if steps.size == 0 or index.tree is None or index.sample_lanes.size == 0:
-        return False
-    if float(np.nanmax(speed[steps])) <= float(config.motion_speed_mps) + 1e-9:
-        return False
-    pts = np.asarray(xy[steps], dtype=np.float64)
-    boundary = float(config.lane_boundary_m)
-    upper = float(config.waiting_max_lane_distance_m + 0.5 * config.sample_step_m)
-    try:
-        dists, _ = index.tree.query(pts, k=1, distance_upper_bound=upper)
-    except Exception:
-        return False
-    approx = np.asarray(dists, dtype=np.float64).reshape(-1)
-    finite_mask = np.isfinite(approx)
-    if not bool(np.any(finite_mask)):
-        return False
-    # A point can only be outside the travel-lane band when its distance to
-    # the nearest lane sample is above the boundary (sample distance is an
-    # upper bound on the true lane distance).  Require a run of at least
-    # ``min_offroad_obs`` valid observations so a single noisy sample is not
-    # sent to the detailed lane projection.
-    offish = np.zeros(N_STEPS, dtype=bool)
-    offish[steps[finite_mask]] = approx[finite_mask] > boundary
-    need = max(1, int(config.min_offroad_obs))
-    off_positions = np.flatnonzero(offish)
-    if off_positions.size >= need:
-        ts = off_positions.astype(np.int64)
-        if bool(np.any(ts[need - 1 :] - ts[: -(need - 1)] == need - 1)):
-            return True
-    # A vehicle staying in its lane can still be waiting to turn into a
-    # driveway if it ends stopped near one.  Check the last stop window and
-    # the trajectory bounding box against driveway boxes.
-    if not index.driveways:
-        return False
-    last_t = int(steps[-1])
-    win = max(1, int(round(float(config.stop_min_s) / DT)))
-    lo_t = max(int(steps[0]), last_t - win + 1)
-    recent_steps = steps[steps >= lo_t]
-    if recent_steps.size < win:
-        return False
-    if not bool(np.all(speed[recent_steps] <= float(config.wait_speed_mps) + 1e-9)):
-        return False
-    minx, miny = float(pts[:, 0].min()), float(pts[:, 1].min())
-    maxx, maxy = float(pts[:, 0].max()), float(pts[:, 1].max())
-    margin = float(config.waiting_exit_max_driveway_m)
-    for dw in index.driveways:
-        bx0, by0, bx1, by1 = dw.bounds
-        if bx1 < minx - margin or bx0 > maxx + margin or by1 < miny - margin or by0 > maxy + margin:
-            continue
-        return True
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1080,26 +1018,6 @@ def _turn_angle_to_point(
     return diff
 
 
-def _find_accesses(ctx: ScenarioContext, agent: int, config: RoadAccessConfig) -> list[RoadAccess]:
-    scenario = ctx.scenario
-    n_agents = len(scenario.agents.ids)
-    idx = int(agent)
-    if idx < 0 or idx >= n_agents:
-        return []
-    if int(scenario.agents.types[idx]) != int(AgentType.VEHICLE):
-        return []
-    valid, steps = _valid_steps(ctx, idx)
-    if steps.size < 2:
-        return []
-    interp = ctx.interp
-    xy = np.asarray(interp.xy[idx], dtype=np.float64)
-    speed = np.asarray(kinematics.speed(interp.vel[idx], valid), dtype=np.float64)
-    index = _road_index(ctx, config)
-    if not _screen_candidate(ctx, idx, index, valid, steps, xy, speed, config):
-        return []
-    return _analyze_vehicle(ctx, idx, config)
-
-
 def _analyze_vehicle(ctx: ScenarioContext, agent: int, config: RoadAccessConfig) -> list[RoadAccess]:
     scenario = ctx.scenario
     n_agents = len(scenario.agents.ids)
@@ -1208,7 +1126,7 @@ def _analyze_vehicle(ctx: ScenarioContext, agent: int, config: RoadAccessConfig)
                     if approached and (driveway_hit or marker is not None or toward or curb):
                         dwell_s = _stop_duration_s(off_steps, speed, config.stop_speed_mps)
                         kind = _classify_kind(
-                            driveway_hit=driveway_hit or marker is not None,
+                            driveway_hit=driveway_hit or (marker is not None and not parallel),
                             curb_stop=dwell_s >= float(config.stop_min_s) - 1e-9,
                             max_offset=float(np.nanmax(travel_dist[off_steps]))
                             if np.isfinite(travel_dist[off_steps]).any()
@@ -1218,21 +1136,11 @@ def _analyze_vehicle(ctx: ScenarioContext, agent: int, config: RoadAccessConfig)
                         )
                         route = _observed_route(xy, valid, off_steps[0], last_t)
                         heading = _heading_for_extension(ctx, idx, route, last_t)
-                        if marker is not None and heading is not None:
-                            centerline = _inferred_exit_centerline(
-                                index, last_xy, heading, marker, config
-                            )
-                            ext = route_extension.extend_along(
-                                route, float(heading), centerline, float(config.route_extension_m)
-                            )
-                            keep = np.ones(ext.shape[0], dtype=bool)
-                            if ext.shape[0] > 1:
-                                keep[1:] = np.linalg.norm(np.diff(ext, axis=0), axis=1) > 1e-6
-                            route = np.asarray(ext[keep], dtype=np.float64)
-                        else:
-                            route = _extend_route_along_lane(
-                                route, heading, lane_pts, config.route_extension_m
-                            )
+                        # Onto the lane when nearly parallel to it, otherwise
+                        # straight across it, which meets both directions.
+                        route = _extend_route_along_lane(
+                            route, heading, lane_pts, config.route_extension_m
+                        )
                         t_start = _motion_start(off_steps, speed, float(config.motion_speed_mps))
                         if route.shape[0] >= 2:
                             accesses.append(
@@ -1431,13 +1339,13 @@ def _analyze_vehicle(ctx: ScenarioContext, agent: int, config: RoadAccessConfig)
             )
             if genuine:
                 t_end = _settle_step(after_steps, lane_dist, config)
-                add(
-                    _make_enter(
-                        ctx, idx, index, valid, xy, lane_at_entry, off_steps,
-                        int(after_steps[0]), t_end, lane_dist, travel_dist, speed, config,
-                        waiting=False,
-                    )
+                entered = _make_enter(
+                    ctx, idx, index, valid, xy, lane_at_entry, off_steps,
+                    int(after_steps[0]), t_end, lane_dist, travel_dist, speed, config,
+                    waiting=False,
                 )
+                if entered is not None and not _is_junction_turn(ctx, entered):
+                    add(entered)
             continue
 
         if before_steps is not None:
@@ -1478,6 +1386,23 @@ def _analyze_vehicle(ctx: ScenarioContext, agent: int, config: RoadAccessConfig)
                 )
             continue
     return accesses
+
+
+def _is_junction_turn(ctx: ScenarioContext, access: RoadAccess) -> bool:
+    """Whether the vehicle was turning at a junction, not coming from a lot.
+
+    Maps often lack the lane of a wide right turn.  Such a vehicle is first
+    seen off every lane, but its turn leads from one road lane to another.
+    """
+    if access.kind is not RoadAccessKind.PARKING_LOT or access.t_cross is None:
+        return False
+    return any(
+        turn.approach_lane is not None
+        and turn.exit_lane is not None
+        and set(turn.doubts) <= {"turn_angle_small"}
+        and (turn.t_turn_start is None or turn.t_turn_start <= access.t_cross)
+        for turn in find_turns(ctx, access.agent)
+    )
 
 
 def _settle_step(
@@ -1572,12 +1497,7 @@ def find_road_accesses(
     config: RoadAccessConfig = DEFAULT_CONFIG,
 ) -> list[RoadAccess]:
     """Road accesses of one vehicle, in time order (cached per agent)."""
-    idx = int(agent)
-    cached = ctx.memo(
-        ("maneuvers.road_access.agent", idx, config),
-        lambda: _find_accesses(ctx, idx, config),
-    )
-    return list(cached)
+    return find_all_road_accesses(ctx, config).get(int(agent), [])
 
 
 def find_all_road_accesses(
@@ -1592,14 +1512,8 @@ def find_all_road_accesses(
         candidates = _screen_candidates_all(ctx, index, config)
         for idx in sorted(candidates):
             found = _analyze_vehicle(ctx, int(idx), config)
-            # Store under the per-agent memo key as well so a later
-            # ``find_road_accesses`` call reuses the answer.
-            cached = ctx.memo(
-                ("maneuvers.road_access.agent", int(idx), config),
-                lambda result=tuple(found): result,
-            )
-            if cached:
-                out[int(idx)] = list(cached)
+            if found:
+                out[int(idx)] = found
         return out
 
     cached = ctx.memo(("maneuvers.road_access.all", config), build)

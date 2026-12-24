@@ -80,6 +80,14 @@ class ArrivalModel:
         nearest = int(valid[np.argmin(np.abs(valid - step))])
         return float(s_arr[nearest])
 
+    def gap_to_region(self, t: int) -> float | None:
+        """Distance (m) the front still has to the region at step ``t``."""
+        profile = self._profile_info()
+        s0 = self._s_at(t)
+        if profile is None or profile.s_enter is None or s0 is None:
+            return None
+        return float(profile.s_enter) - s0
+
     def usage_from(self, t: int, horizon_s: float = 12.0) -> tuple[float, float] | None:
         """(enter, exit) absolute steps if continuing freely from step ``t``."""
         cache = getattr(self, "_usage_cache", None)

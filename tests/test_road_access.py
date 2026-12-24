@@ -127,6 +127,8 @@ def test_waiting_to_enter_until_end_is_inferred():
     assert r.t_cross is None
     assert r.intent_source is IntentSource.INFERRED
     assert "waiting_at_end" in r.doubts
+    # The assumed continuation goes out onto the road, not back into the lot.
+    assert r.route[-1, 1] > 0.0
 
 
 def test_waiting_to_turn_left_into_driveway_is_inferred():
@@ -221,3 +223,19 @@ def test_missing_connector_pass_is_not_access():
         0.0,
     )
     assert road_access.find_road_accesses(_ctx(b.build()), 0) == []
+
+
+def test_right_turn_beside_the_mapped_connector_is_not_access(monkeypatch):
+    # First seen in an unmapped right-turn lane that cuts the corner.
+    path = np.vstack(
+        [
+            _bezier([-8.0, -5.8], [-3.0, -5.8], [-1.75, -7.3], [-1.75, -15.0]),
+            [[-1.75, -30.0]],
+        ]
+    )
+    b = synth.SceneBuilder(synth.build_cross_intersection_map(), scenario_id="ra_wide_right")
+    b.add_agent(path, synth.constant_speed(3.0), 0.0)
+    scenario = b.build()
+    assert road_access.find_road_accesses(_ctx(scenario), 0) == []
+    monkeypatch.setattr(road_access, "find_turns", lambda ctx, agent: [])
+    assert len(road_access.find_road_accesses(_ctx(scenario), 0)) == 1

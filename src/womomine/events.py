@@ -87,13 +87,15 @@ class Evidence(StrEnum):
 
 
 class ConflictLocation(StrEnum):
-    """Where a meeting takes place.
+    """Where a meeting takes place (A3, C2 and C3).
 
-    A3 records the crosswalk / roadway place of a turn-pedestrian conflict.
-    C3 records the kind of off-road access involved: a map driveway, a
-    parking lot / un-laned area, or a curb-shoulder parking position.
+    A3 distinguishes the crosswalk before/after the turn; C2 reports a
+    crosswalk met while going straight as ``crosswalk``.  ``roadway`` is the
+    meeting place outside a crosswalk for both.  C3 records the off-road side
+    of the access: a driveway, a parking lot, or a curb parking position.
     """
 
+    CROSSWALK = "crosswalk"
     ENTRY_CROSSWALK = "entry_crosswalk"
     EXIT_CROSSWALK = "exit_crosswalk"
     ROADWAY = "roadway"

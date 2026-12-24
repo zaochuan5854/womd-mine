@@ -142,6 +142,35 @@ def _drop_meets(
     )
 
 
+def _in_junction(ctx: Any, agent: int, step: int) -> bool:
+    lane = int(np.asarray(ctx.lane_track(int(agent)).lane_id)[step])
+    return lane >= 0 and bool(ctx.lane_graph.is_intersection_lane(lane))
+
+
+def _too_far_for_crossing(side: SideFacts, end: int) -> bool:
+    """A vehicle whose slowing or wait ended well before a pedestrian's path.
+
+    Vehicles wait for each other at the stop line, so this only concerns
+    pedestrians and cyclists as the other side.  Inside a junction a stop line,
+    a signal or its queue no longer explains the wait, and turning drivers hold
+    back there while the exit crosswalk is in use, so any distance counts.
+    """
+    types = side.ctx.scenario.agents.types
+    other = side.timing.subject_agent if side.is_opponent else side.timing.opponent_agent
+    if side.model is None or int(types[side.agent]) != int(AgentType.VEHICLE):
+        return False
+    if int(types[other]) == int(AgentType.VEHICLE):
+        return False
+    gap = side.model.gap_to_region(end)
+    if gap is None:
+        return False
+    if gap <= side.config.vru_wait_max_gap_m or _in_junction(side.ctx, side.agent, end):
+        return False
+    speed = float(side.motion.speed[end])
+    rolling = side.config.near_gap_s * speed if np.isfinite(speed) else 0.0
+    return gap > side.config.vru_wait_max_gap_m + rolling
+
+
 def braked(side: SideFacts) -> Finding:
     """Did a slowing phase make room for the other agent to leave first?"""
     cfg = side.config
@@ -249,6 +278,8 @@ def braked(side: SideFacts) -> Finding:
                         reason = RejectionReason.NOT_NEAR
                     elif e_after_s <= 1e-9 or e_after_s - e_before_s < cfg.min_gap_gain_s:
                         reason = RejectionReason.STILL_FIRST
+                    elif _too_far_for_crossing(side, b):
+                        reason = RejectionReason.TOO_FAR
         accepted = reason is None
         if accepted:
             accepted_runs.append((a, b))
@@ -803,6 +834,8 @@ def waited(side: SideFacts) -> Finding:
                 )
             elif wait_for_opp_s < cfg.slow_min_s - 1e-9:
                 reason = RejectionReason.WAIT_TOO_SHORT
+            elif _too_far_for_crossing(side, b):
+                reason = RejectionReason.TOO_FAR
 
         accepted = reason is None
         if accepted:
