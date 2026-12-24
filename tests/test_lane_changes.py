@@ -363,16 +363,6 @@ def test_dedicated_turn_lane_change_is_included():
 
 
 def test_slight_misses_are_returned_with_doubts():
-    # 0.82 m partial detour: below the 0.25-lane-width (0.875 m) clear aborted
-    # threshold but above its 90% doubt threshold.
-    b = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="small_shift")
-    b.add_agent(_bump_path(0.82, half_width=8.0), 8.0, 0.0)
-    changes = _changes(b.build(), 0)
-    assert len(changes) == 1
-    ch = changes[0]
-    assert ch.stage is LaneChangeStage.ABORTED
-    assert "small_lateral_shift" in ch.doubts
-
     # Fast partial detour: duration just under 1.0 s (>= 0.75 s doubt bound).
     b = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="short")
     b.add_agent(_bump_path(1.2, half_width=5.5), 8.0, 0.0)
@@ -841,17 +831,153 @@ def test_lane_change_after_straight_through_intersection_has_no_after_turn():
 
 
 def test_aborted_requires_body_side_to_clearly_cross_boundary():
-    # 0.82 m centre shift: body side (half width ~0.95) just crosses the
-    # 1.75 m boundary, less than the 0.30 m clear clearance.
-    b = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="side_cross_light")
-    b.add_agent(_bump_path(0.82, center=0.0, half_width=8.0), 8.0, 0.0)
+    # The body side (half width ~0.95) just touches the 1.75 m boundary at
+    # 0.82 m and never reaches it at 0.60 m: cars drift that much in a lane.
+    for shift, found in ((0.60, 0), (0.82, 0), (1.3, 1)):
+        b = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id=f"bump_{shift}")
+        b.add_agent(_bump_path(shift, center=0.0, half_width=8.0), 8.0, 0.0)
+        changes = _changes(b.build(), 0)
+        assert [c.stage for c in changes] == [LaneChangeStage.ABORTED] * found
+
+
+# ---------------------------------------------------------------------------
+# Scenes required for the heading-swing method (algorithm_design 11.1)
+
+
+def _three_lane_map() -> MapData:
+    xs = np.array([-30.0, 0.0, 30.0])
+    ys = {1: 3.5, 2: 0.0, 3: -3.5}
+    lanes: dict[int, Lane] = {}
+    for lid, y in ys.items():
+        left = [LaneNeighbor(2 if lid == 3 else 1, 0, 2, 0, 2)] if lid > 1 else []
+        right = [LaneNeighbor(3 if lid == 1 else 2, 0, 2, 0, 2)] if lid < 3 else []
+        lanes[lid] = Lane(
+            lid,
+            LaneType.SURFACE_STREET,
+            11.0,
+            False,
+            np.stack([xs, np.full_like(xs, y)], axis=1).astype(np.float32),
+            [],
+            [],
+            left,
+            right,
+        )
+    return MapData(
+        lanes=lanes, stop_signs=[], crosswalks={}, driveways={}, road_edges=[], road_lines=[]
+    )
+
+
+def _two_changes_same_side_route() -> np.ndarray:
+    px = np.linspace(-27.0, -12.0, 31)
+    pre = np.stack([px, np.full_like(px, -3.5)], axis=1)
+    t1x = np.linspace(-12.0, -2.0, 41)
+    t1 = np.stack([t1x, -3.5 + 3.5 * synth._smoothstep((t1x + 12.0) / 10.0)], axis=1)
+    midx = np.linspace(-2.0, 8.0, 31)[1:]
+    mid = np.stack([midx, np.zeros_like(midx)], axis=1)
+    t2x = np.linspace(8.0, 18.0, 41)[1:]
+    t2 = np.stack([t2x, 3.5 * synth._smoothstep((t2x - 8.0) / 10.0)], axis=1)
+    postx = np.linspace(18.0, 28.0, 21)[1:]
+    post = np.stack([postx, np.full_like(postx, 3.5)], axis=1)
+    return np.concatenate([pre, t1[1:], mid, t2, post], axis=0)
+
+
+def test_two_lane_changes_to_the_same_side_return_two_events():
+    b = synth.SceneBuilder(_three_lane_map(), scenario_id="two_left_changes")
+    b.add_agent(_two_changes_same_side_route(), 8.0, 0.0)
+    changes = _changes(b.build(), 0)
+    assert len(changes) == 2
+    assert all(ch.stage is LaneChangeStage.COMPLETED for ch in changes)
+    assert all(ch.side == "left" for ch in changes)
+    assert (changes[0].from_lane, changes[0].to_lane) == (3, 2)
+    assert (changes[1].from_lane, changes[1].to_lane) == (2, 1)
+    assert changes[0].t_end <= changes[1].t_start
+
+
+def test_turn_directly_into_farther_lane_is_not_a_change():
+    # Eastbound right turn that sweeps directly into the outer southbound lane
+    # (x=-5.25) rather than the inner entry lane (x=-1.75).  Relative to the
+    # entry lane path the angle only decays after the turn; no new swing grows.
+    m = _cross_map_with_parallel_outgoing(
+        20, 90, np.array([[-5.25, -5.0], [-5.25, -30.0]])
+    )
+    pts: list[tuple[float, float]] = []
+    pts.extend((float(x), -synth.OFFSET) for x in np.linspace(-25.0, -8.5, 33))
+    cx, cy, radius = -8.5, -5.0, 3.25
+    for angle in np.linspace(np.pi / 2.0, 0.0, 25)[1:]:
+        pts.append((cx + radius * float(np.cos(angle)), cy + radius * float(np.sin(angle))))
+    pts.extend((-5.25, float(y)) for y in np.linspace(-5.0, -25.0, 41)[1:])
+    b = synth.SceneBuilder(m, scenario_id="direct_far_turn")
+    b.add_agent(np.array(pts), 6.0, 0.0)
+    assert _changes(b.build(), 0) == []
+
+
+def test_lane_change_after_turn_once_parallel_is_found():
+    route = synth.route(0, "right")
+    parallel = np.array([[-5.25, -5.0], [-5.25, -30.0]])
+    m = _cross_map_with_parallel_outgoing(20, 90, parallel)
+    # Drift right after driving straight and settled in the entry lane.
+    modified = _modified_route(
+        route, np.array([-1.75, -5.0]), np.array([-1.0, 0.0]), 12.0, 18.0, 3.5
+    )
+    b = synth.SceneBuilder(m, scenario_id="after_turn_settled")
+    b.add_agent(modified, 6.0, 0.0)
     changes = _changes(b.build(), 0)
     assert len(changes) == 1
-    assert changes[0].stage is LaneChangeStage.ABORTED
-    assert "small_lateral_shift" in changes[0].doubts
+    ch = changes[0]
+    assert ch.stage is LaneChangeStage.COMPLETED
+    assert ch.side == "right"
+    assert ch.to_lane == 90
+    assert "after_turn" not in ch.doubts
 
-    # A small in-lane wobble whose body side never reaches the boundary is
-    # not an aborted lane change.
-    b2 = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="in_lane_wobble")
-    b2.add_agent(_bump_path(0.60, center=0.0, half_width=8.0), 8.0, 0.0)
-    assert _changes(b2.build(), 0) == []
+
+def test_straight_through_fork_with_curving_branch_is_not_a_change():
+    parent = np.array([[-20.0, 0.0], [0.0, 0.0]])
+    straight = np.array([[0.0, 0.0], [20.0, 0.0]])
+    branch = np.array([[0.0, 0.0], [5.0, 0.5], [10.0, 2.0], [20.0, 3.5]])
+    lanes = {
+        1: Lane(
+            1, LaneType.SURFACE_STREET, 11.0, False, parent.astype(np.float32), [], [2, 3], [], []
+        ),
+        2: Lane(
+            2, LaneType.SURFACE_STREET, 11.0, False, straight.astype(np.float32), [1], [], [], []
+        ),
+        3: Lane(
+            3, LaneType.SURFACE_STREET, 11.0, False, branch.astype(np.float32), [1], [], [], []
+        ),
+    }
+    m = MapData(
+        lanes=lanes, stop_signs=[], crosswalks={}, driveways={}, road_edges=[], road_lines=[]
+    )
+    route = np.concatenate([parent, straight[1:]], axis=0)
+    b = synth.SceneBuilder(m, scenario_id="fork_straight")
+    b.add_agent(route, 5.0, 0.0)
+    assert _changes(b.build(), 0) == []
+
+
+def test_low_speed_wobble_is_not_a_lane_change():
+    xs = np.linspace(-30.0, 30.0, 241)
+    ys = -synth.OFFSET + 0.6 * np.sin(np.linspace(0.0, 6.0 * np.pi, len(xs)))
+    b = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="slow_wobble")
+    b.add_agent(np.stack([xs, ys], axis=1), 0.8, 0.0)
+    assert _changes(b.build(), 0) == []
+
+
+def test_low_speed_lane_change_is_kept_from_lateral_position():
+    # Below the heading speed floor the relative heading is unavailable, but
+    # the body moves from one lane centre to the adjacent one and settles.
+    xs = np.linspace(-6.0, 0.0, 13)
+    pre = np.stack([xs, np.full_like(xs, -synth.OFFSET)], axis=1)
+    tx = np.linspace(0.0, 4.0, 31)
+    trans = np.stack(
+        [tx, -synth.OFFSET + synth.LANE_WIDTH * synth._smoothstep(tx / 4.0)], axis=1
+    )
+    post = np.array([[10.0, synth.OFFSET], [20.0, synth.OFFSET]])
+    route = np.concatenate([pre, trans[1:], post], axis=0)
+    b = synth.SceneBuilder(synth.build_two_lane_road_map(), scenario_id="slow_change")
+    b.add_agent(route, 1.2, 0.0)
+    changes = _changes(b.build(), 0)
+    assert len(changes) == 1
+    ch = changes[0]
+    assert ch.side == "left"
+    assert (ch.from_lane, ch.to_lane) == (2, 1)
+    assert "weak_heading_swing" in ch.doubts
