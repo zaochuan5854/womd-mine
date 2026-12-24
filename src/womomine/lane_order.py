@@ -60,6 +60,17 @@ class LaneOrderConfig:
     heading_align_rad: float = np.deg2rad(50.0)
     fallback_lane_width_m: float = 3.5
     standing_speed_mps: float = 0.5  # below this a vehicle is standing
+    def __hash__(self) -> int:
+        cached = getattr(self, "_hash_cache", None)
+        if cached is not None:
+            return cached
+        value = hash(
+            tuple(getattr(self, name) for name in self.__dataclass_fields__)
+        )
+        object.__setattr__(self, "_hash_cache", value)
+        return value
+
+
 
 
 DEFAULT_CONFIG = LaneOrderConfig()
@@ -424,10 +435,21 @@ def _neighbours_in_lane_range_impl(
         )
     agent_front = agent_s + agent_half
     agent_rear = agent_s - agent_half
-    agent_speed = np.array(
+    agent_speed = np.full(len(steps), np.nan, dtype=np.float64)
+    valid_steps_ok = np.flatnonzero(agent_ok)
+    if valid_steps_ok.size:
+        vel_agent = np.asarray(
+            interp.vel[idx, step_arr[valid_steps_ok]], dtype=np.float64
+        )
+        finite_agent = np.isfinite(vel_agent).all(axis=1)
+        if bool(np.any(finite_agent)):
+            agent_speed[valid_steps_ok[finite_agent]] = np.hypot(
+                vel_agent[finite_agent, 0], vel_agent[finite_agent, 1]
+            )
+    agent_speed_obj = np.array(
         [
-            _speed_at(interp, idx, int(t)) if bool(agent_ok[j]) else None
-            for j, t in enumerate(steps)
+            float(agent_speed[j]) if np.isfinite(agent_speed[j]) else None
+            for j in range(len(steps))
         ],
         dtype=object,
     )
@@ -480,40 +502,59 @@ def _neighbours_in_lane_range_impl(
     behind_gap = np.full(len(steps), np.inf, dtype=np.float64)
     behind_other = np.full(len(steps), -1, dtype=np.int64)
     candidate_steps = np.flatnonzero(agent_ok)
+    sub_steps = step_arr[candidate_steps]
+    xy_sub_all = ctx.xy64()[:, sub_steps]
+    valid_sub_all = ctx.valid_xy_mask()[:, sub_steps]
+    if not custom_track and chain_info:
+        xs = xy_sub_all[..., 0]
+        ys = xy_sub_all[..., 1]
+        near_pt = np.any(
+            (
+                (xs[:, :, None] >= chain_minx[None, None, :] - 6.0)
+                & (xs[:, :, None] <= chain_maxx[None, None, :] + 6.0)
+                & (ys[:, :, None] >= chain_miny[None, None, :] - 6.0)
+                & (ys[:, :, None] <= chain_maxy[None, None, :] + 6.0)
+            ),
+            axis=2,
+        )
+        near_others = (near_pt & valid_sub_all).any(axis=1)
+        near_others[idx] = False
+    else:
+        near_others = np.ones(len(scenario.agents.ids), dtype=np.bool_)
+        near_others[idx] = False
+    # Motion headings for every vehicle over the candidate steps (same rule
+    # as _motion_headings, computed once for the whole scene slice).
+    vel_all = ctx.vel64()[:, sub_steps]
+    heading_all = ctx.heading64()[:, sub_steps]
+    speed_all = np.hypot(vel_all[..., 0], vel_all[..., 1])
+    use_vel = np.isfinite(vel_all).all(axis=2) & (speed_all > 0.5)
+    motion_all = np.full(speed_all.shape, np.nan, dtype=np.float64)
+    if bool(np.any(use_vel)):
+        motion_all[use_vel] = np.arctan2(
+            vel_all[use_vel, 1], vel_all[use_vel, 0]
+        )
+    use_head = (~use_vel) & np.isfinite(heading_all)
+    motion_all[use_head] = heading_all[use_head]
 
     for other in range(n):
-        if other == idx:
+        if other == idx or not bool(near_others[other]):
             continue
         if int(scenario.agents.types[other]) != int(AgentType.VEHICLE):
             continue
-        sub_steps = step_arr[candidate_steps]
-        valid_o = np.asarray(interp.valid[other, sub_steps], dtype=bool)
-        if not np.any(valid_o):
+        valid_o = valid_sub_all[other]
+        if not bool(np.any(valid_o)):
             continue
-        xy_o = np.asarray(interp.xy[other, sub_steps], dtype=np.float64)
-        valid_o &= np.isfinite(xy_o).all(axis=1)
-        if not np.any(valid_o):
-            continue
-        if not custom_track and chain_info:
-            xyv = xy_o[valid_o]
-            near = np.any(
-                (
-                    (xyv[:, 0, None] >= chain_minx[None, :] - 6.0)
-                    & (xyv[:, 0, None] <= chain_maxx[None, :] + 6.0)
-                    & (xyv[:, 1, None] >= chain_miny[None, :] - 6.0)
-                    & (xyv[:, 1, None] <= chain_maxy[None, :] + 6.0)
-                ),
-                axis=1,
-            )
-            if not np.any(near):
-                continue
+        xy_o = xy_sub_all[other]
         track = ctx.lane_track(other)
         lane_arr = getattr(track, "lane_id", None)
-        lids = np.full(sub_steps.size, -1, dtype=np.int64)
-        if lane_arr is not None:
-            for k, t in enumerate(sub_steps.tolist()):
-                if t < len(lane_arr):
-                    lids[k] = int(lane_arr[t])
+        if lane_arr is not None and len(lane_arr) >= N_STEPS:
+            lids = np.asarray(lane_arr, dtype=np.int64).reshape(-1)[sub_steps]
+        else:
+            lids = np.full(sub_steps.size, -1, dtype=np.int64)
+            if lane_arr is not None:
+                for k, t in enumerate(sub_steps.tolist()):
+                    if t < len(lane_arr):
+                        lids[k] = int(lane_arr[t])
         coords = np.full(candidate_steps.size, np.nan, dtype=np.float64)
         lane_headings = np.full(candidate_steps.size, np.nan, dtype=np.float64)
         pos_ok = np.zeros(candidate_steps.size, dtype=bool)
@@ -561,7 +602,7 @@ def _neighbours_in_lane_range_impl(
                 lane_headings[good_rows] = h_v[ok_v]
                 pos_ok[good_rows] = True
         # Missing lane assignment: geometric fallback within a narrow corridor.
-        other_headings = _motion_headings(interp, other, sub_steps)
+        other_headings = motion_all[other]
         fallback_rows = np.array(
             [k for k in locals_ok.tolist() if lids[k] < 0], dtype=np.int64
         )
@@ -643,7 +684,7 @@ def _neighbours_in_lane_range_impl(
         ahead_vehicle: AdjacentVehicle | None = None
         if int(ahead_other[j]) >= 0:
             gap = float(ahead_gap[j])
-            speed = agent_speed[j]
+            speed = agent_speed_obj[j]
             headway = _headway(
                 gap,
                 None if speed is None else float(speed),

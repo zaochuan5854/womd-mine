@@ -21,12 +21,13 @@ short.
 
 from __future__ import annotations
 
+import math
 import weakref
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -39,6 +40,10 @@ N_STEPS = 91
 CYCLIST_ALONG_LANE_MAX_RAD = np.deg2rad(45.0)
 DT = 0.1
 TWO_PI = 2.0 * np.pi
+_ALL_STEPS = np.arange(N_STEPS, dtype=np.int64)
+_ALL_STEPS.setflags(write=False)
+_EMPTY_LANE_TEMPLATE = np.full(N_STEPS, -1, dtype=np.int64)
+_EMPTY_FLOAT_TEMPLATE = np.full(N_STEPS, np.nan, dtype=np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +129,17 @@ class LaneMatchConfig:
     turn_sign_min_lane_turn_rad: float = np.deg2rad(40.0)
     turn_sign_min_observed_rad: float = np.deg2rad(20.0)
     turn_sign_window_s: float = 1.5
+    def __hash__(self) -> int:
+        cached = getattr(self, "_hash_cache", None)
+        if cached is not None:
+            return cached
+        value = hash(
+            tuple(getattr(self, name) for name in self.__dataclass_fields__)
+        )
+        object.__setattr__(self, "_hash_cache", value)
+        return value
+
+
 
 
 @dataclass(frozen=True)
@@ -147,6 +163,17 @@ class LaneGraphConfig:
     future_max_depth: int = 40
     future_max_lane_segments: int = 60
     future_sample_step_m: float = 2.0
+    def __hash__(self) -> int:
+        cached = getattr(self, "_hash_cache", None)
+        if cached is not None:
+            return cached
+        value = hash(
+            tuple(getattr(self, name) for name in self.__dataclass_fields__)
+        )
+        object.__setattr__(self, "_hash_cache", value)
+        return value
+
+
 
 
 DEFAULT_MATCH_CONFIG = LaneMatchConfig()
@@ -158,6 +185,9 @@ DEFAULT_GRAPH_CONFIG = LaneGraphConfig()
 
 
 def _wrap_angle(a: np.ndarray | float) -> np.ndarray | float:
+    a_type = type(a)
+    if a_type is float or a_type is int:
+        return (a + math.pi) % (2.0 * math.pi) - math.pi
     return (a + np.pi) % TWO_PI - np.pi
 
 
@@ -184,21 +214,31 @@ class _LaneGeom:
     lane_type: int
 
 
-def _build_geom(lane_id: int, lane: Lane) -> _LaneGeom:
-    pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
+def _build_geom(lane_id: int, lane: Lane, points: np.ndarray | None = None) -> _LaneGeom:
+    if points is not None:
+        pts = points
+    else:
+        pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
     if len(pts) >= 2:
-        seg = np.diff(pts, axis=0)
-        seg_len = np.linalg.norm(seg, axis=1)
+        dx = pts[1:, 0] - pts[:-1, 0]
+        dy = pts[1:, 1] - pts[:-1, 1]
+        seg = np.empty((len(dx), 2), dtype=np.float64)
+        seg[:, 0] = dx
+        seg[:, 1] = dy
+        seg_len = np.sqrt(dx * dx + dy * dy)
         good = seg_len > 1e-9
-        unit = np.zeros_like(seg)
-        unit[good] = seg[good] / seg_len[good, None]
-        heading = np.zeros(len(seg), dtype=np.float64)
-        heading[good] = np.arctan2(seg[good, 1], seg[good, 0])
-        cumulative = np.concatenate(([0.0], np.cumsum(seg_len)))
+        unit = np.zeros((len(dx), 2), dtype=np.float64)
+        unit[good, 0] = dx[good] / seg_len[good]
+        unit[good, 1] = dy[good] / seg_len[good]
+        heading = np.zeros(len(dx), dtype=np.float64)
+        heading[good] = np.arctan2(dy[good], dx[good])
+        cumulative = np.empty(len(pts), dtype=np.float64)
+        cumulative[0] = 0.0
+        np.cumsum(seg_len, out=cumulative[1:])
         total = float(cumulative[-1])
         good_heading = heading[good]
         own_turn = (
-            float(np.sum(_wrap_angle(np.diff(good_heading))))
+            float(np.sum(_wrap_angle(good_heading[1:] - good_heading[:-1])))
             if len(good_heading) >= 2
             else 0.0
         )
@@ -267,44 +307,60 @@ class LaneGraph:
         self.map = map_data
         self.config = DEFAULT_GRAPH_CONFIG if config is None else config
         self._lanes: dict[int, Lane] = map_data.lanes
-        self._lane_ids = tuple(int(k) for k in self._lanes)
-        self._lane_idx = {lid: i for i, lid in enumerate(self._lane_ids)}
-        self._dense_lane_ids = np.asarray(self._lane_ids, dtype=np.int64)
-        self._dense_is_bike = np.asarray(
-            [
-                int(lane.type) == int(LaneType.BIKE_LANE)
-                for lane in self._lanes.values()
-            ],
-            dtype=np.bool_,
-        )
+        lane_ids = tuple(int(k) for k in self._lanes)
+        self._lane_ids = lane_ids
+        self._lane_idx = {lid: i for i, lid in enumerate(lane_ids)}
+        self._dense_lane_ids = np.asarray(lane_ids, dtype=np.int64)
 
         # Compact adjacency (tuples + frozensets for fast membership tests).
+        lanes_map = self._lanes
+        k_lanes = len(lane_ids)
         succ: dict[int, tuple[int, ...]] = {}
         pred: dict[int, tuple[int, ...]] = {}
         adj: dict[int, tuple[int, ...]] = {}
         lane_types: dict[int, int] = {}
-        for lane_id, lane in self._lanes.items():
-            lid = int(lane_id)
-            lane_types[lid] = int(lane.type)
-            succ[lid] = tuple(
-                int(v) for v in lane.exit_lanes if int(v) in self._lanes and int(v) != lid
-            )
-            pred[lid] = tuple(
-                int(v) for v in lane.entry_lanes if int(v) in self._lanes and int(v) != lid
-            )
+        bike_flags = np.empty(k_lanes, dtype=np.bool_)
+        bike_type = int(LaneType.BIKE_LANE)
+        for pos, lid in enumerate(lane_ids):
+            lane = lanes_map[lid]
+            ltype = int(lane.type)
+            lane_types[lid] = ltype
+            bike_flags[pos] = ltype == bike_type
+            exit_vals: list[int] = []
+            for v in lane.exit_lanes:
+                iv = v if type(v) is int else int(v)
+                if iv in lanes_map and iv != lid:
+                    exit_vals.append(iv)
+            succ[lid] = tuple(exit_vals)
+            entry_vals: list[int] = []
+            for v in lane.entry_lanes:
+                iv = v if type(v) is int else int(v)
+                if iv in lanes_map and iv != lid:
+                    entry_vals.append(iv)
+            pred[lid] = tuple(entry_vals)
             nbrs: list[int] = []
             for nb in (*lane.left_neighbors, *lane.right_neighbors):
-                nid = int(nb.lane_id)
-                if nid in self._lanes and nid != lid and nid not in nbrs:
+                raw_nid = nb.lane_id
+                nid = raw_nid if type(raw_nid) is int else int(raw_nid)
+                if nid in lanes_map and nid != lid and nid not in nbrs:
                     nbrs.append(nid)
             adj[lid] = tuple(nbrs)
+        self._dense_is_bike = bike_flags
         self._succ = succ
         self._pred = pred
+        self._lane_points_cache: dict[int, np.ndarray] = {}
+        self._lane_length_cache: dict[int, float] = {}
+        self._lane_bboxes: dict[int, tuple[float, float, float, float]] | None = None
+        self._lane_start_heading_cache: dict[int, float | None] = {}
+        self._lane_end_heading_cache: dict[int, float | None] = {}
+        self._connector_points_cache: dict[tuple[tuple[int, ...], bool], np.ndarray] = {}
+        self._transition_cache: dict[tuple[Any, ...], np.ndarray] = {}
+        self._intersection_tree_built = False
+        self._intersection_grid: tuple[Any, ...] | None = None
         self._adj = adj
-        self._succ_set = {k: frozenset(v) for k, v in succ.items()}
-        self._pred_set = {k: frozenset(v) for k, v in pred.items()}
         self._adj_set = {k: frozenset(v) for k, v in adj.items()}
         self._lane_type = lane_types
+        self._own_flow_cache: dict[int, float | None] = {}
 
         # Lazy per-lane geometry and flattened segments.
         self._geom: dict[int, _LaneGeom] = {}
@@ -328,6 +384,24 @@ class LaneGraph:
         self._lane_end = np.zeros((0, 2), dtype=np.float64)
         self._sample_lane_idx = np.zeros(0, dtype=np.int64)
         self._sample_is_bike = np.zeros(0, dtype=np.bool_)
+        self._sample_xy: np.ndarray | None = None
+        self._sample_grid: tuple[Any, ...] | None = None
+        self._grid_buf_k = 0
+        self._match_valid_times = np.empty(N_STEPS, dtype=np.int64)
+        self._match_pts = np.empty((N_STEPS, 2), dtype=np.float64)
+        self._match_h = np.empty(N_STEPS, dtype=np.float64)
+        self._match_obs = np.empty(N_STEPS, dtype=np.float64)
+        self._match_buf_lanes = -1
+        self._grid_dists = np.empty((N_STEPS, 0), dtype=np.float64)
+        self._grid_idxs = np.empty((N_STEPS, 0), dtype=np.int64)
+        self._grid_counts = np.empty(N_STEPS, dtype=np.int64)
+        self._pre_starts = np.zeros((0, 2), dtype=np.float64)
+        self._pre_ends = np.zeros((0, 2), dtype=np.float64)
+        self._raw_s0: np.ndarray | None = None
+        self._raw_s1: np.ndarray | None = None
+        self._raw_vec: np.ndarray | None = None
+        self._raw_len: np.ndarray | None = None
+        self._raw_lane_dense: np.ndarray | None = None
         self._topology_csr_ready = False
         self._succ_indptr = np.zeros(0, dtype=np.int64)
         self._succ_indices = np.zeros(0, dtype=np.int64)
@@ -343,6 +417,7 @@ class LaneGraph:
         self._groups_ready = False
         self._intersection_groups: dict[int, int] = {}
         self._turn_cache: dict[int, TurnType] = {}
+        self._connector_turn_cache: dict[int, TurnType | None] = {}
         self._merge_points_cache: list[MergePoint] | None = None
 
     # ------------------------------------------------------------------
@@ -355,7 +430,7 @@ class LaneGraph:
             lane = self._lanes.get(lid)
             if lane is None:
                 raise KeyError(lane_id)
-            geom = _build_geom(lid, lane)
+            geom = _build_geom(lid, lane, self._lane_points_cache.get(lid))
             self._geom[lid] = geom
         return geom
 
@@ -364,35 +439,18 @@ class LaneGraph:
         if self._segs_ready:
             return
         K = len(self._lane_ids)
-        s0_parts: list[np.ndarray] = []
-        s1_parts: list[np.ndarray] = []
-        lane_idx_parts: list[np.ndarray] = []
-        starts = np.full((K, 2), np.nan, dtype=np.float64)
-        ends = np.full((K, 2), np.nan, dtype=np.float64)
-        for idx, lid in enumerate(self._lane_ids):
-            pts = np.asarray(self._lanes[lid].centerline, dtype=np.float64).reshape(-1, 2)
-            if len(pts) == 0:
-                continue
-            starts[idx] = pts[0]
-            ends[idx] = pts[-1]
-            if len(pts) >= 2:
-                s0_parts.append(pts[:-1])
-                s1_parts.append(pts[1:])
-                lane_idx_parts.append(np.full(len(pts) - 1, idx, dtype=np.int64))
+        starts = self._pre_starts
+        ends = self._pre_ends
         self._lane_start = starts
         self._lane_end = ends
-        if s0_parts:
-            s0 = np.concatenate(s0_parts, axis=0)
-            s1 = np.concatenate(s1_parts, axis=0)
-            lane_idx_arr = np.concatenate(lane_idx_parts, axis=0)
-            vec = s1 - s0
-            seg_len = np.linalg.norm(vec, axis=1)
-            good = seg_len > 1e-9
-            s0 = s0[good]
-            s1 = s1[good]
-            vec = vec[good]
-            seg_len = seg_len[good]
-            lane_idx_arr = lane_idx_arr[good]
+        raw_s0 = self._raw_s0
+        if raw_s0 is not None and raw_s0.shape[0] and self._raw_len is not None:
+            good = self._raw_len > 1e-9
+            s0 = raw_s0[good]
+            s1 = self._raw_s1[good]
+            vec = self._raw_vec[good]
+            seg_len = self._raw_len[good]
+            lane_idx_arr = self._raw_lane_dense[good]
             seg_counts = np.bincount(lane_idx_arr, minlength=K).astype(np.int64)
             seg_starts = np.zeros(K, dtype=np.int64)
             if K > 1:
@@ -408,7 +466,7 @@ class LaneGraph:
         self._lane_seg_start = seg_starts
         self._lane_seg_count = seg_counts
         if len(s0):
-            lane_id_arr = np.asarray(self._lane_ids, dtype=np.int64)[lane_idx_arr]
+            lane_id_arr = self._dense_lane_ids[lane_idx_arr]
             l2 = seg_len * seg_len
             unit = vec / seg_len[:, None]
             heading = np.arctan2(vec[:, 1], vec[:, 0])
@@ -467,20 +525,24 @@ class LaneGraph:
             return
         k = len(self._lane_ids)
 
+        lane_idx = self._lane_idx
+        lane_ids = self._lane_ids
+
         def build(adj: dict[int, tuple[int, ...]]) -> tuple[np.ndarray, np.ndarray]:
             counts = np.fromiter(
-                (len(adj[lid]) for lid in self._lane_ids), dtype=np.int64, count=k
+                (len(adj[lid]) for lid in lane_ids), dtype=np.int64, count=k
             )
             indptr = np.zeros(k + 1, dtype=np.int64)
             if k:
                 np.cumsum(counts, out=indptr[1:])
             total = int(indptr[-1])
-            indices = np.empty(total, dtype=np.int64)
-            pos = 0
-            for lid in self._lane_ids:
-                for nxt in adj[lid]:
-                    indices[pos] = self._lane_idx[nxt]
-                    pos += 1
+            if total:
+                indices = np.asarray(
+                    [lane_idx[nxt] for lid in lane_ids for nxt in adj[lid]],
+                    dtype=np.int64,
+                )
+            else:
+                indices = np.zeros(0, dtype=np.int64)
             return indptr, indices
 
         self._succ_indptr, self._succ_indices = build(self._succ)
@@ -493,38 +555,246 @@ class LaneGraph:
 
     def _build_spatial_index(self) -> None:
         step = max(float(DEFAULT_MATCH_CONFIG.sample_step_m), 0.1)
+        lane_ids = self._lane_ids
+        k_lanes = len(lane_ids)
+        pre_starts = np.full((k_lanes, 2), np.nan, dtype=np.float64)
+        pre_ends = np.full((k_lanes, 2), np.nan, dtype=np.float64)
+        raw_items: list[tuple[int, np.ndarray]] = []
+        shapes_ok = True
+        for _lane_idx, (lane_id, lane) in enumerate(self._lanes.items()):
+            raw = lane.centerline
+            arr = raw if type(raw) is np.ndarray else np.asarray(raw)
+            if arr.ndim != 2 or arr.shape[1] != 2:
+                shapes_ok = False
+                break
+            raw_items.append((int(lane_id), arr))
+        if shapes_ok:
+            lengths_pts = [arr.shape[0] for _lid, arr in raw_items]
+            total_pts = int(sum(lengths_pts))
+            if total_pts:
+                flat = np.concatenate([arr for _lid, arr in raw_items], axis=0)
+                if flat.dtype != np.float64:
+                    flat = flat.astype(np.float64, copy=False)
+            else:
+                flat = np.zeros((0, 2), dtype=np.float64)
+            lengths_arr = np.asarray(lengths_pts, dtype=np.int64)
+            offsets = np.empty(k_lanes + 1, dtype=np.int64)
+            offsets[0] = 0
+            np.cumsum(lengths_arr, out=offsets[1:])
+            nonempty = lengths_arr > 0
+            if bool(np.any(nonempty)):
+                starts_pt = offsets[:-1][nonempty]
+                ends_pt = offsets[1:][nonempty] - 1
+                pre_starts[nonempty] = flat[starts_pt]
+                pre_ends[nonempty] = flat[ends_pt]
+            point_lane_pos = np.flatnonzero(lengths_arr == 1)
+            point_lanes = [raw_items[int(i)][0] for i in point_lane_pos]
+            point_xy = [flat[int(offsets[int(i)])] for i in point_lane_pos]
+            cache = self._lane_points_cache
+            starts_list = offsets[:-1].tolist()
+            ends_list = offsets[1:].tolist()
+            for (lid, _arr), a, b in zip(
+                raw_items, starts_list, ends_list, strict=True
+            ):
+                cache[lid] = flat[a:b]
+            counts = np.maximum(lengths_arr - 1, 0)
+            if total_pts and bool(np.isfinite(flat).all()):
+                nonempty_lanes = lengths_arr > 0
+                starts_b = offsets[:-1][nonempty_lanes]
+                active_ids = [
+                    lid
+                    for (lid, _arr), keep in zip(
+                        raw_items, nonempty_lanes.tolist(), strict=True
+                    )
+                    if keep
+                ]
+                if starts_b.size:
+                    mins_b = np.minimum.reduceat(flat, starts_b, axis=0)
+                    maxs_b = np.maximum.reduceat(flat, starts_b, axis=0)
+                    mins_l = mins_b.tolist()
+                    maxs_l = maxs_b.tolist()
+                    self._lane_bboxes = {
+                        lid: (mn[0], mn[1], mx[0], mx[1])
+                        for lid, mn, mx in zip(
+                            active_ids, mins_l, maxs_l, strict=True
+                        )
+                    }
+                else:
+                    self._lane_bboxes = {}
+                ends_e = offsets[1:][nonempty_lanes] - 1
+                if starts_b.size:
+                    dxe = flat[ends_e, 0] - flat[starts_b, 0]
+                    dye = flat[ends_e, 1] - flat[starts_b, 1]
+                    deg_ok = (
+                        (dxe * dxe + dye * dye > 1e-12)
+                        & np.isfinite(dxe)
+                        & np.isfinite(dye)
+                    )
+                    if bool(np.any(deg_ok)):
+                        angles_l = np.arctan2(dye, dxe).tolist()
+                        flow_cache = self._own_flow_cache
+                        for lid, ok_deg, angle in zip(
+                            active_ids, deg_ok.tolist(), angles_l, strict=True
+                        ):
+                            if ok_deg:
+                                flow_cache[lid] = angle
+            else:
+                self._lane_bboxes = None
+            total_seg = int(counts.sum())
+            if total_seg:
+                mask0 = np.ones(flat.shape[0], dtype=np.bool_)
+                ends_idx = offsets[1:] - 1
+                nonempty = lengths_arr > 0
+                mask0[ends_idx[nonempty]] = False
+                mask1 = np.ones(flat.shape[0], dtype=np.bool_)
+                starts_idx = offsets[:-1]
+                mask1[starts_idx[nonempty]] = False
+                raw_s0 = np.ascontiguousarray(flat[mask0])
+                raw_s1 = np.ascontiguousarray(flat[mask1])
+                dense_idx_arr = np.arange(k_lanes, dtype=np.int64)
+                self._raw_lane_dense = np.repeat(dense_idx_arr, counts)
+                self._raw_s0 = raw_s0
+                self._raw_s1 = raw_s1
+                self._raw_vec = raw_s1 - raw_s0
+                self._raw_len = np.linalg.norm(self._raw_vec, axis=1)
+                lane_arr = np.repeat(self._dense_lane_ids, counts)
+            else:
+                self._raw_s0 = None
+                self._raw_s1 = None
+                self._raw_vec = None
+                self._raw_len = None
+                self._raw_lane_dense = None
+                lane_arr = np.zeros(0, dtype=np.int64)
+            self._pre_starts = pre_starts
+            self._pre_ends = pre_ends
+            if total_pts == 0 and not point_xy:
+                self._sample_tree = None
+                self._sample_xy = None
+                self._sample_lane = np.zeros(0, dtype=np.int64)
+                self._sample_lane_idx = np.zeros(0, dtype=np.int64)
+                self._sample_is_bike = np.zeros(0, dtype=np.bool_)
+                self._sample_heading = np.zeros(0, dtype=np.float64)
+                self._sample_step = step
+                return
+            pts_list: list[np.ndarray] = []
+            lanes_list: list[np.ndarray] = []
+            headings_list: list[np.ndarray] = []
+            if total_seg:
+                n = np.maximum(1, np.ceil(self._raw_len / step).astype(np.int64))
+                total_samples = int(n.sum())
+                if total_samples:
+                    seg_pts = np.empty((total_samples, 2), dtype=np.float64)
+                    seg_lanes = np.empty(total_samples, dtype=np.int64)
+                    seg_headings = np.empty(total_samples, dtype=np.float64)
+                    kernels.lane_samples(
+                        self._raw_s0,
+                        self._raw_s1,
+                        lane_arr,
+                        n,
+                        step,
+                        seg_pts,
+                        seg_lanes,
+                        seg_headings,
+                    )
+                    pts_list.append(seg_pts)
+                    lanes_list.append(seg_lanes)
+                    headings_list.append(seg_headings)
+            if point_xy:
+                pts_list.append(np.asarray(point_xy, dtype=np.float64))
+                lanes_list.append(np.asarray(point_lanes, dtype=np.int64))
+                headings_list.append(np.full(len(point_xy), np.nan, dtype=np.float64))
+            if not pts_list:
+                self._sample_tree = None
+                self._sample_xy = None
+                self._sample_lane = np.zeros(0, dtype=np.int64)
+                self._sample_lane_idx = np.zeros(0, dtype=np.int64)
+                self._sample_is_bike = np.zeros(0, dtype=np.bool_)
+                self._sample_heading = np.zeros(0, dtype=np.float64)
+                self._sample_step = step
+                return
+            samples = pts_list[0] if len(pts_list) == 1 else np.concatenate(pts_list, axis=0)
+            sample_lanes = (
+                lanes_list[0] if len(lanes_list) == 1 else np.concatenate(lanes_list, axis=0)
+            )
+            self._sample_tree = None
+            self._sample_xy = (
+                samples
+                if samples.dtype == np.float64 and samples.flags.c_contiguous
+                else np.ascontiguousarray(samples, dtype=np.float64)
+            )
+            self._sample_lane = sample_lanes
+            dense_ids = self._dense_lane_ids
+            if dense_ids.shape[0] < 2 or bool(
+                np.all(dense_ids[:-1] <= dense_ids[1:])
+            ):
+                self._sample_lane_idx = np.searchsorted(dense_ids, sample_lanes)
+            else:
+                dense_order = np.argsort(dense_ids)
+                dense_sorted_ids = dense_ids[dense_order]
+                pos_arr = np.searchsorted(dense_sorted_ids, sample_lanes)
+                self._sample_lane_idx = dense_order[pos_arr]
+            self._sample_is_bike = self._dense_is_bike[self._sample_lane_idx]
+            self._sample_heading = (
+                headings_list[0]
+                if len(headings_list) == 1
+                else np.concatenate(headings_list, axis=0)
+            )
+            self._sample_step = step
+            return
+        # Unusual centreline shapes: fall back to the per-lane conversion path.
         s0_parts: list[np.ndarray] = []
         s1_parts: list[np.ndarray] = []
         lane_parts: list[np.ndarray] = []
-        point_lanes: list[int] = []
-        point_xy: list[np.ndarray] = []
-        for lane_id, lane in self._lanes.items():
+        dense_parts: list[np.ndarray] = []
+        point_lanes = []
+        point_xy = []
+        pre_starts = np.full((k_lanes, 2), np.nan, dtype=np.float64)
+        pre_ends = np.full((k_lanes, 2), np.nan, dtype=np.float64)
+        for lane_idx, (lane_id, lane) in enumerate(self._lanes.items()):
             lid = int(lane_id)
             pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
+            self._lane_points_cache[lid] = pts
+            if len(pts) >= 1:
+                pre_starts[lane_idx] = pts[0]
+                pre_ends[lane_idx] = pts[-1]
             if len(pts) >= 2:
                 s0_parts.append(pts[:-1])
                 s1_parts.append(pts[1:])
                 lane_parts.append(np.full(len(pts) - 1, lid, dtype=np.int64))
+                dense_parts.append(np.full(len(pts) - 1, lane_idx, dtype=np.int64))
             elif len(pts) == 1:
                 point_lanes.append(lid)
                 point_xy.append(pts[0])
+        self._pre_starts = pre_starts
+        self._pre_ends = pre_ends
         if not s0_parts and not point_xy:
+            self._raw_s0 = None
+            self._raw_s1 = None
+            self._raw_vec = None
+            self._raw_len = None
+            self._raw_lane_dense = None
             self._sample_tree = None
+            self._sample_xy = None
             self._sample_lane = np.zeros(0, dtype=np.int64)
             self._sample_lane_idx = np.zeros(0, dtype=np.int64)
             self._sample_is_bike = np.zeros(0, dtype=np.bool_)
             self._sample_heading = np.zeros(0, dtype=np.float64)
             self._sample_step = step
             return
-        pts_list: list[np.ndarray] = []
-        lanes_list: list[np.ndarray] = []
-        headings_list: list[np.ndarray] = []
+        pts_list = []
+        lanes_list = []
+        headings_list = []
         if s0_parts:
             s0 = np.concatenate(s0_parts, axis=0)
             s1 = np.concatenate(s1_parts, axis=0)
             lane_arr = np.concatenate(lane_parts, axis=0)
             vec = s1 - s0
             lengths = np.linalg.norm(vec, axis=1)
+            self._raw_s0 = s0
+            self._raw_s1 = s1
+            self._raw_vec = vec
+            self._raw_len = lengths
+            self._raw_lane_dense = np.concatenate(dense_parts, axis=0)
             n = np.maximum(1, np.ceil(lengths / step).astype(np.int64))
             total_samples = int(n.sum())
             if total_samples:
@@ -543,6 +813,7 @@ class LaneGraph:
             headings_list.append(np.full(len(point_xy), np.nan, dtype=np.float64))
         if not pts_list:
             self._sample_tree = None
+            self._sample_xy = None
             self._sample_lane = np.zeros(0, dtype=np.int64)
             self._sample_lane_idx = np.zeros(0, dtype=np.int64)
             self._sample_is_bike = np.zeros(0, dtype=np.bool_)
@@ -551,18 +822,204 @@ class LaneGraph:
             return
         samples = np.concatenate(pts_list, axis=0)
         sample_lanes = np.concatenate(lanes_list, axis=0)
-        self._sample_tree = cKDTree(samples)
+        self._sample_tree = None
+        self._sample_xy = np.ascontiguousarray(samples, dtype=np.float64)
         self._sample_lane = sample_lanes
         dense_order = np.argsort(self._dense_lane_ids)
         dense_sorted_ids = self._dense_lane_ids[dense_order]
-        pos = np.searchsorted(dense_sorted_ids, sample_lanes)
-        self._sample_lane_idx = dense_order[pos]
+        pos_arr = np.searchsorted(dense_sorted_ids, sample_lanes)
+        self._sample_lane_idx = dense_order[pos_arr]
         self._sample_is_bike = self._dense_is_bike[self._sample_lane_idx]
         self._sample_heading = np.concatenate(headings_list, axis=0)
         self._sample_step = step
 
+    def _ensure_sample_tree(self) -> cKDTree | None:
+        if self._sample_tree is None and self._sample_xy is not None:
+            self._sample_tree = cKDTree(self._sample_xy)
+        return self._sample_tree
+
     # ------------------------------------------------------------------
     # Geometry methods
+
+    def lane_bboxes(self) -> dict[int, tuple[float, float, float, float]]:
+        """Cached ``lid -> (minx, miny, maxx, maxy)`` of finite centreline points."""
+        cached = self._lane_bboxes
+        if cached is not None:
+            return cached
+        out: dict[int, tuple[float, float, float, float]] = {}
+        for lid in self._lane_ids:
+            pts = self._lane_points_cache.get(lid)
+            if pts is None or pts.shape[0] == 0:
+                continue
+            finite = np.isfinite(pts).all(axis=1)
+            if not bool(np.any(finite)):
+                continue
+            fpts = pts[finite]
+            out[lid] = (
+                float(fpts[:, 0].min()),
+                float(fpts[:, 1].min()),
+                float(fpts[:, 0].max()),
+                float(fpts[:, 1].max()),
+            )
+        self._lane_bboxes = out
+        return out
+
+    def lane_points(self, lane_id: int | None) -> np.ndarray:
+        """Cached (P,2) float64 centerline of one lane (empty if missing)."""
+        if lane_id is None:
+            return np.zeros((0, 2), dtype=np.float64)
+        lid = int(lane_id)
+        pts = self._lane_points_cache.get(lid)
+        if pts is not None:
+            return pts
+        lane = self._lanes.get(lid)
+        if lane is None:
+            pts = np.zeros((0, 2), dtype=np.float64)
+        else:
+            pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
+        self._lane_points_cache[lid] = pts
+        return pts
+
+    def lane_length(self, lane_id: int | None) -> float:
+        """Cached arclength of one lane centreline."""
+        if lane_id is None:
+            return 0.0
+        lid = int(lane_id)
+        cached = self._lane_length_cache.get(lid)
+        if cached is not None:
+            return cached
+        total = geometry.polyline_length(self.lane_points(lid))
+        self._lane_length_cache[lid] = total
+        return total
+
+    def lane_start_heading(self, lane_id: int | None) -> float | None:
+        """Heading of the first non-degenerate segment of one lane."""
+        if lane_id is None:
+            return None
+        lid = int(lane_id)
+        if lid in self._lane_start_heading_cache:
+            return self._lane_start_heading_cache[lid]
+        heading = geometry.polyline_start_heading(self.lane_points(lid))
+        self._lane_start_heading_cache[lid] = heading
+        return heading
+
+    def lane_end_heading(self, lane_id: int | None) -> float | None:
+        """Heading of the last non-degenerate segment of one lane."""
+        if lane_id is None:
+            return None
+        lid = int(lane_id)
+        if lid in self._lane_end_heading_cache:
+            return self._lane_end_heading_cache[lid]
+        heading = geometry.polyline_end_heading(self.lane_points(lid))
+        self._lane_end_heading_cache[lid] = heading
+        return heading
+
+    def connector_points(
+        self, lane_ids: Iterable[int], *, dedupe: bool = True
+    ) -> np.ndarray:
+        """Concatenated points of a lane chain, shared per chain.
+
+        ``dedupe`` removes consecutive duplicate points (as ``maneuvers.turns``
+        and ``maneuvers.junction_passes`` expect); raw concatenation is kept
+        for ``turn_routes.turn_connector_points``.
+        """
+        key = (tuple(int(v) for v in lane_ids), bool(dedupe))
+        cached = self._connector_points_cache.get(key)
+        if cached is not None:
+            return cached
+        parts = [
+            self.lane_points(lid)
+            for lid in key[0]
+            if self.lane_points(lid).shape[0] > 0
+        ]
+        if not parts:
+            result = np.zeros((0, 2), dtype=np.float64)
+        else:
+            pts = np.concatenate(parts, axis=0)
+            result = geometry.polyline_dedupe(pts) if dedupe else pts
+        result.setflags(write=False)
+        self._connector_points_cache[key] = result
+        return result
+
+    def near_intersection_mask(self, points: Any, radius: float) -> np.ndarray:
+        """Which points are within ``radius`` of an intersection lane sample."""
+        arr = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        n = arr.shape[0]
+        out = np.zeros(n, dtype=np.bool_)
+        if n == 0:
+            return out
+        if not self._intersection_tree_built:
+            self._ensure_groups()
+            samples = self._sample_xy
+            grid: tuple[Any, ...] | None = None
+            if samples is not None:
+                lane_ids = np.asarray(list(self._intersection_groups), dtype=np.int64)
+                if lane_ids.size:
+                    mask = np.isin(self._sample_lane, lane_ids)
+                    if bool(np.any(mask)):
+                        inter = np.ascontiguousarray(samples[mask], dtype=np.float64)
+                        cell = 5.5
+                        minx = float(inter[:, 0].min())
+                        miny = float(inter[:, 1].min())
+                        maxx = float(inter[:, 0].max())
+                        maxy = float(inter[:, 1].max())
+                        nx = int(np.floor((maxx - minx) / cell)) + 1
+                        ny = int(np.floor((maxy - miny) / cell)) + 1
+                        if nx * ny <= 250000:
+                            cx = np.floor((inter[:, 0] - minx) / cell).astype(np.int64)
+                            cy = np.floor((inter[:, 1] - miny) / cell).astype(np.int64)
+                            flat = cx + nx * cy
+                            order = np.argsort(flat)
+                            offsets = np.empty(nx * ny + 1, dtype=np.int64)
+                            offsets[0] = 0
+                            np.cumsum(
+                                np.bincount(flat, minlength=nx * ny), out=offsets[1:]
+                            )
+                            grid = (
+                                inter,
+                                offsets,
+                                np.ascontiguousarray(order, dtype=np.int64),
+                                minx,
+                                miny,
+                                cell,
+                                nx,
+                                ny,
+                            )
+            self._intersection_grid = grid
+            self._intersection_tree_built = True
+        grid = self._intersection_grid
+        if grid is None:
+            return out
+        finite = np.isfinite(arr).all(axis=1)
+        if not bool(np.any(finite)):
+            return out
+        sub = np.ascontiguousarray(arr[finite], dtype=np.float64)
+        sub_out = np.zeros(sub.shape[0], dtype=np.bool_)
+        inter, offsets, order, minx, miny, cell, nx, ny = grid
+        kernels.points_within_radius_mask(
+            sub,
+            inter,
+            offsets,
+            order,
+            minx,
+            miny,
+            cell,
+            nx,
+            ny,
+            float(radius),
+            sub_out,
+        )
+        out[finite] = sub_out
+        return out
+
+    def near_intersection_lane(self, points: Any, radius: float) -> bool:
+        """Whether any point is within ``radius`` of an intersection lane sample.
+
+        Used only as a necessary-condition screen before lane matching: the
+        matcher can assign an intersection lane only when some valid sample of
+        that lane is among its candidate samples.
+        """
+        return bool(np.any(self.near_intersection_mask(points, radius)))
 
     def project(self, lane_id: int, xy: np.ndarray | Iterable[float]) -> tuple[float, float]:
         geom = self._get_geom(lane_id)
@@ -635,31 +1092,48 @@ class LaneGraph:
     # Map topology
 
     def _own_flow_direction(self, lane_id: int) -> float | None:
-        lane = self._lanes.get(int(lane_id))
-        if lane is None:
-            return None
-        pts = lane.centerline
-        if len(pts) >= 2:
-            d0 = float(pts[-1, 0]) - float(pts[0, 0])
-            d1 = float(pts[-1, 1]) - float(pts[0, 1])
-            if (d0 * d0 + d1 * d1) > 1e-12:
-                return float(np.arctan2(d1, d0))
-            for k in range(len(pts) - 1):
-                d0 = float(pts[k + 1, 0]) - float(pts[k, 0])
-                d1 = float(pts[k + 1, 1]) - float(pts[k, 1])
+        lid = int(lane_id)
+        if lid in self._own_flow_cache:
+            return self._own_flow_cache[lid]
+        lane = self._lanes.get(lid)
+        result: float | None = None
+        if lane is not None:
+            pts = lane.centerline
+            if len(pts) >= 2:
+                d0 = float(pts[-1, 0]) - float(pts[0, 0])
+                d1 = float(pts[-1, 1]) - float(pts[0, 1])
                 if (d0 * d0 + d1 * d1) > 1e-12:
-                    return float(np.arctan2(d1, d0))
-        return None
+                    result = float(np.arctan2(d1, d0))
+                else:
+                    for k in range(len(pts) - 1):
+                        d0 = float(pts[k + 1, 0]) - float(pts[k, 0])
+                        d1 = float(pts[k + 1, 1]) - float(pts[k, 1])
+                        if (d0 * d0 + d1 * d1) > 1e-12:
+                            result = float(np.arctan2(d1, d0))
+                            break
+        self._own_flow_cache[lid] = result
+        return result
 
     def _max_angle_difference(self, lane_ids: Iterable[int]) -> float:
-        dirs = [d for lid in lane_ids if (d := self._own_flow_direction(lid)) is not None]
+        cache = self._own_flow_cache
+        dirs: list[float] = []
+        for lid in lane_ids:
+            try:
+                d = cache[lid]
+            except KeyError:
+                d = self._own_flow_direction(lid)
+            if d is not None:
+                dirs.append(d)
         if len(dirs) < 2:
             return 0.0
         best = 0.0
+        two_pi = 2.0 * math.pi
         for i in range(len(dirs)):
+            di = dirs[i]
             for j in range(i + 1, len(dirs)):
-                diff = abs(float(_wrap_angle(dirs[i] - dirs[j])))
-                best = max(best, diff)
+                diff = abs((di - dirs[j] + math.pi) % two_pi - math.pi)
+                if diff > best:
+                    best = diff
         return best
 
     def _find_crossing_pairs(self) -> set[tuple[int, int]]:
@@ -680,8 +1154,8 @@ class LaneGraph:
         k_lanes = len(self._lane_ids)
         out_mask = np.zeros(k_lanes * k_lanes, dtype=np.bool_)
         kernels.lane_crossing_pairs(
-            np.ascontiguousarray(s0, dtype=np.float64),
-            np.ascontiguousarray(s1, dtype=np.float64),
+            np.ascontiguousarray(s0),
+            np.ascontiguousarray(s1),
             self._seg_lane_idx,
             self._lane_start,
             self._lane_end,
@@ -693,55 +1167,70 @@ class LaneGraph:
             float(self.config.intersection_endpoint_margin_m),
             out_mask,
         )
-        pairs: set[tuple[int, int]] = set()
-        ids = self._lane_ids
-        for flat in np.flatnonzero(out_mask).tolist():
-            a = int(flat) // k_lanes
-            b = int(flat) % k_lanes
-            la = int(ids[a])
-            lb = int(ids[b])
-            if la != lb:
-                pairs.add((la, lb) if la < lb else (lb, la))
-        return pairs
+        flat_hits = np.flatnonzero(out_mask)
+        if flat_hits.size == 0:
+            return set()
+        a_arr = flat_hits // k_lanes
+        b_arr = flat_hits % k_lanes
+        ids_arr = self._dense_lane_ids
+        la_arr = ids_arr[a_arr]
+        lb_arr = ids_arr[b_arr]
+        keep = la_arr != lb_arr
+        if not bool(np.any(keep)):
+            return set()
+        lo_arr = np.minimum(la_arr[keep], lb_arr[keep])
+        hi_arr = np.maximum(la_arr[keep], lb_arr[keep])
+        return set(zip(lo_arr.tolist(), hi_arr.tolist(), strict=True))
 
     def _ensure_groups(self) -> None:
         if self._groups_ready:
             return
         lane_ids = list(self._lane_ids)
         uf = _UnionFind(lane_ids)
+        union = uf.union
+        find = uf.find
         seeds: set[int] = set()
+        add_seed = seeds.add
+        update_seeds = seeds.update
         for a, b in self._find_crossing_pairs():
-            uf.union(a, b)
-            seeds.add(a)
-            seeds.add(b)
+            union(a, b)
+            add_seed(a)
+            add_seed(b)
 
         threshold = self.config.intersection_divergence_rad
+        succ_map = self._succ
+        pred_map = self._pred
+        angle_diff = self._max_angle_difference
         for lid in lane_ids:
-            succ = self._succ[lid]
-            if len(succ) >= 2 and self._max_angle_difference(succ) >= threshold:
-                seeds.update(succ)
+            succ = succ_map[lid]
+            if len(succ) >= 2 and angle_diff(succ) >= threshold:
+                update_seeds(succ)
+                base = succ[0]
                 for sid in succ[1:]:
-                    uf.union(succ[0], sid)
-            pred = self._pred[lid]
-            if len(pred) >= 2 and self._max_angle_difference(pred) >= threshold:
-                seeds.update(pred)
+                    union(base, sid)
+            pred = pred_map[lid]
+            if len(pred) >= 2 and angle_diff(pred) >= threshold:
+                update_seeds(pred)
+                base = pred[0]
                 for pid in pred[1:]:
-                    uf.union(pred[0], pid)
+                    union(base, pid)
 
         # Directly adjacent seed connectors and siblings at the same node.
         for lid in list(seeds):
-            for nxt in self._succ[lid]:
+            for nxt in succ_map[lid]:
                 if nxt in seeds:
-                    uf.union(lid, nxt)
+                    union(lid, nxt)
         for lid in lane_ids:
-            succ_seed = [s for s in self._succ[lid] if s in seeds]
+            succ_seed = [s for s in succ_map[lid] if s in seeds]
             if len(succ_seed) >= 2:
+                base = succ_seed[0]
                 for sid in succ_seed[1:]:
-                    uf.union(succ_seed[0], sid)
-            pred_seed = [p for p in self._pred[lid] if p in seeds]
+                    union(base, sid)
+            pred_seed = [p for p in pred_map[lid] if p in seeds]
             if len(pred_seed) >= 2:
+                base = pred_seed[0]
                 for pid in pred_seed[1:]:
-                    uf.union(pred_seed[0], pid)
+                    union(base, pid)
 
         marked: set[int] = set(seeds)
         # Include unmarked internal split/merge or chain lanes only when their
@@ -761,17 +1250,17 @@ class LaneGraph:
                 down = [s_ for s_ in succ if s_ in marked]
                 if not up or not down:
                     continue
-                roots = {uf.find(x) for x in up + down}
+                roots = {find(x) for x in up + down}
                 if len(roots) == 1:
                     marked.add(lid)
-                    uf.union(lid, up[0])
+                    union(lid, up[0])
                     changed = True
             if not changed:
                 break
 
         roots_to_lanes: dict[int, list[int]] = defaultdict(list)
         for lid in marked:
-            roots_to_lanes[uf.find(lid)].append(lid)
+            roots_to_lanes[find(lid)].append(lid)
         group_lane_lists = sorted(roots_to_lanes.values(), key=lambda ls: min(ls))
         self._intersection_groups = {}
         for gid, ls in enumerate(group_lane_lists):
@@ -823,20 +1312,29 @@ class LaneGraph:
         self._turn_cache[lid] = result
         return result
 
-    def is_intersection_lane(self, lane_id: int) -> bool:
-        self._ensure_groups()
-        return int(lane_id) in self._intersection_groups
-
     def intersection_of(self, lane_id: int) -> int | None:
-        self._ensure_groups()
+        if not self._groups_ready:
+            self._ensure_groups()
         return self._intersection_groups.get(int(lane_id))
+
+    def intersection_groups(self) -> dict[int, int]:
+        """Lane id -> intersection group id for every intersection lane."""
+        if not self._groups_ready:
+            self._ensure_groups()
+        return self._intersection_groups
+
+    def is_intersection_lane(self, lane_id: int) -> bool:
+        if not self._groups_ready:
+            self._ensure_groups()
+        return int(lane_id) in self._intersection_groups
 
     def _lane_options(self, lane_id: int, visited: set[int]) -> set[TurnType]:
         lid = int(lane_id)
         if lid in visited:
             return set()
         visited.add(lid)
-        self._ensure_groups()
+        if not self._groups_ready:
+            self._ensure_groups()
         if lid in self._intersection_groups:
             result = {self.turn_type(lid)}
             visited.remove(lid)
@@ -856,7 +1354,8 @@ class LaneGraph:
         return result
 
     def approach_exits(self, lane_id: int) -> set[TurnType]:
-        self._ensure_groups()
+        if not self._groups_ready:
+            self._ensure_groups()
         lid = int(lane_id)
         if lid not in self._lanes:
             raise KeyError(lane_id)
@@ -865,7 +1364,8 @@ class LaneGraph:
         return self._lane_options(lid, set())
 
     def is_dedicated_left(self, lane_id: int) -> bool:
-        self._ensure_groups()
+        if not self._groups_ready:
+            self._ensure_groups()
         lid = int(lane_id)
         if lid not in self._lanes:
             raise KeyError(lane_id)
@@ -932,7 +1432,8 @@ class LaneGraph:
                 return None
 
     def _compute_merge_points(self) -> list[MergePoint]:
-        self._ensure_groups()
+        if not self._groups_ready:
+            self._ensure_groups()
         results: list[MergePoint] = []
         seen: set[tuple[int, tuple[int, ...]]] = set()
         max_heading = self.config.merge_heading_max_rad
@@ -1044,10 +1545,10 @@ def _get_interp(
 
 def _empty_track() -> LaneTrack:
     return LaneTrack(
-        lane_id=np.full(N_STEPS, -1, dtype=np.int64),
-        s=np.full(N_STEPS, np.nan, dtype=np.float32),
-        d=np.full(N_STEPS, np.nan, dtype=np.float32),
-        heading_error=np.full(N_STEPS, np.nan, dtype=np.float32),
+        lane_id=_EMPTY_LANE_TEMPLATE.copy(),
+        s=_EMPTY_FLOAT_TEMPLATE.copy(),
+        d=_EMPTY_FLOAT_TEMPLATE.copy(),
+        heading_error=_EMPTY_FLOAT_TEMPLATE.copy(),
         sequence=[(-1, 0, N_STEPS - 1)],
     )
 
@@ -1056,9 +1557,10 @@ def _runs(lane_ids: np.ndarray) -> list[tuple[int, int, int]]:
     n = len(lane_ids)
     if n == 0:
         return []
-    out_lane = np.empty(n, dtype=np.int64)
-    out_start = np.empty(n, dtype=np.int64)
-    out_end = np.empty(n, dtype=np.int64)
+    buf = np.empty((3, n), dtype=np.int64)
+    out_lane = buf[0]
+    out_start = buf[1]
+    out_end = buf[2]
     count = int(kernels.lane_runs(lane_ids, out_lane, out_start, out_end))
     return [
         (int(out_lane[i]), int(out_start[i]), int(out_end[i]))
@@ -1066,15 +1568,53 @@ def _runs(lane_ids: np.ndarray) -> list[tuple[int, int, int]]:
     ]
 
 
+_TRANSITION_LOG_CACHE: dict[object, tuple[float, ...]] = {}
+
+
+def _transition_logs(cfg: LaneMatchConfig) -> tuple[float, ...]:
+    logs = _TRANSITION_LOG_CACHE.get(cfg)
+    if logs is None:
+        logs = (
+            float(np.log(cfg.w_same)),
+            float(np.log(cfg.w_successor)),
+            float(np.log(cfg.w_predecessor)),
+            float(np.log(cfg.w_adjacent)),
+            float(np.log(cfg.w_successor_adjacent)),
+            float(np.log(cfg.w_adjacent_successor)),
+            float(np.log(cfg.w_off_enter)),
+            float(np.log(cfg.w_off_stay)),
+            float(np.log(cfg.w_off_exit)),
+            float(np.log(cfg.w_disconnected)),
+        )
+        _TRANSITION_LOG_CACHE[cfg] = logs
+    return logs
+
+
 def _transition_matrix(
     union_lanes: list[int], graph: LaneGraph, cfg: LaneMatchConfig, off_index: int
 ) -> np.ndarray:
+    cache_key = (tuple(int(lid) for lid in union_lanes), cfg)
+    cached = graph._transition_cache.get(cache_key)
+    if cached is not None:
+        return cached
     u = len(union_lanes)
     graph._ensure_topology_csr()
     union_dense = np.ascontiguousarray(
         [graph._lane_idx[int(lid)] for lid in union_lanes], dtype=np.int64
     )
     out = np.empty((u + 1, u + 1), dtype=np.float64)
+    (
+        log_same,
+        log_succ,
+        log_pred,
+        log_adj,
+        log_succ_adj,
+        log_adj_succ,
+        log_off_enter,
+        log_off_stay,
+        log_off_exit,
+        log_disconnected,
+    ) = _transition_logs(cfg)
     kernels.lane_transition_matrix(
         union_dense,
         graph._succ_indptr,
@@ -1083,19 +1623,100 @@ def _transition_matrix(
         graph._pred_indices,
         graph._adj_indptr,
         graph._adj_indices,
-        float(np.log(cfg.w_same)),
-        float(np.log(cfg.w_successor)),
-        float(np.log(cfg.w_predecessor)),
-        float(np.log(cfg.w_adjacent)),
-        float(np.log(cfg.w_successor_adjacent)),
-        float(np.log(cfg.w_adjacent_successor)),
-        float(np.log(cfg.w_off_enter)),
-        float(np.log(cfg.w_off_stay)),
-        float(np.log(cfg.w_off_exit)),
-        float(np.log(cfg.w_disconnected)),
+        log_same,
+        log_succ,
+        log_pred,
+        log_adj,
+        log_succ_adj,
+        log_adj_succ,
+        log_off_enter,
+        log_off_stay,
+        log_off_exit,
+        log_disconnected,
         out,
     )
+    graph._transition_cache[cache_key] = out
     return out
+
+
+def _sample_grid_query(
+    graph: LaneGraph,
+    pts: np.ndarray,
+    query_r: float,
+    k_query: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Uniform-grid neighbour query; ``None`` when it cannot guarantee exactness."""
+    if graph._sample_xy is None:
+        return None
+    grid = graph._sample_grid
+    if grid is None:
+        samples = graph._sample_xy
+        n_samples = samples.shape[0]
+        if n_samples == 0:
+            imagegrid: tuple[Any, ...] = ()
+        else:
+            cell = max(2.0, float(graph._sample_step))
+            minx = float(samples[:, 0].min())
+            miny = float(samples[:, 1].min())
+            maxx = float(samples[:, 0].max())
+            maxy = float(samples[:, 1].max())
+            nx = int(np.floor((maxx - minx) / cell)) + 1
+            ny = int(np.floor((maxy - miny) / cell)) + 1
+            if nx * ny > 250000:
+                imagegrid = ()
+            else:
+                cx = np.floor((samples[:, 0] - minx) / cell).astype(np.int64)
+                cy = np.floor((samples[:, 1] - miny) / cell).astype(np.int64)
+                flat = cx + nx * cy
+                order = np.argsort(flat)
+                offsets = np.empty(nx * ny + 1, dtype=np.int64)
+                offsets[0] = 0
+                np.cumsum(np.bincount(flat, minlength=nx * ny), out=offsets[1:])
+                imagegrid = (
+                    samples,
+                    offsets,
+                    np.ascontiguousarray(order, dtype=np.int64),
+                    minx,
+                    miny,
+                    cell,
+                    nx,
+                    ny,
+                )
+        graph._sample_grid = imagegrid
+        grid = imagegrid
+    if not grid:
+        return None
+    samples, offsets, cell_indices, minx, miny, cell, nx, ny = grid
+    if query_r > 3.0 * cell:
+        return None
+    t_valid = pts.shape[0]
+    if graph._grid_buf_k < k_query:
+        graph._grid_dists = np.empty((N_STEPS, k_query), dtype=np.float64)
+        graph._grid_idxs = np.empty((N_STEPS, k_query), dtype=np.int64)
+        graph._grid_counts = np.empty(N_STEPS, dtype=np.int64)
+        graph._grid_buf_k = k_query
+    dists = graph._grid_dists[:t_valid]
+    idxs = graph._grid_idxs[:t_valid]
+    counts = graph._grid_counts[:t_valid]
+    overflow = kernels.lane_grid_query(
+        samples,
+        offsets,
+        cell_indices,
+        minx,
+        miny,
+        cell,
+        nx,
+        ny,
+        pts,
+        float(query_r),
+        int(k_query),
+        dists,
+        idxs,
+        counts,
+    )
+    if overflow:
+        return None
+    return dists, idxs, counts
 
 
 def match_lanes(
@@ -1117,30 +1738,32 @@ def match_lanes(
 
     if interp is None:
         interp = _get_interp(scenario, cfg.max_gap_s)
-    valid = interp.valid[idx]
-    if not np.any(valid):
+    win_steps = (
+        max(1, int(round(cfg.turn_sign_window_s / DT)))
+        if cfg.turn_sign_penalty > 0
+        else 0
+    )
+    T_valid, headings_finite = kernels.match_prepare_inputs(
+        interp.valid[idx],
+        interp.xy[idx],
+        interp.heading[idx],
+        int(win_steps),
+        float(np.pi),
+        float(TWO_PI),
+        graph._match_valid_times,
+        graph._match_pts,
+        graph._match_h,
+        graph._match_obs,
+    )
+    T_valid = int(T_valid)
+    if T_valid == 0:
         return _empty_track()
-    xy = interp.xy[idx]
-    heading = interp.heading[idx]
-
-    agent_type = int(agents.types[idx])
-    exclude_bike = agent_type == int(AgentType.VEHICLE)
-    valid_times = np.flatnonzero(valid)
-    T_valid = len(valid_times)
-    pts_valid = np.asarray(xy[valid_times], dtype=np.float64)
-    h_valid = np.asarray(heading[valid_times], dtype=np.float64)
+    valid_times = graph._match_valid_times[:T_valid]
+    pts_valid = graph._match_pts[:T_valid]
+    h_valid = graph._match_h[:T_valid]
     if cfg.turn_sign_penalty > 0 and T_valid >= 2:
-        win_steps = max(1, int(round(cfg.turn_sign_window_s / DT)))
-        obs_delta = np.empty(T_valid, dtype=np.float64)
-        if np.all(np.isfinite(h_valid)):
-            kernels.observed_heading_delta(
-                np.ascontiguousarray(h_valid, dtype=np.float64),
-                np.ascontiguousarray(valid_times, dtype=np.int64),
-                int(win_steps),
-                float(np.pi),
-                float(TWO_PI),
-                obs_delta,
-            )
+        if headings_finite:
+            obs_delta = graph._match_obs[:T_valid]
         else:
             h_unwrapped = np.unwrap(h_valid)
             idx_lo = np.searchsorted(valid_times, valid_times - win_steps, side="left")
@@ -1151,23 +1774,137 @@ def match_lanes(
             idx_hi = np.clip(idx_hi, 0, T_valid - 1)
             obs_delta = h_unwrapped[idx_hi] - h_unwrapped[idx_lo]
     else:
-        obs_delta = np.zeros(T_valid, dtype=np.float64)
+        obs_delta = graph._match_obs[:T_valid]
+        obs_delta.fill(0.0)
 
-    # Nearby candidate lanes for all valid times via the KD-tree.
-    if graph._sample_tree is None:
-        cand_mask = np.zeros((T_valid, 0), dtype=bool)
-        union_lanes_list: list[int] = []
+    agent_type = int(agents.types[idx])
+    exclude_bike = agent_type == int(AgentType.VEHICLE)
+
+    # Nearby candidate lanes for all valid times via the grid index.
+    if graph._sample_xy is None:
+        return _empty_track()
+    query_r = math.hypot(cfg.candidate_radius_m, 0.5 * graph._sample_step) + 1e-3
+    k_query = 96
+    grid_query = _sample_grid_query(graph, pts_valid, query_r, k_query)
+    if grid_query is not None:
+        dists, idxs, neighbor_counts = grid_query
+        if not bool(neighbor_counts.any()):
+            return _empty_track()
+        exact_neighbors = True
     else:
-        query_r = float(np.hypot(cfg.candidate_radius_m, 0.5 * graph._sample_step)) + 1e-3
-        k_query = 64
-        dists, idxs = graph._sample_tree.query(
+        tree = graph._ensure_sample_tree()
+        dists, idxs = tree.query(
             pts_valid, k=k_query, distance_upper_bound=query_r
         )
-        n_samples = len(graph._sample_lane)
-        use_gate = n_samples > 0 and cfg.candidate_heading_gate_rad < np.pi
-        k_lanes = len(graph._dense_lane_ids)
-        out_active = np.empty(k_lanes, dtype=np.int64)
-        dense_mask = np.zeros((T_valid, k_lanes), dtype=np.bool_)
+        neighbor_counts = np.empty(0, dtype=np.int64)
+        exact_neighbors = False
+    n_samples = len(graph._sample_lane)
+    use_gate = n_samples > 0 and cfg.candidate_heading_gate_rad < np.pi
+    k_lanes = len(graph._dense_lane_ids)
+    graph._ensure_segments()
+    graph._ensure_topology_csr()
+    if graph._match_buf_lanes != k_lanes:
+        graph._match_active_buf = np.empty(k_lanes, dtype=np.int64)
+        graph._match_mask_buf = np.empty((N_STEPS, k_lanes), dtype=np.bool_)
+        graph._match_buf_lanes = k_lanes
+    active_buf = graph._match_active_buf
+    mask_buf = graph._match_mask_buf[:T_valid]
+    mask_buf.fill(False)
+    fast_lane_ids = _EMPTY_LANE_TEMPLATE.copy()
+    fast_s = _EMPTY_FLOAT_TEMPLATE.copy()
+    fast_d = _EMPTY_FLOAT_TEMPLATE.copy()
+    fast_herr = _EMPTY_FLOAT_TEMPLATE.copy()
+    (
+        log_same,
+        log_succ,
+        log_pred,
+        log_adj,
+        log_succ_adj,
+        log_adj_succ,
+        log_off_enter,
+        log_off_stay,
+        log_off_exit,
+        log_disconnected,
+    ) = _transition_logs(cfg)
+    fast_rc = kernels.lane_match_compact(
+            dists,
+            idxs,
+            h_valid,
+            graph._sample_heading,
+            graph._sample_lane_idx,
+            graph._sample_is_bike,
+            bool(exclude_bike),
+            bool(use_gate),
+            float(cfg.candidate_heading_gate_rad),
+            int(k_query),
+            float(TWO_PI),
+            float(np.pi),
+            graph._dense_lane_ids,
+            pts_valid,
+            obs_delta,
+            graph._seg_s0,
+            graph._seg_vec,
+            graph._seg_l2,
+            graph._seg_unit,
+            graph._seg_cum_start,
+            graph._seg_len,
+            graph._seg_heading,
+            graph._lane_seg_start,
+            graph._lane_seg_count,
+            graph._lane_own_turn,
+            graph._succ_indptr,
+            graph._succ_indices,
+            graph._pred_indptr,
+            graph._pred_indices,
+            graph._adj_indptr,
+            graph._adj_indices,
+            log_same,
+            log_succ,
+            log_pred,
+            log_adj,
+            log_succ_adj,
+            log_adj_succ,
+            log_off_enter,
+            log_off_stay,
+            log_off_exit,
+            log_disconnected,
+            float(cfg.off_lane_loglike),
+            float(cfg.off_lane_loglike - cfg.viterbi_prune_margin),
+            float(cfg.candidate_radius_m),
+            float(cfg.sigma_d_turn_m),
+            float(cfg.sigma_d_straight_m),
+            float(cfg.sigma_h_turn_rad),
+            float(cfg.sigma_h_straight_rad),
+            float(cfg.turn_lane_angle_rad),
+            float(cfg.turn_sign_penalty),
+            float(cfg.turn_sign_min_lane_turn_rad),
+            float(cfg.turn_sign_min_observed_rad),
+            valid_times,
+            N_STEPS,
+            active_buf,
+            mask_buf,
+            neighbor_counts,
+            bool(exact_neighbors),
+            fast_lane_ids,
+            fast_s,
+            fast_d,
+            fast_herr,
+        )
+    if fast_rc == 1:
+        return LaneTrack(
+            lane_id=fast_lane_ids,
+            s=fast_s,
+            d=fast_d,
+            heading_error=fast_herr,
+            sequence=_runs(fast_lane_ids),
+        )
+    if fast_rc == -2:
+        return _empty_track()
+
+    # Fallback: rare dense KD-tree rows or lanes with point/degenerate geometry.
+    if True:
+        out_active = active_buf
+        dense_mask = mask_buf
         dense_rows, active_count = kernels.lane_candidate_compact(
             np.ascontiguousarray(dists, dtype=np.float64),
             np.ascontiguousarray(idxs, dtype=np.int64),
@@ -1184,10 +1921,13 @@ def match_lanes(
             graph._dense_lane_ids,
             out_active,
             dense_mask,
+            np.empty(0, dtype=np.int64),
+            False,
         )
         # Rare dense spots can have more than k_query samples within query_r.
         if dense_rows:
-            hits = graph._sample_tree.query_ball_point(pts_valid, r=query_r)
+            tree = graph._ensure_sample_tree()
+            hits = tree.query_ball_point(pts_valid, r=query_r)
             counts = np.fromiter((len(h) for h in hits), dtype=np.int64, count=T_valid)
             total_hits = int(counts.sum())
             if total_hits == 0:

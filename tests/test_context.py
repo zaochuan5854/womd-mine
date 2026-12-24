@@ -173,3 +173,55 @@ def test_memo_key_content_config_readonly_and_invalidation():
     ctx.lane_graph = object()
     ctx.memo(("fact", a), compute)
     assert calls["n"] == count_before + 1
+
+
+def test_memo_array_key_never_aliases_changed_or_reused_arrays():
+    import gc
+
+    from womomine import context as context_module
+
+    scenario = synth.crossing_two_vehicles()
+    ctx = ScenarioContext(scenario, load_signals=False)
+    calls = {"n": 0}
+
+    def compute():
+        calls["n"] += 1
+        return np.array([float(calls["n"])])
+
+    a = np.array([1.0, 2.0])
+    r1 = ctx.memo(("array_key", a), compute)
+    assert ctx.memo(("array_key", a), compute) is r1
+    assert calls["n"] == 1
+    # Mutating the same array object must produce a different key.
+    a[0] = 9.0
+    r2 = ctx.memo(("array_key", a), compute)
+    assert r2 is not r1 and calls["n"] == 2
+    a[0] = 1.0
+    assert ctx.memo(("array_key", a), compute) is r1
+
+    # Equal content with different dtype/shape/identity: same only when equal.
+    b = np.array([1.0, 2.0])
+    assert ctx.memo(("array_key", b), compute) is r1
+    c = np.array([1.0, 2.0], dtype=np.float32)
+    r3 = ctx.memo(("array_key", c), compute)
+    assert r3 is not r1 and calls["n"] == 3
+    d = np.array([1.0, 2.0, 0.0])
+    r4 = ctx.memo(("array_key", d), compute)
+    assert r4 is not r1 and calls["n"] == 4
+
+    # Tuple/list/dict nested array keys also use content, not identity.
+    t1 = np.array([3.0, 4.0])
+    r5 = ctx.memo(("nested_key", {"x": [t1]}), compute)
+    assert ctx.memo(("nested_key", {"x": [np.array([3.0, 4.0])]}), compute) is r5
+    t1[1] = 7.0
+    assert ctx.memo(("nested_key", {"x": [t1]}), compute) is not r5
+
+    # The id-keyed cache holds only a weak reference; dropping an array
+    # removes its entry so a later object reusing the address cannot hit it.
+    e = np.array([5.0, 6.0])
+    e_id = id(e)
+    _ = ctx.memo(("life_key", e), compute)
+    assert e_id in context_module._ARRAY_KEY_CACHE
+    del e
+    gc.collect()
+    assert e_id not in context_module._ARRAY_KEY_CACHE

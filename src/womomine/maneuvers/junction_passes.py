@@ -27,14 +27,12 @@ The answers follow the shared layers:
 from __future__ import annotations
 
 import contextlib
-from collections import deque
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
 
 import numpy as np
 
-from womomine import geometry, kinematics, route_extension
+from womomine import geometry, kinematics, lane_paths, route_extension
 from womomine.context import ScenarioContext
 from womomine.events import IntentSource
 from womomine.lanes import TurnType
@@ -127,6 +125,17 @@ class JunctionPassConfig:
     approach_recover_hops: int = 6
     max_observed_heading_distance_m: float = 8.0
     waiting_connector_progress_m: float = 1.0
+    def __hash__(self) -> int:
+        cached = getattr(self, "_hash_cache", None)
+        if cached is not None:
+            return cached
+        value = hash(
+            tuple(getattr(self, name) for name in self.__dataclass_fields__)
+        )
+        object.__setattr__(self, "_hash_cache", value)
+        return value
+
+
 
 
 DEFAULT_CONFIG = JunctionPassConfig()
@@ -186,81 +195,40 @@ class JunctionPass:
 # Small geometry / lane helpers
 
 
-def _wrap_angle(value: np.ndarray | float) -> np.ndarray | float:
-    return (value + np.pi) % (2.0 * np.pi) - np.pi
-
-
-def _angle_diff_deg(a: float, b: float) -> float:
-    return float(abs(np.degrees(_wrap_angle(float(a) - float(b)))))
-
-
-def _cache_dict(ctx: ScenarioContext, name: str) -> dict[Any, Any]:
-    cache = getattr(ctx, name, None)
-    if cache is None:
-        cache = {}
-        with contextlib.suppress(Exception):
-            setattr(ctx, name, cache)
-    return cache
-
-
-def _lane_points(ctx: ScenarioContext, lane_id: int | None) -> np.ndarray:
-    if lane_id is None:
-        return np.zeros((0, 2), dtype=np.float64)
-    lid = int(lane_id)
-    cache = _cache_dict(ctx, "_junction_lane_points_cache")
-    pts = cache.get(lid)
-    if pts is not None:
-        return pts
-    lane = ctx.scenario.map.lanes.get(lid)
-    if lane is None:
-        pts = np.zeros((0, 2), dtype=np.float64)
-    else:
-        pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-    pts.setflags(write=False)
-    cache[lid] = pts
-    return pts
-
-
-def _polyline_heading(points: np.ndarray, *, at_end: bool) -> float | None:
-    if len(points) < 2:
-        return None
-    order = range(len(points) - 2, -1, -1) if at_end else range(len(points) - 1)
-    for k in order:
-        seg = points[k + 1] - points[k]
-        if float(np.linalg.norm(seg)) > 1e-9:
-            return float(np.arctan2(seg[1], seg[0]))
-    return None
-
-
-def _lane_end_heading(ctx: ScenarioContext, lane_id: int | None) -> float | None:
-    return _polyline_heading(_lane_points(ctx, lane_id), at_end=True)
-
-
-def _lane_start_heading(ctx: ScenarioContext, lane_id: int | None) -> float | None:
-    return _polyline_heading(_lane_points(ctx, lane_id), at_end=False)
-
-
-def _dedupe_points(points: np.ndarray, tol: float = 1e-6) -> np.ndarray:
-    return geometry.polyline_dedupe(points, tol)
+def _connector_points(
+    ctx: ScenarioContext, connector_lanes: tuple[int, ...]
+) -> np.ndarray:
+    return ctx.lane_graph.connector_points(connector_lanes, dedupe=True)
 
 
 def _is_connector(ctx: ScenarioContext, lane_id: int) -> bool:
     return int(lane_id) in _layout(ctx).lane_gid
 
 
+_MISSING_JP_TURN = object()
+
+
 def _connector_direction(ctx: ScenarioContext, lane_id: int) -> TurnType | None:
-    layout = _layout(ctx)
+    graph = ctx.lane_graph
     lid = int(lane_id)
-    if lid not in layout.lane_gid:
-        return None
-    if lid in layout.lane_turn:
-        return layout.lane_turn[lid]
+    cache = getattr(graph, "_connector_turn_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            graph._connector_turn_cache = cache
+        except Exception:
+            cache = None
+    if cache is not None:
+        cached = cache.get(lid, _MISSING_JP_TURN)
+        if cached is not _MISSING_JP_TURN:
+            return cached  # type: ignore[return-value]
     try:
-        direction = ctx.lane_graph.turn_type(lid)
+        result = graph.turn_type(lid) if graph.is_intersection_lane(lid) else None
     except (KeyError, ValueError):
-        return None
-    layout.lane_turn[lid] = direction
-    return direction
+        result = None
+    if cache is not None:
+        cache[lid] = result
+    return result
 
 
 def _connector_chain(
@@ -300,52 +268,14 @@ def _connector_chain(
     return tuple(chain)
 
 
-def _reachable_chains(
-    ctx: ScenarioContext, lane_id: int, direction: TurnType, config: JunctionPassConfig
-) -> list[tuple[int, ...]]:
-    """Connector chains of ``direction`` reachable from an approach lane."""
-    scenario = ctx.scenario
-    lanes = scenario.map.lanes
-    start = int(lane_id)
-    if start not in lanes:
-        return []
-    seen: set[int] = set()
-    stack: list[tuple[int, int]] = [(start, 0)]
-    firsts: list[int] = []
-    while stack:
-        cur, hops = stack.pop()
-        if cur in seen or cur not in lanes or hops > config.approach_recover_hops:
-            continue
-        seen.add(cur)
-        lane = lanes[cur]
-        for raw in lane.exit_lanes:
-            nxt = int(raw)
-            if nxt not in lanes:
-                continue
-            if _is_connector(ctx, nxt):
-                if _connector_direction(ctx, nxt) is direction and nxt not in firsts:
-                    firsts.append(nxt)
-            else:
-                stack.append((nxt, hops + 1))
-    chains: list[tuple[int, ...]] = []
-    for first in sorted(firsts):
-        chain = _connector_chain(ctx, first, direction)
-        if chain not in chains:
-            chains.append(chain)
-    return chains
-
-
-def _all_reachable_connectors(
+def _reachable_connector_lanes(
     ctx: ScenarioContext, lane_id: int, config: JunctionPassConfig
 ) -> tuple[int, ...]:
-    """All connector lanes directly reachable from an approach lane."""
-    cache = _cache_dict(ctx, "_junction_reachable_cache")
-    key = (int(lane_id), config)
-    result = cache.get(key)
-    if result is None:
-        result = _compute_reachable_connectors(ctx, int(lane_id), config)
-        cache[key] = result
-    return result
+    """Connector lanes directly reachable from an approach lane (cached)."""
+    return ctx.memo(
+        ("junction_passes.reachable", int(lane_id), config),
+        lambda: _compute_reachable_connectors(ctx, int(lane_id), config),
+    )
 
 
 def _compute_reachable_connectors(
@@ -356,10 +286,10 @@ def _compute_reachable_connectors(
     if lane_id not in lanes:
         return ()
     seen: set[int] = set()
-    queue: deque[tuple[int, int]] = deque([(lane_id, 0)])
+    stack: list[tuple[int, int]] = [(lane_id, 0)]
     found: list[int] = []
-    while queue:
-        cur, hops = queue.popleft()
+    while stack:
+        cur, hops = stack.pop()
         if cur in seen or cur not in lanes or hops > config.approach_recover_hops:
             continue
         seen.add(cur)
@@ -371,8 +301,28 @@ def _compute_reachable_connectors(
                 if nxt not in found:
                     found.append(nxt)
             else:
-                queue.append((nxt, hops + 1))
+                stack.append((nxt, hops + 1))
     return tuple(found)
+
+
+def _all_reachable_connectors(
+    ctx: ScenarioContext, lane_id: int, config: JunctionPassConfig
+) -> tuple[int, ...]:
+    return _reachable_connector_lanes(ctx, lane_id, config)
+
+
+def _reachable_chains(
+    ctx: ScenarioContext, lane_id: int, direction: TurnType, config: JunctionPassConfig
+) -> list[tuple[int, ...]]:
+    """Connector chains of ``direction`` reachable from an approach lane."""
+    chains: list[tuple[int, ...]] = []
+    for first in sorted(_reachable_connector_lanes(ctx, lane_id, config)):
+        if _connector_direction(ctx, first) is not direction:
+            continue
+        chain = _connector_chain(ctx, first, direction)
+        if chain not in chains:
+            chains.append(chain)
+    return chains
 
 
 def _directions_from_lane(
@@ -400,22 +350,19 @@ class _Layout:
     bboxes: dict[int, tuple[float, float, float, float]]
     connector_bboxes: np.ndarray  # (K,4) minx,miny,maxx,maxy of connector lanes
     lane_gid: dict[int, int]
-    lane_turn: dict[int, TurnType]
     agent_bboxes: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    near_agents: np.ndarray  # (N,) within near_intersection_m of a connector bbox
+    vehicle_mask: np.ndarray  # (N,) vehicle agents
+    valid_finite: np.ndarray  # (N,91) valid with finite xy
 
 
 def _layout(ctx: ScenarioContext) -> _Layout:
-    graph = ctx.lane_graph
-    cached = getattr(ctx, "_junction_layout_obj", None)
-    if (
-        cached is not None
-        and cached[0] is ctx.scenario.map
-        and cached[1] is graph
-    ):
+    cached = getattr(ctx, "_junction_layout_cache", None)
+    if cached is not None and cached[0] is ctx._interp and cached[1] is ctx._lane_graph:
         return cached[2]
     layout = ctx.memo(("junction_passes.layout",), lambda: _build_layout(ctx))
     with contextlib.suppress(Exception):
-        ctx._junction_layout_obj = (ctx.scenario.map, graph, layout)
+        ctx._junction_layout_cache = (ctx.interp, ctx.lane_graph, layout)
     return layout
 
 
@@ -425,31 +372,16 @@ def _build_layout(ctx: ScenarioContext) -> _Layout:
     groups: dict[int, list[int]] = {}
     lanes = scenario.map.lanes
     lane_gid: dict[int, int] = {}
-    connector_bbox_list: list[tuple[float, float, float, float]] = []
-    for raw_lid, lane in lanes.items():
+    graph_bboxes = graph.lane_bboxes()
+    lane_bboxes: dict[int, tuple[float, float, float, float]] = {}
+    for raw_lid, raw_gid in graph.intersection_groups().items():
         lid = int(raw_lid)
-        try:
-            gid = graph.intersection_of(lid)
-        except (KeyError, ValueError):
-            gid = None
-        if gid is None:
-            continue
-        gid_i = int(gid)
+        gid_i = int(raw_gid)
         lane_gid[lid] = gid_i
         groups.setdefault(gid_i, []).append(lid)
-        pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-        if pts.shape[0]:
-            finite = np.isfinite(pts).all(axis=1)
-            if np.any(finite):
-                fpts = pts[finite]
-                connector_bbox_list.append(
-                    (
-                        float(fpts[:, 0].min()),
-                        float(fpts[:, 1].min()),
-                        float(fpts[:, 0].max()),
-                        float(fpts[:, 1].max()),
-                    )
-                )
+        bbox = graph_bboxes.get(lid)
+        if bbox is not None:
+            lane_bboxes[lid] = bbox
     out_groups: dict[int, tuple[int, ...]] = {}
     approach: dict[int, set[int]] = {}
     bboxes: dict[int, tuple[float, float, float, float]] = {}
@@ -457,30 +389,26 @@ def _build_layout(ctx: ScenarioContext) -> _Layout:
         lids_sorted = tuple(sorted(lids))
         out_groups[gid] = lids_sorted
         entries: set[int] = set()
-        xs: list[float] = []
-        ys: list[float] = []
         for lid in lids_sorted:
             lane = lanes.get(lid)
             if lane is None:
                 continue
-            pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-            if pts.shape[0]:
-                finite = np.isfinite(pts).all(axis=1)
-                if np.any(finite):
-                    fpts = pts[finite]
-                    xs.extend([float(fpts[:, 0].min()), float(fpts[:, 0].max())])
-                    ys.extend([float(fpts[:, 1].min()), float(fpts[:, 1].max())])
             for raw_e in lane.entry_lanes:
                 eid = int(raw_e)
                 if eid in lanes:
                     entries.add(eid)
         approach[gid] = entries
-        if xs and ys:
-            bboxes[gid] = (min(xs), min(ys), max(xs), max(ys))
-    lane_turn: dict[int, TurnType] = {}
+        present = [lane_bboxes[lid] for lid in lids_sorted if lid in lane_bboxes]
+        if present:
+            bboxes[gid] = (
+                min(b[0] for b in present),
+                min(b[1] for b in present),
+                max(b[2] for b in present),
+                max(b[3] for b in present),
+            )
     connector_bboxes = (
-        np.asarray(connector_bbox_list, dtype=np.float64)
-        if connector_bbox_list
+        np.asarray(list(lane_bboxes.values()), dtype=np.float64)
+        if lane_bboxes
         else np.zeros((0, 4), dtype=np.float64)
     )
     interp = ctx.interp
@@ -497,42 +425,59 @@ def _build_layout(ctx: ScenarioContext) -> _Layout:
     else:
         empty = np.zeros((0,), dtype=np.float64)
         minx = maxx = miny = maxy = empty
+    margin = float(DEFAULT_CONFIG.near_intersection_m)
+    if connector_bboxes.shape[0] and minx.shape[0]:
+        near_agents = np.any(
+            ~(
+                (maxx[:, None] < connector_bboxes[None, :, 0] - margin)
+                | (minx[:, None] > connector_bboxes[None, :, 2] + margin)
+                | (maxy[:, None] < connector_bboxes[None, :, 1] - margin)
+                | (miny[:, None] > connector_bboxes[None, :, 3] + margin)
+            ),
+            axis=1,
+        ) & np.isfinite(minx) & np.isfinite(miny) & np.isfinite(maxx) & np.isfinite(maxy)
+    else:
+        near_agents = np.zeros(minx.shape[0], dtype=np.bool_)
+    vehicle_mask = np.asarray(scenario.agents.types) == int(AgentType.VEHICLE)
     return _Layout(
         groups=out_groups,
         approach_lanes={gid: tuple(sorted(v)) for gid, v in approach.items()},
         bboxes=bboxes,
         connector_bboxes=connector_bboxes,
         lane_gid=lane_gid,
-        lane_turn=lane_turn,
         agent_bboxes=(minx, miny, maxx, maxy),
+        near_agents=near_agents,
+        vehicle_mask=vehicle_mask,
+        valid_finite=(
+            valid_xy
+            if valid_xy.ndim == 2
+            else np.zeros((0, N_STEPS), dtype=np.bool_)
+        ),
     )
 
 
 def _signal_lanes(ctx: ScenarioContext) -> frozenset[int]:
-    cache = _cache_dict(ctx, "_junction_signal_cache")
-    result = cache.get("lanes")
-    if isinstance(result, frozenset):
-        return result
-    scenario = ctx.scenario
-    lanes: set[int] = set()
-    signals = scenario.signals
-    for row, raw_lid in enumerate(np.asarray(signals.lane_ids).reshape(-1).tolist()):
-        lid = int(raw_lid)
-        if np.any(np.asarray(signals.state[row]) > 0):
-            lanes.add(lid)
-    try:
-        imputed = ctx.signal_view.imputed_scenario
-    except Exception:
-        imputed = None
-    if imputed is not None:
-        raw_lanes = getattr(imputed, "lanes", None)
-        if isinstance(raw_lanes, dict):
-            for raw_lid, arr in raw_lanes.items():
-                if np.any(np.asarray(arr) > 0):
-                    lanes.add(int(raw_lid))
-    result = frozenset(lanes)
-    cache["lanes"] = result
-    return result
+    def compute() -> frozenset[int]:
+        scenario = ctx.scenario
+        lanes: set[int] = set()
+        signals = scenario.signals
+        for row, raw_lid in enumerate(
+            np.asarray(signals.lane_ids).reshape(-1).tolist()
+        ):
+            lid = int(raw_lid)
+            if np.any(np.asarray(signals.state[row]) > 0):
+                lanes.add(lid)
+        view = getattr(ctx, "signal_view", None)
+        imputed = getattr(view, "imputed_scenario", None)
+        if imputed is not None:
+            raw_lanes = getattr(imputed, "lanes", None)
+            if isinstance(raw_lanes, dict):
+                for raw_lid, arr in raw_lanes.items():
+                    if np.any(np.asarray(arr) > 0):
+                        lanes.add(int(raw_lid))
+        return frozenset(lanes)
+
+    return ctx.memo(("junction_passes.signal_lanes",), compute)
 
 
 def _lane_has_signal(ctx: ScenarioContext, lane_id: int) -> bool:
@@ -542,20 +487,18 @@ def _lane_has_signal(ctx: ScenarioContext, lane_id: int) -> bool:
 def _group_has_signal(ctx: ScenarioContext, gid: int | None) -> bool:
     if gid is None:
         return False
-    cache = _cache_dict(ctx, "_junction_group_signal_cache")
-    key = int(gid)
-    result = cache.get(key)
-    if isinstance(result, bool):
-        return result
-    layout = _layout(ctx)
-    lanes = layout.groups.get(key, ())
-    signal_lanes = _signal_lanes(ctx)
-    result = any(int(lid) in signal_lanes for lid in lanes) or any(
-        int(lid) in signal_lanes
-        for lid in layout.approach_lanes.get(key, ())
-    )
-    cache[key] = result
-    return result
+    key_gid = int(gid)
+
+    def compute() -> bool:
+        layout = _layout(ctx)
+        lanes = layout.groups.get(key_gid, ())
+        signal_lanes = _signal_lanes(ctx)
+        return any(int(lid) in signal_lanes for lid in lanes) or any(
+            int(lid) in signal_lanes
+            for lid in layout.approach_lanes.get(key_gid, ())
+        )
+
+    return ctx.memo(("junction_passes.group_signal", key_gid), compute)
 
 
 def _stop_sign_index(ctx: ScenarioContext) -> dict[int, list[tuple[float, float]]]:
@@ -572,12 +515,7 @@ def _stop_sign_index(ctx: ScenarioContext) -> dict[int, list[tuple[float, float]
                 out.setdefault(lid, []).append(xy)
         return out
 
-    cache = _cache_dict(ctx, "_junction_stop_sign_cache")
-    result = cache.get("index")
-    if result is None:
-        result = compute()
-        cache["index"] = result
-    return result
+    return ctx.memo(("junction_passes.stop_sign_index",), compute)
 
 
 def _stop_sign_info(
@@ -602,7 +540,7 @@ def _stop_sign_info(
     if not positions and approach_lane is None and connector_lanes:
         # Geometry fallback: a stop sign located near the connector start of
         # this junction also substitutes for the missing lane link.
-        first_pts = _lane_points(ctx, int(connector_lanes[0]))
+        first_pts = ctx.lane_graph.lane_points(int(connector_lanes[0]))
         if first_pts.shape[0]:
             start = first_pts[0]
             for signs in index.values():
@@ -645,64 +583,20 @@ class _ObservedRun:
 
 
 def _valid_finite(ctx: ScenarioContext, agent: int) -> np.ndarray:
-    interp = ctx.interp
-    idx = int(agent)
-    cached = getattr(ctx, "_junction_valid_cache", None)
-    if cached is None or cached[0] is not interp:
-        cache: dict[int, np.ndarray] = {}
-        cached = (interp, cache)
-        with contextlib.suppress(Exception):
-            ctx._junction_valid_cache = cached
-        cached = cached or (interp, {})
-    arr = cached[1].get(idx)
-    if arr is None:
-        valid = np.asarray(interp.valid[idx], dtype=bool)
-        finite = np.isfinite(interp.xy[idx]).all(axis=-1)
-        arr = np.ascontiguousarray(valid & finite)
-        arr.setflags(write=False)
-        cached[1][idx] = arr
-    return arr
+    mask = ctx.valid_xy_mask(int(agent))
+    return mask
 
 
 def _observed_run(ctx: ScenarioContext, agent: int) -> _ObservedRun | None:
-    idx = int(agent)
-    cache = getattr(ctx, "_junction_observed_cache", None)
-    if cache is None:
-        cache = {}
-        with contextlib.suppress(Exception):
-            ctx._junction_observed_cache = cache
-    key = (id(ctx.interp), idx)
-    if key in cache:
-        return cache[key]
-    mask = _valid_finite(ctx, idx)
-    runs = geometry.true_runs(mask)
-    if not runs:
-        cache[key] = None
+    res = geometry.observed_run_for(ctx, int(agent))
+    if res is None:
         return None
-    run = max(runs, key=lambda ab: (ab[1] - ab[0], ab[1]))
-    a, b = int(run[0]), int(run[1])
-    pts = np.asarray(ctx.interp.xy[idx, a : b + 1], dtype=np.float64).reshape(-1, 2)
-    if len(pts) >= 2:
-        keep = np.ones(len(pts), dtype=bool)
-        keep[1:] = np.linalg.norm(np.diff(pts, axis=0), axis=1) > 1e-9
-        pts = pts[keep]
-    length = geometry.polyline_length(pts) if len(pts) >= 2 else 0.0
-    result = _ObservedRun(a, b, pts, float(length))
-    cache[key] = result
-    return result
+    a, b, pts, length = res
+    return _ObservedRun(int(a), int(b), pts, float(length))
 
 
 def _speeds(ctx: ScenarioContext, agent: int) -> np.ndarray:
-    key = ("junction_passes.speeds", int(agent))
-
-    def compute() -> np.ndarray:
-        interp = ctx.interp
-        valid = np.asarray(interp.valid[agent], dtype=bool)
-        return np.asarray(
-            kinematics.speed(interp.vel[agent], valid), dtype=np.float64
-        )
-
-    return ctx.memo(key, compute)
+    return ctx.agent_speeds(int(agent))
 
 
 def _choose_exit_lane(
@@ -725,31 +619,18 @@ def _choose_exit_lane(
     if len(exits) == 1:
         return exits[0]
     conn_pts = _connector_points(ctx, connector_lanes)
-    end_h = _polyline_heading(conn_pts, at_end=True)
+    end_h = geometry.polyline_end_heading(conn_pts)
     if end_h is None:
         return sorted(exits)[0]
     best: tuple[float, int] | None = None
     for lid in exits:
-        h = _lane_start_heading(ctx, lid)
+        h = ctx.lane_graph.lane_start_heading(lid)
         if h is None:
             continue
-        diff = abs(float(_wrap_angle(h - end_h)))
+        diff = abs(float(geometry.wrap_angle(h - end_h)))
         if best is None or diff < best[0]:
             best = (diff, lid)
     return sorted(exits)[0] if best is None else best[1]
-
-
-def _connector_points(
-    ctx: ScenarioContext, connector_lanes: tuple[int, ...]
-) -> np.ndarray:
-    parts: list[np.ndarray] = []
-    for lid in connector_lanes:
-        pts = _lane_points(ctx, int(lid))
-        if len(pts):
-            parts.append(pts)
-    if not parts:
-        return np.zeros((0, 2), dtype=np.float64)
-    return _dedupe_points(np.concatenate(parts, axis=0))
 
 
 def _route_from_lanes(
@@ -782,9 +663,7 @@ def _route_from_lanes(
     if chosen_exit is not None:
         cur = chosen_exit
         seen = {cur}
-        exit_len = float(
-            geometry.polyline_length(_lane_points(ctx, cur))
-        )
+        exit_len = float(ctx.lane_graph.lane_length(cur))
         needed = max(config.route_past_turn_m, 1.0)
         while exit_len < needed + 30.0:
             lane = scenario.map.lanes.get(cur)
@@ -797,12 +676,12 @@ def _route_from_lanes(
             ]
             if not succ:
                 break
-            cur_pts = _lane_points(ctx, cur)
-            cur_h = _polyline_heading(cur_pts, at_end=True)
+            cur_pts = ctx.lane_graph.lane_points(cur)
+            cur_h = geometry.polyline_end_heading(cur_pts)
             best = None
             for sid in succ:
-                sh = _lane_start_heading(ctx, sid)
-                diff = 0.0 if sh is None or cur_h is None else abs(float(_wrap_angle(sh - cur_h)))
+                sh = ctx.lane_graph.lane_start_heading(sid)
+                diff = 0.0 if sh is None or cur_h is None else abs(float(geometry.wrap_angle(sh - cur_h)))
                 if best is None or diff < best[0]:
                     best = (diff, sid)
             if best is None:
@@ -810,12 +689,8 @@ def _route_from_lanes(
             cur = best[1]
             seen.add(cur)
             lanes.append(cur)
-            exit_len += float(geometry.polyline_length(_lane_points(ctx, cur)))
-    parts = [_lane_points(ctx, int(lid)) for lid in lanes]
-    parts = [pts for pts in parts if len(pts)]
-    if not parts:
-        return obs.copy(), observed.length
-    lane_poly = _dedupe_points(np.concatenate(parts, axis=0))
+            exit_len += float(ctx.lane_graph.lane_length(cur))
+    lane_poly, _lane_prep = lane_paths.lane_chain_polyline(ctx, lanes)
     if lane_poly.shape[0] < 2:
         return obs.copy(), observed.length
     conn_pts = _connector_points(ctx, connector_lanes)
@@ -837,17 +712,17 @@ def _route_from_lanes(
         return obs.copy(), observed.length
     heading = float("nan")
     if observed.end < N_STEPS:
-        heading = float(ctx.interp.heading[agent, observed.end])
+        heading = float(ctx.heading64(int(agent))[observed.end])
     if not np.isfinite(heading) and len(obs) >= 2:
         delta = obs[-1] - obs[-2]
         if float(np.linalg.norm(delta)) > 1e-9:
             heading = float(np.arctan2(delta[1], delta[0]))
     if not np.isfinite(heading):
-        heading = _polyline_heading(obs, at_end=True) or 0.0
+        heading = geometry.polyline_end_heading(obs) or 0.0
     route = route_extension.extend_along(
         obs, heading, lane_poly, max(target_s - float(s_now), 0.0)
     )
-    return _dedupe_points(route), observed.length
+    return geometry.polyline_dedupe(route), observed.length
 
 
 def _first_crossing(steps: np.ndarray, values: np.ndarray) -> int | None:
@@ -864,50 +739,46 @@ def _first_crossing(steps: np.ndarray, values: np.ndarray) -> int | None:
 def _crossing_times(
     ctx: ScenarioContext,
     agent: int,
-    approach_lane: int | None,
     connector_lanes: tuple[int, ...],
     stop_line_xy: np.ndarray | None,
     approach_heading: float | None,
 ) -> tuple[int | None, int | None]:
-    interp = ctx.interp
     mask = _valid_finite(ctx, agent)
-    steps = np.flatnonzero(mask)
-    if steps.size == 0:
+    if not bool(np.any(mask)):
         return None, None
-    xy = np.asarray(interp.xy[agent, steps], dtype=np.float64).reshape(-1, 2)
-    heading = np.asarray(interp.heading[agent, steps], dtype=np.float64)
-    finite_h = np.isfinite(heading)
+    xy = np.ascontiguousarray(ctx.xy64(int(agent)))
+    heading = np.ascontiguousarray(ctx.heading64(int(agent)))
     half = 0.5 * float(geometry.agent_size(ctx.scenario.agents, int(agent))[0])
-    t_enter: int | None = None
-    t_exit: int | None = None
-    if stop_line_xy is not None and approach_heading is not None and np.any(finite_h):
-        stop = np.asarray(stop_line_xy, dtype=np.float64).reshape(2)
-        fwd = np.array(
-            [np.cos(float(approach_heading)), np.sin(float(approach_heading))],
-            dtype=np.float64,
-        )
-        h = heading[finite_h]
-        xy_h = xy[finite_h]
-        direction = np.stack([np.cos(h), np.sin(h)], axis=1)
-        front = xy_h + half * direction
-        vals = (front - stop) @ fwd
-        t_enter = _first_crossing(steps[finite_h], vals)
-    if connector_lanes and np.any(finite_h):
+    has_stop = stop_line_xy is not None and approach_heading is not None
+    stop = (
+        np.asarray(stop_line_xy, dtype=np.float64).reshape(2)
+        if has_stop
+        else np.zeros(2, dtype=np.float64)
+    )
+    approach_h = float(approach_heading) if has_stop else 0.0
+    conn_end = np.zeros(2, dtype=np.float64)
+    exit_h = 0.0
+    has_conn = False
+    if connector_lanes:
         cpts = _connector_points(ctx, connector_lanes)
         if cpts.shape[0] >= 2:
-            conn_end = cpts[-1]
-            exit_h = _polyline_heading(cpts, at_end=True)
-            if exit_h is not None:
-                fwd = np.array(
-                    [np.cos(exit_h), np.sin(exit_h)], dtype=np.float64
-                )
-                h = heading[finite_h]
-                xy_h = xy[finite_h]
-                direction = np.stack([np.cos(h), np.sin(h)], axis=1)
-                rear = xy_h - half * direction
-                vals = (rear - conn_end) @ fwd
-                t_exit = _first_crossing(steps[finite_h], vals)
-    return t_enter, t_exit
+            eh = geometry.polyline_end_heading(cpts)
+            if eh is not None:
+                conn_end = np.asarray(cpts[-1], dtype=np.float64).reshape(2)
+                exit_h = float(eh)
+                has_conn = True
+    return geometry.junction_crossing_times(
+        mask,
+        xy,
+        heading,
+        half,
+        stop,
+        bool(has_stop),
+        approach_h,
+        conn_end,
+        bool(has_conn),
+        exit_h,
+    )
 
 
 def _blocked_by_ahead(
@@ -920,47 +791,22 @@ def _blocked_by_ahead(
     config: JunctionPassConfig,
 ) -> bool:
     interp = ctx.interp
-    agents = ctx.scenario.agents
-    valid = np.asarray(interp.valid[:, step], dtype=bool)
-    if not np.any(valid):
-        return False
-    types = np.asarray(agents.types)
-    idxs = np.flatnonzero(valid & (types == int(AgentType.VEHICLE)))
-    if idxs.size == 0:
-        return False
-    idxs = idxs[idxs != int(subject)]
-    if idxs.size == 0:
-        return False
-    xy = np.asarray(interp.xy[idxs, step], dtype=np.float64).reshape(-1, 2)
-    keep = np.isfinite(xy).all(axis=1)
-    if not np.any(keep):
-        return False
-    idxs = idxs[keep]
-    xy = xy[keep]
-    left = np.array([-fwd[1], fwd[0]], dtype=np.float64)
-    rel = xy - stop_line[None, :]
-    lateral = np.abs(rel @ left)
-    keep = lateral <= config.queue_lateral_m
-    if not np.any(keep):
-        return False
-    idxs = idxs[keep]
-    rel = rel[keep]
-    heading = np.asarray(interp.heading[idxs, step], dtype=np.float64)
-    keep = np.isfinite(heading)
-    if not np.any(keep):
-        return False
-    heading = heading[keep]
-    rel = rel[keep]
-    cos = np.cos(heading) * fwd[0] + np.sin(heading) * fwd[1]
-    keep = cos >= config.queue_heading_cos
-    if not np.any(keep):
-        return False
-    rel = rel[keep]
-    d_other = -(rel @ fwd)
-    keep = (d_other >= -config.queue_past_line_m) & (
-        d_other < d_subject - config.queue_min_gap_m
+    return geometry.queue_blocked_ahead(
+        interp.valid,
+        interp.xy,
+        interp.heading,
+        ctx.scenario.agents.types,
+        subject,
+        step,
+        stop_line,
+        fwd,
+        d_subject,
+        config.queue_lateral_m,
+        config.queue_past_line_m,
+        config.queue_min_gap_m,
+        config.queue_heading_cos,
+        int(AgentType.VEHICLE),
     )
-    return bool(np.any(keep))
 
 
 def _arrival_and_departure(
@@ -974,7 +820,6 @@ def _arrival_and_departure(
 ) -> tuple[int | None, int | None, bool]:
     if stop_line_xy is None or approach_heading is None:
         return None, None, False
-    interp = ctx.interp
     mask = _valid_finite(ctx, agent)
     steps = np.flatnonzero(mask)
     if steps.size == 0:
@@ -984,7 +829,7 @@ def _arrival_and_departure(
         [np.cos(float(approach_heading)), np.sin(float(approach_heading))],
         dtype=np.float64,
     )
-    xy = np.asarray(interp.xy[agent, steps], dtype=np.float64).reshape(-1, 2)
+    xy = np.asarray(ctx.xy64(int(agent))[steps], dtype=np.float64).reshape(-1, 2)
     # Longitudinal coordinate: positive before the stop line, negative past it.
     d_center = (stop[None, :] - xy) @ fwd
     half = 0.5 * float(geometry.agent_size(ctx.scenario.agents, int(agent))[0])
@@ -1071,7 +916,7 @@ def _arrive_bounds(
     first, last = int(steps[0]), int(steps[-1])
     half = 0.5 * float(geometry.agent_size(ctx.scenario.agents, int(agent))[0])
     fwd = np.array([np.cos(approach_heading), np.sin(approach_heading)])
-    to_line = float((np.asarray(stop_line_xy) - ctx.interp.xy[agent, first]) @ fwd)
+    to_line = float((np.asarray(stop_line_xy) - ctx.xy64(int(agent))[first]) @ fwd)
     if to_line - half <= 0.0:
         return float("-inf"), float(first)
     return float(last + 1), float("inf")
@@ -1084,19 +929,11 @@ def _heading_change_deg(
     end_step: int,
     config: JunctionPassConfig,
 ) -> float:
-    interp = ctx.interp
     lo = max(0, int(start_step) - int(config.heading_window_pad_steps))
     hi = min(N_STEPS - 1, int(end_step) + int(config.heading_window_pad_steps))
     valid = _valid_finite(ctx, agent)
-    heading = np.asarray(interp.heading[agent, lo : hi + 1], dtype=np.float64)
-    mask = valid[lo : hi + 1] & np.isfinite(heading)
-    h = heading[mask]
-    if h.size < 2:
-        return 0.0
-    unwrapped = np.unwrap(h)
-    net = abs(float(unwrapped[-1] - unwrapped[0]))
-    excursion = float(np.max(np.abs(unwrapped - unwrapped[0])))
-    return float(np.degrees(max(net, excursion)))
+    heading = ctx.heading64(int(agent))
+    return geometry.heading_change_degrees(heading, valid, int(lo), int(hi))
 
 
 def _recover_approach_lane(
@@ -1130,19 +967,19 @@ def _recover_approach_lane(
         return entries[0]
     if not entries:
         return None
-    first_pts = _lane_points(ctx, first)
+    first_pts = ctx.lane_graph.lane_points(first)
     if first_pts.shape[0] == 0:
         return entries[0]
     start_pt = first_pts[0]
-    start_h = _lane_start_heading(ctx, first)
+    start_h = ctx.lane_graph.lane_start_heading(first)
     best: tuple[float, int] | None = None
     for lid in entries:
-        pts = _lane_points(ctx, lid)
+        pts = ctx.lane_graph.lane_points(lid)
         if pts.shape[0] == 0:
             continue
         dist = float(np.linalg.norm(pts[-1] - start_pt))
-        h = _lane_end_heading(ctx, lid)
-        hdiff = 0.0 if h is None or start_h is None else abs(float(_wrap_angle(h - start_h)))
+        h = ctx.lane_graph.lane_end_heading(lid)
+        hdiff = 0.0 if h is None or start_h is None else abs(float(geometry.wrap_angle(h - start_h)))
         score = dist + 4.0 * hdiff
         if best is None or score < best[0]:
             best = (score, lid)
@@ -1206,46 +1043,47 @@ def _make_pass(
     config: JunctionPassConfig,
 ) -> JunctionPass:
     if approach_heading is None:
-        approach_heading = _lane_end_heading(ctx, approach_lane)
+        approach_heading = ctx.lane_graph.lane_end_heading(approach_lane)
     if approach_heading is None and connector_lanes:
         pts = _connector_points(ctx, connector_lanes)
-        approach_heading = _polyline_heading(pts, at_end=False)
-    control_key = (
-        None if approach_lane is None else int(approach_lane),
-        tuple(int(v) for v in connector_lanes),
-        intersection,
-    )
-    control_cache = _cache_dict(ctx, "_junction_control_cache")
-    cached_control = control_cache.get(control_key)
-    if cached_control is None:
+        approach_heading = geometry.polyline_start_heading(pts)
+    def compute_control() -> tuple[bool, np.ndarray | None, bool, bool]:
         has_stop_sign, sign_pos = _stop_sign_info(
             ctx, approach_lane, connector_lanes, config
         )
         has_signal = _approach_signal(ctx, approach_lane, connector_lanes, config)
         intersection_has_signal = _group_has_signal(ctx, intersection)
-        cached_control = (
+        return (
             bool(has_stop_sign),
             sign_pos,
             bool(has_signal),
             bool(intersection_has_signal),
         )
-        control_cache[control_key] = cached_control
-    has_stop_sign, sign_pos, has_signal, intersection_has_signal = cached_control
+
+    has_stop_sign, sign_pos, has_signal, intersection_has_signal = ctx.memo(
+        (
+            "junction_passes.control",
+            None if approach_lane is None else int(approach_lane),
+            tuple(int(v) for v in connector_lanes),
+            intersection,
+            config,
+        ),
+        compute_control,
+    )
     if stop_line_xy is None:
-        pts = _lane_points(ctx, approach_lane)
+        pts = ctx.lane_graph.lane_points(approach_lane)
         if pts.shape[0]:
             stop_line_xy = pts[-1].copy()
         elif sign_pos is not None:
             stop_line_xy = sign_pos.copy()
         elif connector_lanes:
-            cpts = _lane_points(ctx, int(connector_lanes[0]))
+            cpts = ctx.lane_graph.lane_points(int(connector_lanes[0]))
             if cpts.shape[0]:
                 stop_line_xy = cpts[0].copy()
     if not use_turn_times:
         t_enter, t_exit = _crossing_times(
             ctx,
             agent,
-            approach_lane,
             connector_lanes,
             stop_line_xy,
             approach_heading,
@@ -1254,20 +1092,23 @@ def _make_pass(
         t_enter, t_exit = t_enter_override, t_exit_override
     speed = _speeds(ctx, agent)
     arrival_key = (
+        "junction_passes.arrival",
         int(agent),
-        None if stop_line_xy is None else (round(float(stop_line_xy[0]), 4), round(float(stop_line_xy[1]), 4)),
-        None if approach_heading is None else round(float(approach_heading), 5),
+        None
+        if stop_line_xy is None
+        else (float(stop_line_xy[0]), float(stop_line_xy[1])),
+        None if approach_heading is None else float(approach_heading),
         t_enter,
+        config,
     )
-    arrival_cache = _cache_dict(ctx, "_junction_arrival_cache")
-    cached_arrival = arrival_cache.get(arrival_key)
-    if cached_arrival is None:
+
+    def compute_arrival() -> tuple[int | None, int | None, bool]:
         t_arrive, t_depart, arrived_by_stop = _arrival_and_departure(
             ctx, agent, speed, stop_line_xy, approach_heading, t_enter, config
         )
-        cached_arrival = (t_arrive, t_depart, bool(arrived_by_stop))
-        arrival_cache[arrival_key] = cached_arrival
-    t_arrive, t_depart, arrived_by_stop = cached_arrival
+        return t_arrive, t_depart, bool(arrived_by_stop)
+
+    t_arrive, t_depart, arrived_by_stop = ctx.memo(arrival_key, compute_arrival)
     if has_signal:
         control = ApproachControl.SIGNAL
     elif has_stop_sign:
@@ -1495,7 +1336,7 @@ def _waiting_approach_lane(
     if last_lane < 0:
         return None
     if _is_connector(ctx, last_lane):
-        xy = np.asarray(ctx.interp.xy[agent, last_t], dtype=np.float64).reshape(2)
+        xy = np.asarray(ctx.xy64(int(agent))[last_t], dtype=np.float64).reshape(2)
         try:
             s_conn, _d = ctx.lane_graph.project(last_lane, xy)
         except (KeyError, ValueError):
@@ -1519,33 +1360,56 @@ def _find_impl(
     layout = _layout(ctx)
     if not layout.groups:
         return []
-    margin = float(config.near_intersection_m)
-    bboxes = layout.connector_bboxes
-    if bboxes.shape[0] == 0:
+    if not (0 <= idx < layout.near_agents.shape[0]):
         return []
-    minxs, minys, maxxs, maxys = layout.agent_bboxes
-    if not (0 <= idx < minxs.shape[0]):
-        return []
-    minx = float(minxs[idx])
-    miny = float(minys[idx])
-    maxx = float(maxxs[idx])
-    maxy = float(maxys[idx])
-    if not (np.isfinite(minx) and np.isfinite(miny) and np.isfinite(maxx) and np.isfinite(maxy)):
-        return []
-    near_mask = ~(
-        (maxx < bboxes[:, 0] - margin)
-        | (minx > bboxes[:, 2] + margin)
-        | (maxy < bboxes[:, 1] - margin)
-        | (miny > bboxes[:, 3] + margin)
-    )
-    if not np.any(near_mask):
-        return []
+    if config.near_intersection_m == DEFAULT_CONFIG.near_intersection_m:
+        if not bool(layout.near_agents[idx]):
+            return []
+    else:
+        margin = float(config.near_intersection_m)
+        bboxes = layout.connector_bboxes
+        if bboxes.shape[0] == 0:
+            return []
+        minxs, minys, maxxs, maxys = layout.agent_bboxes
+        minx = float(minxs[idx])
+        miny = float(minys[idx])
+        maxx = float(maxxs[idx])
+        maxy = float(maxys[idx])
+        if not (
+            np.isfinite(minx)
+            and np.isfinite(miny)
+            and np.isfinite(maxx)
+            and np.isfinite(maxy)
+        ):
+            return []
+        near_mask = ~(
+            (maxx < bboxes[:, 0] - margin)
+            | (minx > bboxes[:, 2] + margin)
+            | (maxy < bboxes[:, 1] - margin)
+            | (miny > bboxes[:, 3] + margin)
+        )
+        if not np.any(near_mask):
+            return []
     mask = _valid_finite(ctx, idx)
     if not np.any(mask):
         return []
     speeds = _speeds(ctx, idx)
     finite_speeds = speeds[np.isfinite(speeds)]
     if finite_speeds.size == 0 or float(np.max(finite_speeds)) < config.min_moving_speed_mps:
+        return []
+
+    steps = np.flatnonzero(mask)
+    last_speed = (
+        float(speeds[int(steps[-1])]) if np.isfinite(speeds[int(steps[-1])]) else None
+    )
+    if (
+        not (last_speed is not None and last_speed < config.wait_speed_mps)
+        and not ctx.near_intersection_lane(idx, 5.5)
+    ):
+        # A moving vehicle can only get a pass by touching an intersection
+        # lane (a connector run or a turn fallback).  Checking the map samples
+        # before lane matching avoids assigning lanes to nearby traffic that
+        # never enters the junction.
         return []
 
     observed = _observed_run(ctx, idx)
@@ -1794,20 +1658,10 @@ def find_junction_passes(
     )
 
 
-def find_passes(
-    ctx: ScenarioContext,
-    agent: int,
-    config: JunctionPassConfig | None = None,
-) -> list[JunctionPass]:
-    """Alias of :func:`find_junction_passes`."""
-    return find_junction_passes(ctx, agent, config)
-
-
 __all__ = [
     "ApproachControl",
     "DEFAULT_CONFIG",
     "JunctionPass",
     "JunctionPassConfig",
     "find_junction_passes",
-    "find_passes",
 ]

@@ -7,6 +7,7 @@ All regions are (P,2) polygons accepted by ``evidence.assess_opponent``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,6 +54,17 @@ class RegionConfig:
     same_road_max_angle_rad: float = np.deg2rad(8.0)
     same_road_chord_m: float = 4.0  # directions are taken over this length
     same_road_step_m: float = 1.0
+    def __hash__(self) -> int:
+        cached = getattr(self, "_hash_cache", None)
+        if cached is not None:
+            return cached
+        value = hash(
+            tuple(getattr(self, name) for name in self.__dataclass_fields__)
+        )
+        object.__setattr__(self, "_hash_cache", value)
+        return value
+
+
 
 
 DEFAULT_CONFIG = RegionConfig()
@@ -119,23 +131,13 @@ def _component_route_s(points: np.ndarray, poly: Polygon) -> float:
 def _observed_polyline(
     ctx: ScenarioContext, agent: int, config: RegionConfig
 ) -> tuple[np.ndarray, float, int, int] | None:
-    interp = ctx.interp
-    valid = np.asarray(interp.valid[agent], dtype=bool) & np.isfinite(interp.xy[agent]).all(axis=-1)
-    runs = geometry.true_runs(valid)
-    if not runs:
+    res = geometry.observed_run_for(ctx, int(agent))
+    if res is None:
         return None
-    # Prefer the longest observed run; ties go to the later one because its
-    # end and continuation are what the extension needs.
-    run = max(runs, key=lambda ab: (ab[1] - ab[0], ab[1]))
-    start, end = int(run[0]), int(run[1])
-    pts = np.asarray(interp.xy[agent, start : end + 1], dtype=np.float64)
-    if len(pts) >= 2:
-        keep = np.ones(len(pts), dtype=bool)
-        keep[1:] = np.linalg.norm(np.diff(pts, axis=0), axis=1) > 1e-9
-        pts = pts[keep]
+    start, end, pts, length = res
     if len(pts) < 2:
         return None
-    length = geometry.polyline_length(pts)
+    length = float(length)
     if length < config.min_motion_m:
         return None
     return pts, length, start, end
@@ -171,8 +173,7 @@ def _agent_routes(ctx: ScenarioContext, agent: int, cfg: RegionConfig) -> list[A
     if observed is None:
         return []
     points, observed_length, _run_start, run_end = observed
-    interp = ctx.interp
-    heading = float(interp.heading[agent, int(run_end)])
+    heading = float(ctx.heading64(int(agent))[int(run_end)])
     if not np.isfinite(heading) and points.shape[0] >= 2:
         delta = points[-1] - points[-2]
         if float(np.linalg.norm(delta)) > 1e-9:
@@ -182,21 +183,22 @@ def _agent_routes(ctx: ScenarioContext, agent: int, cfg: RegionConfig) -> list[A
         raw = np.asarray(getattr(candidate, "points", candidate), dtype=np.float64).reshape(-1, 2)
         if raw.shape[0] == 0:
             continue
-        starts_at_end = float(np.linalg.norm(raw[0] - points[-1])) <= 1e-3
+        ddx = float(raw[0, 0]) - float(points[-1, 0])
+        ddy = float(raw[0, 1]) - float(points[-1, 1])
+        starts_at_end = math.sqrt(ddx * ddx + ddy * ddy) <= 1e-3
         if starts_at_end and raw.shape[0] >= 2:
             # future_paths already joined the candidate to the observation with
             # route_extension; only remove the duplicated join point.
             full = np.vstack([points, raw[1:]])
         else:
             remaining = (
-                float(np.sum(np.linalg.norm(np.diff(raw, axis=0), axis=1)))
-                if raw.shape[0] >= 2
-                else 0.0
+                geometry.polyline_length(raw) if raw.shape[0] >= 2 else 0.0
             )
             full = route_extension.extend_along(points, heading, raw, remaining)
         if full.shape[0] >= 2:
+            fd = np.diff(full, axis=0)
             keep = np.ones(full.shape[0], dtype=bool)
-            keep[1:] = np.linalg.norm(np.diff(full, axis=0), axis=1) > 1e-9
+            keep[1:] = np.sqrt(fd[:, 0] * fd[:, 0] + fd[:, 1] * fd[:, 1]) > 1e-9
             full = full[keep]
         if full.shape[0] < 2:
             continue
@@ -270,18 +272,27 @@ def _pair_sweeps(
     opponent: int,
     pts_o: np.ndarray,
     config: RegionConfig,
+    *,
+    ext_s: np.ndarray | None = None,
+    ext_o: np.ndarray | None = None,
+    half_w_s: float | None = None,
+    half_w_o: float | None = None,
 ) -> tuple[Any | None, Any | None]:
     """Sweeps restricted to the parts of each path near the other path.
 
     Parts farther than the summed half widths cannot contribute to the
     intersection, so buffering only the near pieces gives the same overlap.
     """
-    len_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
-    len_o, width_o = geometry.agent_size(ctx.scenario.agents, int(opponent))
-    half_w_s = 0.5 * float(width_s)
-    half_w_o = 0.5 * float(width_o)
-    ext_s = geometry.extend_path_ends(pts_s, 0.5 * float(len_s))
-    ext_o = geometry.extend_path_ends(pts_o, 0.5 * float(len_o))
+    if half_w_s is None or half_w_o is None:
+        len_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
+        len_o, width_o = geometry.agent_size(ctx.scenario.agents, int(opponent))
+        half_w_s = 0.5 * float(width_s)
+        half_w_o = 0.5 * float(width_o)
+    else:
+        len_s = len_o = 0.0
+    if ext_s is None or ext_o is None:
+        ext_s = geometry.extend_path_ends(pts_s, 0.5 * float(len_s))
+        ext_o = geometry.extend_path_ends(pts_o, 0.5 * float(len_o))
     if ext_s is None or ext_o is None:
         return None, None
     limit = half_w_s + half_w_o + 1e-5
@@ -414,12 +425,23 @@ def _crossing_region(
         or not _bounds_overlap(bounds_s, bounds_o)
     ):
         return None
-    if not _routes_could_overlap(ctx, subject, pts_s, opponent, pts_o):
+    length_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
+    length_o, width_o = geometry.agent_size(ctx.scenario.agents, int(opponent))
+    ext_s = geometry.extend_path_ends(pts_s, 0.5 * float(length_s))
+    ext_o = geometry.extend_path_ends(pts_o, 0.5 * float(length_o))
+    if ext_s is None or ext_o is None:
         return None
-    sweep_s, sweep_o = _pair_sweeps(ctx, subject, pts_s, opponent, pts_o, cfg)
+    margin = 0.5 * (float(width_s) + float(width_o)) + 1e-6
+    if not geometry.polylines_within_distance(ext_s, ext_o, margin):
+        return None
+    sweep_s, sweep_o = _pair_sweeps(
+        ctx, subject, pts_s, opponent, pts_o, cfg
+    )
     if sweep_s is None or sweep_o is None:
         return None
-    common = shapely.make_valid(sweep_s.intersection(sweep_o))
+    common = sweep_s.intersection(sweep_o)
+    if not common.is_valid:
+        common = shapely.make_valid(common)
     components = _polygon_components(common, cfg.min_region_area_m2)
     if not components:
         return None
@@ -807,14 +829,32 @@ def _joining_region(
         or not _bounds_overlap(bounds_s, bounds_o)
     ):
         return None
-    if not _routes_could_overlap(ctx, subject, pts_s, opponent, pts_o):
-        return None
-    sweep_s, sweep_o = _pair_sweeps(ctx, subject, pts_s, opponent, pts_o, cfg)
-    if sweep_s is None or sweep_o is None:
-        return None
     len_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
     len_o, width_o = geometry.agent_size(ctx.scenario.agents, int(opponent))
-    common = shapely.make_valid(sweep_s.intersection(sweep_o))
+    ext_s = geometry.extend_path_ends(pts_s, 0.5 * float(len_s))
+    ext_o = geometry.extend_path_ends(pts_o, 0.5 * float(len_o))
+    if ext_s is None or ext_o is None:
+        return None
+    margin = 0.5 * (float(width_s) + float(width_o)) + 1e-6
+    if not geometry.polylines_within_distance(ext_s, ext_o, margin):
+        return None
+    sweep_s, sweep_o = _pair_sweeps(
+        ctx,
+        subject,
+        pts_s,
+        opponent,
+        pts_o,
+        cfg,
+        ext_s=ext_s,
+        ext_o=ext_o,
+        half_w_s=0.5 * float(width_s),
+        half_w_o=0.5 * float(width_o),
+    )
+    if sweep_s is None or sweep_o is None:
+        return None
+    common = sweep_s.intersection(sweep_o)
+    if not common.is_valid:
+        common = shapely.make_valid(common)
     components = _polygon_components(common, cfg.min_region_area_m2)
     if not components:
         return None

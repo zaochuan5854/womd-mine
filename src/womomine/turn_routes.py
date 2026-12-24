@@ -41,27 +41,15 @@ def angle_difference_deg(a: float, b: float) -> float:
 
 
 def lane_end_heading(ctx: ScenarioContext, lane_id: int) -> float | None:
-    lane = ctx.scenario.map.lanes.get(int(lane_id))
-    if lane is None:
+    if int(lane_id) not in ctx.scenario.map.lanes:
         return None
-    pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-    for k in range(len(pts) - 2, -1, -1):
-        seg = pts[k + 1] - pts[k]
-        if float(np.linalg.norm(seg)) > 1e-9:
-            return float(np.arctan2(seg[1], seg[0]))
-    return None
+    return ctx.lane_graph.lane_end_heading(int(lane_id))
 
 
 def lane_start_heading(ctx: ScenarioContext, lane_id: int) -> float | None:
-    lane = ctx.scenario.map.lanes.get(int(lane_id))
-    if lane is None:
+    if int(lane_id) not in ctx.scenario.map.lanes:
         return None
-    pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-    for k in range(len(pts) - 1):
-        seg = pts[k + 1] - pts[k]
-        if float(np.linalg.norm(seg)) > 1e-9:
-            return float(np.arctan2(seg[1], seg[0]))
-    return None
+    return ctx.lane_graph.lane_start_heading(int(lane_id))
 
 
 def _observed_heading(ctx: ScenarioContext, agent: int) -> float | None:
@@ -78,8 +66,10 @@ def _observed_heading(ctx: ScenarioContext, agent: int) -> float | None:
 
 def _compute_base_approach_heading(ctx: ScenarioContext, agent: int) -> float | None:
     observed = _observed_heading(ctx, agent)
-    track = ctx.lane_track(agent)
     graph = ctx.lane_graph
+    if observed is not None and not ctx.near_intersection_lane(agent, 5.5):
+        return observed
+    track = ctx.lane_track(agent)
     sequence = [
         (int(lid), int(start), int(end))
         for lid, start, end in (getattr(track, "sequence", []) or [])
@@ -130,17 +120,7 @@ def approach_heading(
 
 
 def turn_connector_points(ctx: ScenarioContext, turn: Turn) -> np.ndarray:
-    parts: list[np.ndarray] = []
-    for raw_lid in turn.connector_lanes:
-        lane = ctx.scenario.map.lanes.get(int(raw_lid))
-        if lane is None:
-            continue
-        pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-        if len(pts):
-            parts.append(pts)
-    if not parts:
-        return np.zeros((0, 2), dtype=np.float64)
-    return np.vstack(parts)
+    return ctx.lane_graph.connector_points(turn.connector_lanes, dedupe=False)
 
 
 def _build_connector_line(ctx: ScenarioContext, turn: Turn) -> LineString | Any | None:

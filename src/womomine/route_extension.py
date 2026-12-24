@@ -66,29 +66,27 @@ def extend_along(
     if len(obs) == 0 or not length_m > 0.0 or not np.isfinite(heading):
         return obs.copy()
     lane = np.asarray(centreline, dtype=np.float64).reshape(-1, 2)
-    lane = lane[np.isfinite(lane).all(axis=1)]
-    if len(lane) >= 2:
-        lane = lane[np.r_[True, np.linalg.norm(np.diff(lane, axis=0), axis=1) > 1e-6]]
-    if len(lane) < 2:
-        return straight_on(obs, heading, length_m)
-    cum = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(lane, axis=0), axis=1))]
-    s, distance = kernels.polyline_project(lane, obs[-1])
-    angle = heading - kernels.lane_heading_at(lane, cum, s, CHORD_M)
-    if distance > MAX_LATERAL_OFFSET_M or np.cos(angle) < np.cos(MAX_HEADING_DIFF_RAD):
-        return straight_on(obs, heading, length_m)
-    n = max(1, int(np.ceil(length_m / (STEP_M * KEEP_EVERY)))) * KEEP_EVERY
-    driven = kernels.steer_along(
-        lane,
-        cum,
-        s,
-        obs[-1, 0],
-        obs[-1, 1],
+    if len(lane) < 2 or not np.isfinite(lane[0]).all():
+        # Preserve the original finite-row filter for unusual lanes.
+        lane = lane[np.isfinite(lane).all(axis=1)]
+        if len(lane) >= 2:
+            lane = lane[np.r_[True, np.linalg.norm(np.diff(lane, axis=0), axis=1) > 1e-6]]
+        if len(lane) < 2:
+            return straight_on(obs, heading, length_m)
+    kind, out = kernels.extend_along_kernel(
+        np.ascontiguousarray(obs, dtype=np.float64),
         float(heading),
-        n,
-        float(length_m) / n,
+        np.ascontiguousarray(lane, dtype=np.float64),
+        float(length_m),
+        STEP_M,
+        KEEP_EVERY,
         APPROACH_M,
         RESPONSE_M,
         MAX_CURVATURE,
         CHORD_M,
+        MAX_LATERAL_OFFSET_M,
+        MAX_HEADING_DIFF_RAD,
     )
-    return np.vstack([obs, driven[KEEP_EVERY - 1 :: KEEP_EVERY]])
+    if kind == 1:
+        return out
+    return straight_on(obs, heading, length_m)

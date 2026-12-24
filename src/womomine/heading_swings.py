@@ -14,6 +14,7 @@ away under a vehicle going straight gives a swing relative to that lane only.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -39,6 +40,17 @@ class HeadingSwingConfig:
     min_swing_rad: float = 0.012  # smaller rises/falls are heading noise, not a turn
     parallel_rad: float = 0.015  # angle at which the swing counts as parallel again
     zero_cross_tol_rad: float = 1e-6
+    def __hash__(self) -> int:
+        cached = getattr(self, "_hash_cache", None)
+        if cached is not None:
+            return cached
+        value = hash(
+            tuple(getattr(self, name) for name in self.__dataclass_fields__)
+        )
+        object.__setattr__(self, "_hash_cache", value)
+        return value
+
+
 
 
 DEFAULT_CONFIG = HeadingSwingConfig()
@@ -71,25 +83,29 @@ def _agent_facts(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """One memo entry per agent: xy, heading, finite, valid, first_observed."""
 
-    def compute() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-        interp = ctx.interp
-        idx = int(agent)
-        valid = np.asarray(interp.valid[idx], dtype=bool)
-        xy = np.asarray(interp.xy[idx], dtype=np.float64)
-        heading = np.asarray(interp.heading[idx], dtype=np.float64)
-        vel = np.asarray(interp.vel[idx], dtype=np.float64)
-        speed = np.linalg.norm(vel, axis=-1)
-        finite = valid & np.isfinite(xy).all(axis=-1) & np.isfinite(heading) & np.isfinite(speed)
-        finite &= speed >= config.min_speed_mps
-        observed = valid & np.isfinite(xy).all(axis=-1)
-        obs_steps = np.flatnonzero(observed)
-        first_obs = int(obs_steps[0]) if obs_steps.size else 0
-        return xy, heading, finite, valid, first_obs
-
-    return ctx.memo(
-        ("heading_swings.agent_facts", int(agent), float(config.min_speed_mps)),
-        compute,
-    )
+    interp = ctx.interp
+    cache = getattr(ctx, "_heading_facts_cache", None)
+    if cache is None or cache[0] is not interp:
+        cache = (interp, {})
+        with contextlib.suppress(Exception):
+            ctx._heading_facts_cache = cache
+    cache_key = (int(agent), float(config.min_speed_mps))
+    cached = cache[1].get(cache_key)
+    if cached is not None:
+        return cached
+    idx = int(agent)
+    valid = np.asarray(interp.valid[idx], dtype=bool)
+    xy = ctx.xy64(idx)
+    heading = ctx.heading64(idx)
+    speed = ctx.speed64(idx)
+    observed = ctx.valid_xy_mask(idx)
+    finite = observed & np.isfinite(heading) & np.isfinite(speed)
+    finite &= speed >= config.min_speed_mps
+    obs_steps = np.flatnonzero(observed)
+    first_obs = int(obs_steps[0]) if obs_steps.size else 0
+    result = (xy, heading, finite, valid, first_obs)
+    cache[1][cache_key] = result
+    return result
 
 
 def _relative_angle(

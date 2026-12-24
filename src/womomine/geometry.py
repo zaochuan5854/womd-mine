@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 import shapely
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import Polygon
 
 from womomine import kernels, kinematics
 from womomine.types import Agents, AgentType
@@ -30,14 +30,31 @@ DEFAULT_SIZES: dict[int, tuple[float, float]] = {
 
 def wrap_angle(angle: Any) -> Any:
     """Wrap radians to (-pi, pi]; works on scalars and arrays."""
+    angle_type = type(angle)
+    if angle_type is float or angle_type is int:
+        return math.pi - ((math.pi - angle) % (2.0 * math.pi))
     return np.pi - np.mod(np.pi - angle, 2.0 * np.pi)
 
 
 def true_runs(mask: Any) -> list[tuple[int, int]]:
     """Inclusive ``(start, end)`` index pairs of consecutive true values."""
-    padded = np.concatenate([[False], np.asarray(mask, dtype=bool).reshape(-1), [False]])
-    edges = np.flatnonzero(padded[1:] != padded[:-1])
-    return [(int(a), int(b) - 1) for a, b in zip(edges[::2], edges[1::2], strict=True)]
+    if type(mask) is np.ndarray and mask.dtype == np.bool_ and mask.ndim == 1:
+        arr = mask
+    else:
+        arr = np.asarray(mask, dtype=bool).reshape(-1)
+    n = arr.shape[0]
+    if n == 0:
+        return []
+    if not arr.flags.c_contiguous:
+        arr = np.ascontiguousarray(arr)
+    if not bool(arr.any()):
+        return []
+    if bool(arr.all()):
+        return [(0, n - 1)]
+    starts = np.empty(n, dtype=np.int64)
+    ends = np.empty(n, dtype=np.int64)
+    count = int(kernels.mask_true_runs(arr, starts, ends))
+    return [(int(starts[i]), int(ends[i])) for i in range(count)]
 
 
 def unit(vec: Any) -> np.ndarray | None:
@@ -60,10 +77,59 @@ def angle_between(a: Any, b: Any) -> float:
 
 def polyline_length(points: Any) -> float:
     """Arclength of a polyline; zero when it has fewer than two points."""
-    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if (
+        type(points) is np.ndarray
+        and points.dtype == np.float64
+        and points.ndim == 2
+        and points.shape[1] == 2
+        and points.flags.c_contiguous
+    ):
+        pts = points
+    else:
+        pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        if pts.shape[0] >= 2 and not pts.flags.c_contiguous:
+            pts = np.ascontiguousarray(pts)
     if pts.shape[0] < 2:
         return 0.0
-    return float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
+    lengths = np.empty(pts.shape[0] - 1, dtype=np.float64)
+    kernels.polyline_segment_lengths(pts, lengths)
+    return float(lengths.sum())
+
+
+def polyline_end_heading(points: Any) -> float | None:
+    """Direction of the last non-degenerate segment of a polyline."""
+    if (
+        type(points) is np.ndarray
+        and points.dtype == np.float64
+        and points.ndim == 2
+        and points.shape[1] == 2
+    ):
+        pts = points
+    else:
+        pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    for k in range(pts.shape[0] - 2, -1, -1):
+        seg = pts[k + 1] - pts[k]
+        if float(np.linalg.norm(seg)) > 1e-9:
+            return float(np.arctan2(seg[1], seg[0]))
+    return None
+
+
+def polyline_start_heading(points: Any) -> float | None:
+    """Direction of the first non-degenerate segment of a polyline."""
+    if (
+        type(points) is np.ndarray
+        and points.dtype == np.float64
+        and points.ndim == 2
+        and points.shape[1] == 2
+    ):
+        pts = points
+    else:
+        pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    for k in range(pts.shape[0] - 1):
+        seg = pts[k + 1] - pts[k]
+        if float(np.linalg.norm(seg)) > 1e-9:
+            return float(np.arctan2(seg[1], seg[0]))
+    return None
 
 
 def _polyline_project_ref(pts: np.ndarray, goal: np.ndarray) -> tuple[float, float]:
@@ -135,9 +201,27 @@ def _polyline_arclengths_ref(pts: np.ndarray, goals: np.ndarray) -> tuple[np.nda
 
 def polyline_arclengths(points: Any, targets: Any) -> tuple[np.ndarray, np.ndarray]:
     """Closest arclength and distance for each target point, vectorized."""
-    pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
-    goals = np.ascontiguousarray(np.asarray(targets, dtype=np.float64).reshape(-1, 2))
-    if not (np.isfinite(pts).all() and np.isfinite(goals).all()):
+    if (
+        type(points) is np.ndarray
+        and points.dtype == np.float64
+        and points.ndim == 2
+        and points.shape[1] == 2
+        and points.flags.c_contiguous
+    ):
+        pts = points
+    else:
+        pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
+    if (
+        type(targets) is np.ndarray
+        and targets.dtype == np.float64
+        and targets.ndim == 2
+        and targets.shape[1] == 2
+        and targets.flags.c_contiguous
+    ):
+        goals = targets
+    else:
+        goals = np.ascontiguousarray(np.asarray(targets, dtype=np.float64).reshape(-1, 2))
+    if not (kernels.all_finite_points(pts) and kernels.all_finite_points(goals)):
         return _polyline_arclengths_ref(pts, goals)
     out_s = np.empty(goals.shape[0], dtype=np.float64)
     out_d = np.empty(goals.shape[0], dtype=np.float64)
@@ -166,7 +250,7 @@ def polyline_distances(points: Any, polyline: Any) -> np.ndarray:
     """Distance from each point in ``points`` to a polyline, vectorized."""
     targets = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
     pts = np.ascontiguousarray(np.asarray(polyline, dtype=np.float64).reshape(-1, 2))
-    if not (np.isfinite(targets).all() and np.isfinite(pts).all()):
+    if not (kernels.all_finite_points(targets) and kernels.all_finite_points(pts)):
         return _polyline_distances_ref(targets, pts)
     out = np.empty(targets.shape[0], dtype=np.float64)
     kernels.polyline_distances(targets, pts, out)
@@ -206,7 +290,7 @@ def project_polyline_many(points: Any, queries: Any) -> tuple[np.ndarray, np.nda
     pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
     q = np.asarray(queries, dtype=np.float64).reshape(-1, 2)
     q = np.ascontiguousarray(q)
-    if not (np.isfinite(pts).all() and np.isfinite(q).all()):
+    if not (kernels.all_finite_points(pts) and kernels.all_finite_points(q)):
         # Reference computation with the same 1e-12 floor.
         if pts.shape[0] < 2:
             if pts.shape[0] == 0:
@@ -412,6 +496,7 @@ class PreparedPolyline:
         "heading_end",
         "heading_start_rev",
         "heading_end_rev",
+        "bvh",
     )
 
     def __init__(self, **kwargs: Any) -> None:
@@ -427,41 +512,64 @@ def prepare_polyline(
     need_headings: bool = True,
 ) -> PreparedPolyline:
     """Build reusable segment tables for ``points`` (P,2)."""
-    pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
-    n = pts.shape[0]
-    finite = True if assume_finite else (bool(np.isfinite(pts).all()) if n else True)
-    if n >= 2:
-        seg = np.empty((n - 1, 2), dtype=np.float64)
-        seg_len = np.empty(n - 1, dtype=np.float64)
-        cum = np.empty(n, dtype=np.float64)
-        kernels.polyline_prepare_core(pts, seg, seg_len, cum)
-        total = float(cum[-1])
-        good = seg_len > 1e-9
-        all_good = bool(good.all())
-        if all_good:
-            next_good = np.arange(len(seg), dtype=np.int64)
-            first_idx = 0
-            last_idx = len(seg) - 1
-            locate_valid = bool(finite and np.isfinite(total) and total > 1e-9)
-        elif np.any(good):
-            all_good = False
-            good_ids = np.flatnonzero(good)
-            next_good = np.empty(len(seg), dtype=np.int64)
-            last_good = int(good_ids[-1])
-            for i in range(len(seg) - 1, -1, -1):
-                if good[i]:
-                    last_good = i
-                next_good[i] = last_good
-            first_idx = int(good_ids[0])
-            last_idx = int(good_ids[-1])
-            locate_valid = bool(finite and np.isfinite(total) and total > 1e-9)
-        else:
-            all_good = False
-            next_good = np.zeros(len(seg), dtype=np.int64)
-            first_idx = 0
-            last_idx = 0
-            locate_valid = False
+    if (
+        type(points) is np.ndarray
+        and points.dtype == np.float64
+        and points.ndim == 2
+        and points.shape[1] == 2
+        and points.flags.c_contiguous
+    ):
+        pts = points
     else:
+        pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
+    n = pts.shape[0]
+    if n >= 2:
+        buf = np.empty(5 * n - 4, dtype=np.float64)
+        child_n = n - 1
+        seg = buf[0 : 2 * child_n].reshape(child_n, 2)
+        seg_len = buf[2 * child_n : 3 * child_n]
+        cum = buf[3 * child_n : 4 * child_n + 1]
+        next_good = buf[4 * child_n + 1 : 5 * child_n + 1].view(np.int64)
+        (
+            finite,
+            total,
+            first_idx,
+            last_idx,
+            all_good,
+            locate_valid,
+            minx,
+            miny,
+            maxx,
+            maxy,
+            heading_start,
+            heading_end,
+            heading_start_rev,
+            heading_end_rev,
+        ) = kernels.prepare_polyline_core_full(
+            pts,
+            seg,
+            seg_len,
+            cum,
+            next_good,
+            bool(assume_finite),
+            bool(need_bounds),
+            bool(need_headings),
+        )
+        total = float(total)
+        first_idx = int(first_idx)
+        last_idx = int(last_idx)
+        all_good = bool(all_good)
+        locate_valid = bool(locate_valid)
+        minx = float(minx)
+        maxx = float(maxx)
+        miny = float(miny)
+        maxy = float(maxy)
+        heading_start = float(heading_start)
+        heading_end = float(heading_end)
+        heading_start_rev = float(heading_start_rev)
+        heading_end_rev = float(heading_end_rev)
+    else:
+        finite = True if assume_finite else (bool(np.isfinite(pts).all()) if n else True)
         all_good = False
         seg = np.zeros((0, 2), dtype=np.float64)
         seg_len = np.zeros(0, dtype=np.float64)
@@ -471,47 +579,39 @@ def prepare_polyline(
         first_idx = 0
         last_idx = 0
         locate_valid = False
-    if need_bounds and n and finite:
-        mins = pts.min(axis=0)
-        maxs = pts.max(axis=0)
-        minx, miny = float(mins[0]), float(mins[1])
-        maxx, maxy = float(maxs[0]), float(maxs[1])
-    else:
         minx = maxx = miny = maxy = float("nan")
-    if need_headings and locate_valid and seg.shape[0] > 0:
-        f0x, f0y = float(seg[first_idx, 0]), float(seg[first_idx, 1])
-        l0x, l0y = float(seg[last_idx, 0]), float(seg[last_idx, 1])
-        heading_start = float(np.arctan2(f0y, f0x))
-        heading_end = float(np.arctan2(l0y, l0x))
-        heading_start_rev = float(np.arctan2(-l0y, -l0x))
-        heading_end_rev = float(np.arctan2(-f0y, -f0x))
-    else:
+        if need_bounds and n and finite:
+            mins = pts.min(axis=0)
+            maxs = pts.max(axis=0)
+            minx, miny = float(mins[0]), float(mins[1])
+            maxx, maxy = float(maxs[0]), float(maxs[1])
         heading_start = heading_end = heading_start_rev = heading_end_rev = float("nan")
-    return PreparedPolyline(
-        points=pts,
-        seg=seg,
-        seg_len=seg_len,
-        cum=cum,
-        total=total,
-        next_good=next_good,
-        first_idx=first_idx,
-        last_idx=last_idx,
-        finite=finite,
-        locate_valid=locate_valid,
-        all_good=all_good,
-        sample_pts=None,
-        sample_seg=None,
-        sample_len=None,
-        sample_cum=None,
-        minx=minx,
-        maxx=maxx,
-        miny=miny,
-        maxy=maxy,
-        heading_start=heading_start,
-        heading_end=heading_end,
-        heading_start_rev=heading_start_rev,
-        heading_end_rev=heading_end_rev,
-    )
+    prep = object.__new__(PreparedPolyline)
+    prep.points = pts
+    prep.seg = seg
+    prep.seg_len = seg_len
+    prep.cum = cum
+    prep.total = total
+    prep.next_good = next_good
+    prep.first_idx = first_idx
+    prep.last_idx = last_idx
+    prep.finite = finite
+    prep.locate_valid = locate_valid
+    prep.all_good = all_good
+    prep.sample_pts = None
+    prep.sample_seg = None
+    prep.sample_len = None
+    prep.sample_cum = None
+    prep.minx = minx
+    prep.maxx = maxx
+    prep.miny = miny
+    prep.maxy = maxy
+    prep.heading_start = heading_start
+    prep.heading_end = heading_end
+    prep.heading_start_rev = heading_start_rev
+    prep.heading_end_rev = heading_end_rev
+    prep.bvh = None
+    return prep
 
 
 def _ensure_sample_tables(prep: PreparedPolyline) -> None:
@@ -522,6 +622,15 @@ def _ensure_sample_tables(prep: PreparedPolyline) -> None:
         prep.sample_seg = np.zeros((0, 2), dtype=np.float64)
         prep.sample_len = np.zeros(0, dtype=np.float64)
         prep.sample_cum = np.zeros(1, dtype=np.float64)
+        return
+    if prep.all_good and prep.seg_len.shape[0] > 0:
+        sample_cum = np.empty(prep.seg_len.shape[0] + 1, dtype=np.float64)
+        sample_cum[0] = 0.0
+        np.cumsum(prep.seg_len, out=sample_cum[1:])
+        prep.sample_pts = prep.points
+        prep.sample_seg = prep.seg
+        prep.sample_len = prep.seg_len
+        prep.sample_cum = sample_cum
         return
     good = prep.seg_len > 1e-9
     good_ids = np.flatnonzero(good)
@@ -544,16 +653,62 @@ def _ensure_sample_tables(prep: PreparedPolyline) -> None:
     prep.sample_cum = sample_cum
 
 
+def _prepared_bvh(
+    prep: PreparedPolyline,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Lazily built segment AABB tree for prepared polylines with >=2 segments."""
+    n_seg = prep.points.shape[0] - 1
+    if n_seg < 2:
+        return None
+    bvh = prep.bvh
+    if bvh is None:
+        bbox = np.empty((4 * n_seg + 4, 4), dtype=np.float64)
+        leaf = np.full(4 * n_seg + 4, -1, dtype=np.int64)
+        kernels.build_segment_bvh(prep.points, bbox, leaf)
+        bvh = (bbox, leaf)
+        prep.bvh = bvh
+    return bvh
+
+
 def prepared_locate_sd(prep: PreparedPolyline, xy: Any) -> tuple[Any, Any]:
     """``(s, d)`` of one point or an array of points against ``prep``."""
-    q = np.asarray(xy, dtype=np.float64)
-    single = q.ndim == 1
-    arr = np.ascontiguousarray(q.reshape(-1, 2))
+    if (
+        type(xy) is np.ndarray
+        and xy.dtype == np.float64
+        and xy.ndim == 2
+        and xy.shape[1] == 2
+        and xy.flags.c_contiguous
+    ):
+        single = False
+        arr = xy
+    else:
+        q = np.asarray(xy, dtype=np.float64)
+        single = q.ndim == 1
+        arr = np.ascontiguousarray(q.reshape(-1, 2))
     n = arr.shape[0]
-    s_out = np.full(n, np.nan, dtype=np.float64)
-    d_out = np.full(n, np.nan, dtype=np.float64)
     if n and prep.locate_valid:
-        kernels.polyline_locate_many_sd(
+        if n == 1:
+            s_val, d_val, _px, _py, _tx, _ty = kernels.polyline_locate_single(
+                prep.points,
+                prep.seg,
+                prep.seg_len,
+                prep.cum,
+                prep.next_good,
+                prep.first_idx,
+                prep.last_idx,
+                prep.total,
+                float(arr[0, 0]),
+                float(arr[0, 1]),
+            )
+            if single:
+                return float(s_val), float(d_val)
+            return (
+                np.array([s_val], dtype=np.float64),
+                np.array([d_val], dtype=np.float64),
+            )
+        s_out = np.empty(n, dtype=np.float64)
+        d_out = np.empty(n, dtype=np.float64)
+        kernels.polyline_locate_many_sd_blocks(
             prep.points,
             prep.seg,
             prep.seg_len,
@@ -566,6 +721,9 @@ def prepared_locate_sd(prep: PreparedPolyline, xy: Any) -> tuple[Any, Any]:
             s_out,
             d_out,
         )
+    else:
+        s_out = np.full(n, np.nan, dtype=np.float64)
+        d_out = np.full(n, np.nan, dtype=np.float64)
     if single:
         return float(s_out[0]), float(d_out[0])
     return s_out, d_out
@@ -655,13 +813,13 @@ def prepared_locate_full_many(
     """Batch ``(s, d, closest_xy, tangent)`` against ``prep``."""
     arr = np.ascontiguousarray(np.asarray(xy, dtype=np.float64).reshape(-1, 2))
     n = arr.shape[0]
-    s_out = np.full(n, np.nan, dtype=np.float64)
-    d_out = np.full(n, np.nan, dtype=np.float64)
-    px = np.empty(n, dtype=np.float64)
-    py = np.empty(n, dtype=np.float64)
-    tx = np.empty(n, dtype=np.float64)
-    ty = np.empty(n, dtype=np.float64)
     if n and prep.locate_valid:
+        s_out = np.empty(n, dtype=np.float64)
+        d_out = np.empty(n, dtype=np.float64)
+        px = np.empty(n, dtype=np.float64)
+        py = np.empty(n, dtype=np.float64)
+        tx = np.empty(n, dtype=np.float64)
+        ty = np.empty(n, dtype=np.float64)
         kernels.polyline_locate_many_full(
             prep.points,
             prep.seg,
@@ -680,10 +838,12 @@ def prepared_locate_full_many(
             ty,
         )
     else:
-        px.fill(np.nan)
-        py.fill(np.nan)
-        tx.fill(np.nan)
-        ty.fill(np.nan)
+        s_out = np.full(n, np.nan, dtype=np.float64)
+        d_out = np.full(n, np.nan, dtype=np.float64)
+        px = np.full(n, np.nan, dtype=np.float64)
+        py = np.full(n, np.nan, dtype=np.float64)
+        tx = np.full(n, np.nan, dtype=np.float64)
+        ty = np.full(n, np.nan, dtype=np.float64)
     pos = np.column_stack((px, py))
     tangents = np.column_stack((tx, ty))
     return s_out, d_out, pos, tangents
@@ -788,6 +948,31 @@ def prepared_heading(prep: PreparedPolyline, s: float) -> float | None:
     return float(np.arctan2(ty, tx))
 
 
+def follow_slice_prepared(
+    prep: PreparedPolyline,
+    junction: Any,
+    direction: int,
+    max_distance: float,
+) -> tuple[np.ndarray, float]:
+    """Ordered slice of ``prep`` leaving ``junction`` in ``direction`` + length."""
+    j = np.asarray(junction, dtype=np.float64).reshape(2)
+    out_pts = np.empty((prep.points.shape[0] + 1, 2), dtype=np.float64)
+    count, length = kernels.follow_slice_indices(
+        prep.points,
+        prep.cum,
+        float(j[0]),
+        float(j[1]),
+        int(direction),
+        float(max_distance),
+        out_pts,
+    )
+    count = int(count)
+    length = float(length)
+    if count < 2:
+        return np.zeros((0, 2), dtype=np.float64), 0.0
+    return out_pts[:count], length
+
+
 def prepared_relative_heading(
     prep: PreparedPolyline,
     xy: Any,
@@ -797,16 +982,41 @@ def prepared_relative_heading(
     window: int,
 ) -> np.ndarray:
     """Smoothed heading minus path direction (NaN where unavailable)."""
-    h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    if (
+        type(heading) is np.ndarray
+        and heading.dtype == np.float64
+        and heading.ndim == 1
+        and heading.flags.c_contiguous
+    ):
+        h = heading
+    else:
+        h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
     n = h.shape[0]
-    out = np.full(n, np.nan, dtype=np.float64)
     if prep.points.shape[0] < 2 or prep.seg.shape[0] < 1 or not prep.finite or n == 0:
-        return out
-    q = np.ascontiguousarray(np.asarray(xy, dtype=np.float64).reshape(-1, 2))
+        return np.full(n, np.nan, dtype=np.float64)
+    if (
+        type(xy) is np.ndarray
+        and xy.dtype == np.float64
+        and xy.ndim == 2
+        and xy.shape[1] == 2
+        and xy.flags.c_contiguous
+    ):
+        q = xy
+    else:
+        q = np.ascontiguousarray(np.asarray(xy, dtype=np.float64).reshape(-1, 2))
     if q.shape[0] != n:
-        return out
-    f = np.ascontiguousarray(np.asarray(finite, dtype=np.bool_).reshape(-1))
-    kernels.relative_heading_prepared(
+        return np.full(n, np.nan, dtype=np.float64)
+    if (
+        type(finite) is np.ndarray
+        and finite.dtype == np.bool_
+        and finite.ndim == 1
+        and finite.flags.c_contiguous
+    ):
+        f = finite
+    else:
+        f = np.ascontiguousarray(np.asarray(finite, dtype=np.bool_).reshape(-1))
+    out = np.empty(n, dtype=np.float64)
+    kernels.relative_heading_prepared_blocks(
         prep.points,
         prep.seg,
         prep.seg_len,
@@ -832,20 +1042,28 @@ def extract_heading_swings(
     first_obs: int,
 ) -> list[tuple[int, int, int, int, float, float, float, bool, bool, bool]]:
     """Raw swing tuples from a relative-angle series (see heading_swings)."""
-    arr = np.ascontiguousarray(np.asarray(angle, dtype=np.float64).reshape(-1))
+    if (
+        type(angle) is np.ndarray
+        and angle.dtype == np.float64
+        and angle.ndim == 1
+        and angle.flags.c_contiguous
+    ):
+        arr = angle
+    else:
+        arr = np.ascontiguousarray(np.asarray(angle, dtype=np.float64).reshape(-1))
     n = arr.shape[0]
     if n < 2:
         return []
-    side_out = np.zeros(n, dtype=np.int64)
-    t_start_out = np.zeros(n, dtype=np.int64)
-    t_peak_out = np.zeros(n, dtype=np.int64)
-    t_end_out = np.zeros(n, dtype=np.int64)
-    start_rad_out = np.zeros(n, dtype=np.float64)
-    peak_rad_out = np.zeros(n, dtype=np.float64)
-    end_rad_out = np.zeros(n, dtype=np.float64)
-    grew_out = np.zeros(n, dtype=np.bool_)
-    start_obs_out = np.zeros(n, dtype=np.bool_)
-    end_obs_out = np.zeros(n, dtype=np.bool_)
+    side_out = np.empty(n, dtype=np.int64)
+    t_start_out = np.empty(n, dtype=np.int64)
+    t_peak_out = np.empty(n, dtype=np.int64)
+    t_end_out = np.empty(n, dtype=np.int64)
+    start_rad_out = np.empty(n, dtype=np.float64)
+    peak_rad_out = np.empty(n, dtype=np.float64)
+    end_rad_out = np.empty(n, dtype=np.float64)
+    grew_out = np.empty(n, dtype=np.bool_)
+    start_obs_out = np.empty(n, dtype=np.bool_)
+    end_obs_out = np.empty(n, dtype=np.bool_)
     count = int(
         kernels.heading_swings_extract(
             arr,
@@ -894,8 +1112,24 @@ def heading_turn_delta(
     hi = min(base - 1, int(t1))
     if hi <= lo:
         return 0.0
-    h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
-    v = np.ascontiguousarray(np.asarray(valid, dtype=np.bool_).reshape(-1))
+    if (
+        type(heading) is np.ndarray
+        and heading.dtype == np.float64
+        and heading.ndim == 1
+        and heading.flags.c_contiguous
+    ):
+        h = heading
+    else:
+        h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    if (
+        type(valid) is np.ndarray
+        and valid.dtype == np.bool_
+        and valid.ndim == 1
+        and valid.flags.c_contiguous
+    ):
+        v = valid
+    else:
+        v = np.ascontiguousarray(np.asarray(valid, dtype=np.bool_).reshape(-1))
     return float(
         kernels.heading_turn_delta(v, h, int(lo), int(hi), float(side_sign))
     )
@@ -1150,7 +1384,7 @@ def prepare_polygon(polygon: Any) -> PolygonRings | None:
             coords = np.asarray(polygon, dtype=np.float64).reshape(-1, 2)
         except (TypeError, ValueError):
             return None
-        if coords.shape[0] < 3 or not np.isfinite(coords).all():
+        if coords.shape[0] < 3 or not kernels.all_finite_points(coords):
             return None
         poly = Polygon(coords)
     if poly.is_empty or not poly.is_valid or poly.geom_type != "Polygon":
@@ -1159,9 +1393,11 @@ def prepare_polygon(polygon: Any) -> PolygonRings | None:
     signs: list[float] = []
     for ring, sign in ((poly.exterior, 1.0), *((r, -1.0) for r in poly.interiors)):
         coords = np.asarray(ring.coords, dtype=np.float64).reshape(-1, 2)
-        if coords.shape[0] > 1 and np.allclose(coords[0], coords[-1], rtol=0.0, atol=0.0):
+        if coords.shape[0] > 1 and bool(
+            coords[0, 0] == coords[-1, 0] and coords[0, 1] == coords[-1, 1]
+        ):
             coords = coords[:-1]
-        if not np.isfinite(coords).all():
+        if not kernels.all_finite_points(coords):
             return None
         rings.append(coords)
         signs.append(sign)
@@ -1302,17 +1538,35 @@ def extend_path_ends(points: np.ndarray, half_l: float) -> np.ndarray | None:
     The extension puts the body's front/rear at the endpoints when the path
     is swept with a flat cap.
     """
-    if points.shape[0] < 2:
+    n = points.shape[0]
+    if n < 2:
         return None
-    seg = np.diff(points, axis=0)
-    lens = np.linalg.norm(seg, axis=1)
-    keep = lens > 1e-9
-    if not np.any(keep):
+    first_k = -1
+    for k in range(n - 1):
+        sx = float(points[k + 1, 0]) - float(points[k, 0])
+        sy = float(points[k + 1, 1]) - float(points[k, 1])
+        if math.sqrt(sx * sx + sy * sy) > 1e-9:
+            first_k = k
+            break
+    if first_k < 0:
         return None
-    first_k = int(np.flatnonzero(keep)[0])
-    last_k = int(np.flatnonzero(keep)[-1])
-    u0 = seg[first_k] / lens[first_k]
-    u1 = seg[last_k] / lens[last_k]
+    last_k = first_k
+    for k in range(n - 2, first_k - 1, -1):
+        sx = float(points[k + 1, 0]) - float(points[k, 0])
+        sy = float(points[k + 1, 1]) - float(points[k, 1])
+        if math.sqrt(sx * sx + sy * sy) > 1e-9:
+            last_k = k
+            break
+    first_seg = points[first_k + 1] - points[first_k]
+    fsx = float(first_seg[0])
+    fsy = float(first_seg[1])
+    first_len = math.sqrt(fsx * fsx + fsy * fsy)
+    last_seg = points[last_k + 1] - points[last_k]
+    lsx = float(last_seg[0])
+    lsy = float(last_seg[1])
+    last_len = math.sqrt(lsx * lsx + lsy * lsy)
+    u0 = first_seg / first_len
+    u1 = last_seg / last_len
     out = points.copy()
     out[0] = points[0] - u0 * half_l
     out[-1] = points[-1] + u1 * half_l
@@ -1369,10 +1623,11 @@ def swept_path(
     extended = extend_path_ends(pts, float(half_l))
     if extended is None:
         return None
-    line = LineString(extended)
+    line = shapely.linestrings(extended)
     if line.is_empty:
         return None
-    geom = line.buffer(
+    geom = shapely.buffer(
+        line,
         float(half_w),
         cap_style="flat",
         join_style="round",
@@ -1442,9 +1697,9 @@ def route_points(route: Any) -> np.ndarray | None:
     """
     if route is None:
         return None
-    raw = getattr(route, "points", route)
+    raw = route if type(route) is np.ndarray else getattr(route, "points", route)
     if (
-        isinstance(raw, np.ndarray)
+        type(raw) is np.ndarray
         and raw.dtype == np.float64
         and raw.ndim == 2
         and raw.shape[1] == 2
@@ -1463,14 +1718,20 @@ def route_points(route: Any) -> np.ndarray | None:
             result_cached = stored() if isinstance(stored, weakref.ReferenceType) else stored
             if stored is None or result_cached is not None:
                 return result_cached
-    if arr.shape[0] < 2 or not np.all(np.isfinite(arr)):
+    if arr.shape[0] < 2:
         result = None
     else:
-        diffs = np.linalg.norm(np.diff(arr, axis=0), axis=1)
-        keep = np.ones(arr.shape[0], dtype=bool)
-        keep[1:] = diffs > 1e-9
-        cleaned = arr if np.all(keep) else arr[keep]
-        result = cleaned if cleaned.shape[0] >= 2 else None
+        n_arr = arr.shape[0]
+        out_idx = np.empty(n_arr, dtype=np.int64)
+        out_pts = np.empty((n_arr, 2), dtype=np.float64)
+        cleaned_count = int(kernels.route_points_clean(arr, out_idx, out_pts))
+        if cleaned_count < 0:
+            result = None
+        elif cleaned_count == 0:
+            result = arr
+        else:
+            result = out_pts[:cleaned_count]
+            result.setflags(write=False)
     if cache_key is not None:
         if len(_ROUTE_POINTS_CACHE) >= _ROUTE_POINTS_CACHE_LIMIT:
             _ROUTE_POINTS_CACHE.clear()
@@ -1488,6 +1749,202 @@ def route_points(route: Any) -> np.ndarray | None:
 
 # ---------------------------------------------------------------------------
 # Selection-stage helpers (perf-select): route separation and polygon nearest
+
+
+def heading_stretch_degrees(heading: Any, steps: Any) -> float:
+    """Maximum unwrapped heading range inside contiguous step runs."""
+    if (
+        type(heading) is np.ndarray
+        and heading.dtype == np.float64
+        and heading.ndim == 1
+        and heading.flags.c_contiguous
+    ):
+        h = heading
+    else:
+        h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    if (
+        type(steps) is np.ndarray
+        and steps.dtype == np.int64
+        and steps.ndim == 1
+        and steps.flags.c_contiguous
+    ):
+        st = steps
+    else:
+        st = np.ascontiguousarray(np.asarray(steps, dtype=np.int64).reshape(-1))
+    return float(
+        kernels.heading_stretch_degrees(
+            h,
+            st,
+            float(np.pi),
+            float(2.0 * np.pi),
+        )
+    )
+
+
+def heading_change_degrees(
+    heading: Any, valid: Any, lo: int, hi: int
+) -> float:
+    """Maximum unwrapped heading change within ``lo..hi`` on valid steps."""
+    rad = kernels.heading_change_rad(
+        np.asarray(heading, dtype=np.float64),
+        np.asarray(valid, dtype=np.bool_),
+        int(lo),
+        int(hi),
+        float(np.pi),
+        float(2.0 * np.pi),
+    )
+    return float(np.degrees(float(rad)))
+
+
+def junction_crossing_times(
+    mask: Any,
+    xy: Any,
+    heading: Any,
+    half: float,
+    stop_line: Any,
+    has_stop: bool,
+    approach_heading: float,
+    conn_end: Any,
+    has_conn: bool,
+    exit_heading: float,
+) -> tuple[int | None, int | None]:
+    """Entry/exit crossing steps of stop line and connector end."""
+    te, tx = kernels.junction_crossing_times(
+        np.asarray(mask, dtype=np.bool_),
+        np.asarray(xy, dtype=np.float64),
+        np.asarray(heading, dtype=np.float64),
+        float(half),
+        np.asarray(stop_line, dtype=np.float64),
+        bool(has_stop),
+        float(approach_heading),
+        np.asarray(conn_end, dtype=np.float64),
+        bool(has_conn),
+        float(exit_heading),
+    )
+    return (None if te < 0 else int(te)), (None if tx < 0 else int(tx))
+
+
+def warm_perf_kernels() -> None:
+    """Compile optimization kernels through public geometry helpers."""
+    pts = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 1.0]], dtype=np.float64)
+    q = np.array([[0.5, 0.5], [1.5, 0.2]], dtype=np.float64)
+    z2 = np.zeros((1, 2), dtype=np.float64)
+    zf = np.zeros(0, dtype=np.float64)
+    zi = np.zeros(0, dtype=np.int64)
+    zb = np.zeros(0, dtype=np.bool_)
+    true_runs(np.array([True, False, True], dtype=np.bool_))
+    route_points(np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.0]], dtype=np.float64))
+    heading_stretch_degrees(np.zeros(3), np.array([0, 1, 2], dtype=np.int64))
+    heading_change_degrees(np.zeros(3), np.ones(3, dtype=np.bool_), 0, 2)
+    junction_crossing_times(
+        np.ones(3, dtype=np.bool_),
+        np.zeros((3, 2), dtype=np.float64),
+        np.zeros(3, dtype=np.float64),
+        1.0,
+        np.zeros(2, dtype=np.float64),
+        True,
+        0.0,
+        np.zeros(2, dtype=np.float64),
+        True,
+        0.0,
+    )
+    kernels.observed_run_points(np.ones(3, dtype=np.bool_), np.zeros((3, 2), dtype=np.float64))
+    points_within_radius_mask = kernels.points_within_radius_mask
+    points_within_radius_mask(
+        z2,
+        z2,
+        np.array([0, 1], dtype=np.int64),
+        np.zeros(1, dtype=np.int64),
+        0.0,
+        0.0,
+        5.5,
+        1,
+        1,
+        1.0,
+        np.zeros(1, dtype=np.bool_),
+    )
+    prep = prepare_polyline(pts)
+    prepared_extended_locate_many(
+        prep, np.zeros((512, 2), dtype=np.float64)
+    )
+    project_polyline_many_within(
+        pts, np.zeros((512, 2), dtype=np.float64), 5.0
+    )
+    warm_ang = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
+    warm_poly = prepare_polygon(
+        Polygon(np.column_stack((10.0 * np.cos(warm_ang), 10.0 * np.sin(warm_ang))))
+    )
+    if warm_poly is not None:
+        polygon_boxes_geometry_limited(
+            warm_poly,
+            np.zeros((64, 2), dtype=np.float64),
+            np.zeros(64, dtype=np.float64),
+            0.5,
+            0.5,
+            np.full(64, 12.0, dtype=np.float64),
+        )
+    follow_slice_prepared(prep, q[0], 1, 20.0)
+    kernels.follow_slice_indices(
+        pts,
+        prep.cum,
+        0.0,
+        0.0,
+        1,
+        20.0,
+        np.zeros((4, 2), dtype=np.float64),
+    )
+    kernels.beside_find_at_point(
+        z2,
+        zf.reshape(0, 2),
+        zf,
+        np.zeros(1, dtype=np.float64),
+        0.0,
+        zf,
+        zf,
+        zf,
+        zf,
+        z2,
+        np.zeros(2, dtype=np.int64),
+        zf.reshape(0, 2),
+        zf,
+        np.zeros(1, dtype=np.float64),
+        zi,
+        np.zeros(2, dtype=np.int64),
+        zi,
+        zi,
+        np.zeros(0, dtype=np.float64),
+        zb,
+        zi,
+        zi,
+        zi,
+        1.0,
+        0.7,
+        0.5,
+        8.0,
+        0.1,
+        8.5,
+        zi,
+        zf,
+    )
+
+
+def observed_run_for(ctx: Any, agent: int) -> tuple[int, int, np.ndarray, float] | None:
+    """Longest contiguous observed run of an agent with deduped points/length.
+
+    Shared by region routing and junction passes, cached per agent in ``ctx``.
+    """
+    idx = int(agent)
+
+    def compute() -> tuple[int, int, np.ndarray, float] | None:
+        valid = ctx.valid_xy_mask(idx)
+        xy = ctx.xy64(idx)
+        start, end, pts = kernels.observed_run_points(valid, xy)
+        if start < 0:
+            return None
+        length = float(polyline_length(pts)) if len(pts) >= 2 else 0.0
+        return int(start), int(end), pts, length
+
+    return ctx.memo(("geometry.observed_run", idx), compute)
 
 
 def polylines_within_distance(points_a: Any, points_b: Any, max_distance: float) -> bool:
@@ -1588,7 +2045,11 @@ def clip_polyline_near(points_a: Any, points_b: Any, limit: float) -> list[np.nd
     b = np.ascontiguousarray(np.asarray(points_b, dtype=np.float64).reshape(-1, 2))
     if a.shape[0] < 2 or b.shape[0] < 2:
         return []
-    if not (np.isfinite(a).all() and np.isfinite(b).all() and np.isfinite(limit)):
+    if not (
+        kernels.all_finite_points(a)
+        and kernels.all_finite_points(b)
+        and math.isfinite(float(limit))
+    ):
         return [a]
     out_points = np.empty((2 * a.shape[0], 2), dtype=np.float64)
     piece_start = np.empty(a.shape[0], dtype=np.int64)
@@ -1618,7 +2079,7 @@ def polyline_intersects_polygon(points: Any, rings: PolygonRings) -> bool:
     pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
     if pts.shape[0] == 0:
         return False
-    if not np.isfinite(pts).all():
+    if not kernels.all_finite_points(pts):
         return True
     return bool(
         kernels.polyline_polygon_intersects(
@@ -1631,21 +2092,61 @@ def approach_heading_from_speeds(
     speeds: Any, heading: Any, steps: Any, min_speed: float
 ) -> float | None:
     """Heading at the first moving step (or first finite heading), or ``None``."""
-    sp = np.ascontiguousarray(np.asarray(speeds, dtype=np.float64).reshape(-1))
-    h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
-    st = np.ascontiguousarray(np.asarray(steps, dtype=np.int64).reshape(-1))
+    if (
+        type(speeds) is np.ndarray
+        and speeds.dtype == np.float64
+        and speeds.ndim == 1
+        and speeds.flags.c_contiguous
+    ):
+        sp = speeds
+    else:
+        sp = np.ascontiguousarray(np.asarray(speeds, dtype=np.float64).reshape(-1))
+    if (
+        type(heading) is np.ndarray
+        and heading.dtype == np.float64
+        and heading.ndim == 1
+        and heading.flags.c_contiguous
+    ):
+        h = heading
+    else:
+        h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    if (
+        type(steps) is np.ndarray
+        and steps.dtype == np.int64
+        and steps.ndim == 1
+        and steps.flags.c_contiguous
+    ):
+        st = steps
+    else:
+        st = np.ascontiguousarray(np.asarray(steps, dtype=np.int64).reshape(-1))
     if st.shape[0] == 0:
         return None
     value = float(kernels.run_approach_heading(sp, h, st, float(min_speed)))
-    return value if np.isfinite(value) else None
+    return value if math.isfinite(value) else None
 
 
 def relative_progress_degrees(
     heading: Any, steps: Any, approach_heading: float
 ) -> np.ndarray:
     """Unwrapped relative heading in degrees over ``steps``."""
-    h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
-    st = np.ascontiguousarray(np.asarray(steps, dtype=np.int64).reshape(-1))
+    if (
+        type(heading) is np.ndarray
+        and heading.dtype == np.float64
+        and heading.ndim == 1
+        and heading.flags.c_contiguous
+    ):
+        h = heading
+    else:
+        h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    if (
+        type(steps) is np.ndarray
+        and steps.dtype == np.int64
+        and steps.ndim == 1
+        and steps.flags.c_contiguous
+    ):
+        st = steps
+    else:
+        st = np.ascontiguousarray(np.asarray(steps, dtype=np.int64).reshape(-1))
     out = np.empty(st.shape[0], dtype=np.float64)
     if st.shape[0] == 0:
         return out
@@ -1683,30 +2184,61 @@ def prepared_extended_locate_many(
     prep: PreparedPolyline, xy: Any
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Batch ``(s, d, heading, valid)`` with straight extension past either end."""
-    q = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
-    arr = np.ascontiguousarray(q)
+    if (
+        type(xy) is np.ndarray
+        and xy.dtype == np.float64
+        and xy.ndim == 2
+        and xy.shape[1] == 2
+        and xy.flags.c_contiguous
+    ):
+        arr = xy
+    else:
+        arr = np.ascontiguousarray(np.asarray(xy, dtype=np.float64).reshape(-1, 2))
     n = arr.shape[0]
-    s_out = np.full(n, np.nan, dtype=np.float64)
-    d_out = np.full(n, np.nan, dtype=np.float64)
-    h_out = np.full(n, np.nan, dtype=np.float64)
-    valid = np.zeros(n, dtype=np.bool_)
     if n == 0 or prep.points.shape[0] < 2 or not prep.finite or not prep.locate_valid:
-        return s_out, d_out, h_out, valid
-    kernels.extended_locate_prepared_many(
-        prep.points,
-        prep.seg,
-        prep.seg_len,
-        prep.cum,
-        prep.next_good,
-        prep.first_idx,
-        prep.last_idx,
-        prep.total,
-        arr,
-        s_out,
-        d_out,
-        h_out,
-        valid,
-    )
+        return (
+            np.full(n, np.nan, dtype=np.float64),
+            np.full(n, np.nan, dtype=np.float64),
+            np.full(n, np.nan, dtype=np.float64),
+            np.zeros(n, dtype=np.bool_),
+        )
+    s_out = np.empty(n, dtype=np.float64)
+    d_out = np.empty(n, dtype=np.float64)
+    h_out = np.empty(n, dtype=np.float64)
+    valid = np.empty(n, dtype=np.bool_)
+    if n >= 512:
+        kernels.extended_locate_prepared_many_blocks_parallel(
+            prep.points,
+            prep.seg,
+            prep.seg_len,
+            prep.cum,
+            prep.next_good,
+            prep.first_idx,
+            prep.last_idx,
+            prep.total,
+            arr,
+            s_out,
+            d_out,
+            h_out,
+            valid,
+            128,
+        )
+    else:
+        kernels.extended_locate_prepared_many_blocks(
+            prep.points,
+            prep.seg,
+            prep.seg_len,
+            prep.cum,
+            prep.next_good,
+            prep.first_idx,
+            prep.last_idx,
+            prep.total,
+            arr,
+            s_out,
+            d_out,
+            h_out,
+            valid,
+        )
     return s_out, d_out, h_out, valid
 
 
@@ -1730,17 +2262,42 @@ def project_polyline_many_within(
     points: Any, queries: Any, lateral_tol: float
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project queries, reporting exact values only within ``lateral_tol``."""
-    pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
-    q = np.ascontiguousarray(np.asarray(queries, dtype=np.float64).reshape(-1, 2))
+    if (
+        type(points) is np.ndarray
+        and points.dtype == np.float64
+        and points.ndim == 2
+        and points.shape[1] == 2
+        and points.flags.c_contiguous
+    ):
+        pts = points
+    else:
+        pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
+    if (
+        type(queries) is np.ndarray
+        and queries.dtype == np.float64
+        and queries.ndim == 2
+        and queries.shape[1] == 2
+        and queries.flags.c_contiguous
+    ):
+        q = queries
+    else:
+        q = np.ascontiguousarray(np.asarray(queries, dtype=np.float64).reshape(-1, 2))
     if pts.shape[0] < 2 or not (
-        np.isfinite(pts).all() and np.isfinite(q).all()
+        bool(kernels.all_finite_points(pts)) and bool(kernels.all_finite_points(q))
     ):
         s, d, _seg = project_polyline_many(pts, q)
         return s, d
     out_s = np.zeros(q.shape[0], dtype=np.float64)
     out_d = np.full(q.shape[0], np.inf, dtype=np.float64)
     if q.shape[0]:
-        kernels.polyline_project_many_within(pts, q, float(lateral_tol), out_s, out_d)
+        if q.shape[0] >= 512:
+            kernels.polyline_project_many_within_parallel(
+                pts, q, float(lateral_tol), out_s, out_d, 128
+            )
+        else:
+            kernels.polyline_project_many_within(
+                pts, q, float(lateral_tol), out_s, out_d
+            )
     return out_s, out_d
 
 
@@ -1759,9 +2316,10 @@ def polygon_boxes_area(
     h = np.asarray(headings, dtype=np.float64)
     if h.ndim == 0:
         h = np.full(n, float(h), dtype=np.float64)
+    elif h.ndim == 1 and h.shape[0] == n and h.flags.c_contiguous:
+        pass
     else:
-        h = np.broadcast_to(h.reshape(-1), (n,))
-    h = np.ascontiguousarray(h, dtype=np.float64)
+        h = np.ascontiguousarray(np.broadcast_to(h.reshape(-1), (n,)))
     area = np.empty(n, dtype=np.float64)
     kernels.polygon_boxes_area(
         rings.vertices,
@@ -1806,36 +2364,62 @@ def polygon_boxes_geometry_limited(
     cutoffs: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Area and distance, skipping boxes whose distance exceeds ``cutoffs``."""
-    c = np.ascontiguousarray(np.asarray(centers, dtype=np.float64).reshape(-1, 2))
+    if (
+        type(centers) is np.ndarray
+        and centers.dtype == np.float64
+        and centers.ndim == 2
+        and centers.shape[1] == 2
+        and centers.flags.c_contiguous
+    ):
+        c = centers
+    else:
+        c = np.ascontiguousarray(np.asarray(centers, dtype=np.float64).reshape(-1, 2))
     n = c.shape[0]
     if n == 0:
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
     h = np.asarray(headings, dtype=np.float64)
     if h.ndim == 0:
         h = np.full(n, float(h), dtype=np.float64)
+    elif h.ndim == 1 and h.shape[0] == n and h.flags.c_contiguous:
+        pass
     else:
-        h = np.broadcast_to(h.reshape(-1), (n,))
-    h = np.ascontiguousarray(h, dtype=np.float64)
+        h = np.ascontiguousarray(np.broadcast_to(h.reshape(-1), (n,)))
     cuts = np.asarray(cutoffs, dtype=np.float64)
     if cuts.ndim == 0:
         cuts = np.full(n, float(cuts), dtype=np.float64)
+    elif cuts.ndim == 1 and cuts.shape[0] == n and cuts.flags.c_contiguous:
+        pass
     else:
-        cuts = np.broadcast_to(cuts.reshape(-1), (n,))
-    cuts = np.ascontiguousarray(cuts, dtype=np.float64)
+        cuts = np.ascontiguousarray(np.broadcast_to(cuts.reshape(-1), (n,)))
     area = np.empty(n, dtype=np.float64)
     dist = np.empty(n, dtype=np.float64)
-    kernels.polygon_boxes_geometry_limited(
-        rings.vertices,
-        rings.offsets,
-        rings.signs,
-        c,
-        h,
-        float(half_l),
-        float(half_w),
-        cuts,
-        area,
-        dist,
-    )
+    if n >= 32 and rings.vertices.shape[0] >= 64:
+        kernels.polygon_boxes_geometry_limited_parallel(
+            rings.vertices,
+            rings.offsets,
+            rings.signs,
+            c,
+            h,
+            float(half_l),
+            float(half_w),
+            cuts,
+            16,
+            area,
+            dist,
+        )
+    else:
+        kernels.polygon_boxes_geometry_limited(
+            rings.vertices,
+            rings.offsets,
+            rings.signs,
+            c,
+            h,
+            float(half_l),
+            float(half_w),
+            cuts,
+            area,
+            dist,
+        )
     return area, dist
 
 
@@ -1894,15 +2478,42 @@ def polyline_distances_multi(
     flat_points: Any, offsets: Any, lane_indices: Any, qx: float, qy: float
 ) -> np.ndarray:
     """Distance from one point to each selected sub-polyline in a flat array."""
-    pts = np.ascontiguousarray(np.asarray(flat_points, dtype=np.float64).reshape(-1, 2))
-    off = np.ascontiguousarray(np.asarray(offsets, dtype=np.int64).reshape(-1))
-    idx = np.ascontiguousarray(np.asarray(lane_indices, dtype=np.int64).reshape(-1))
+    if (
+        type(flat_points) is np.ndarray
+        and flat_points.dtype == np.float64
+        and flat_points.ndim == 2
+        and flat_points.shape[1] == 2
+        and flat_points.flags.c_contiguous
+    ):
+        pts = flat_points
+    else:
+        pts = np.ascontiguousarray(np.asarray(flat_points, dtype=np.float64).reshape(-1, 2))
+    if (
+        type(offsets) is np.ndarray
+        and offsets.dtype == np.int64
+        and offsets.ndim == 1
+        and offsets.flags.c_contiguous
+    ):
+        off = offsets
+    else:
+        off = np.ascontiguousarray(np.asarray(offsets, dtype=np.int64).reshape(-1))
+    if (
+        type(lane_indices) is np.ndarray
+        and lane_indices.dtype == np.int64
+        and lane_indices.ndim == 1
+        and lane_indices.flags.c_contiguous
+    ):
+        idx = lane_indices
+    else:
+        idx = np.ascontiguousarray(np.asarray(lane_indices, dtype=np.int64).reshape(-1))
     out = np.full(idx.shape[0], np.inf, dtype=np.float64)
     if idx.shape[0] == 0:
         return out
     if pts.shape[0] == 0:
         return out
-    if not np.isfinite(pts).all() or not np.isfinite([qx, qy]).all():
+    if not kernels.all_finite_points(pts) or not (
+        math.isfinite(float(qx)) and math.isfinite(float(qy))
+    ):
         for j, lane_i in enumerate(idx.tolist()):
             start, end = int(off[lane_i]), int(off[lane_i + 1])
             out[j] = float(polyline_distances(np.array([[qx, qy]]), pts[start:end])[0])
@@ -2124,12 +2735,28 @@ def free_motion_profile(
     s_out = np.empty(n_out, dtype=np.float64)
     v_out = np.empty(n_out, dtype=np.float64)
     curve_out = np.empty(n_out, dtype=np.bool_)
+
+    def _c1(a: Any) -> np.ndarray:
+        if type(a) is np.ndarray and a.dtype == np.float64 and a.flags.c_contiguous:
+            return a.reshape(-1)
+        return np.ascontiguousarray(np.asarray(a, dtype=np.float64).reshape(-1))
+
+    p_arr = pos if pos is not None else np.zeros(2)
+    if (
+        type(p_arr) is np.ndarray
+        and p_arr.dtype == np.float64
+        and p_arr.ndim == 1
+        and p_arr.flags.c_contiguous
+    ):
+        pos_arr = p_arr.reshape(2)
+    else:
+        pos_arr = np.ascontiguousarray(np.asarray(p_arr, dtype=np.float64).reshape(2))
     kernels.free_motion_profile_kernel(
-        np.ascontiguousarray(np.asarray(s_grid, dtype=np.float64)),
-        np.ascontiguousarray(np.asarray(kappa, dtype=np.float64)),
+        _c1(s_grid),
+        _c1(kappa),
         np.ascontiguousarray(np.asarray(pts, dtype=np.float64).reshape(-1, 2)),
-        np.ascontiguousarray(np.asarray(cum, dtype=np.float64)),
-        np.ascontiguousarray(np.asarray(pos if pos is not None else np.zeros(2), dtype=np.float64)),
+        _c1(cum),
+        pos_arr,
         bool(pos_valid),
         float(v0),
         float(target),
@@ -2182,6 +2809,64 @@ def beside_pick_candidate(
             base_arr,
             listed_arr,
             float(tie_tol),
+        )
+    )
+
+
+def beside_lane_at_point(
+    base_prep: PreparedPolyline,
+    s_base: float,
+    lane_index: Any,
+    base_ids: Any,
+    listed_ids: Any,
+    side_sign: float,
+    same_dir_rad: float,
+    min_sep: float,
+    max_sep: float,
+    tie_tol: float,
+) -> int:
+    """Chosen beside lane id at ``s_base`` in one compiled call, or -1."""
+    _ensure_sample_tables(base_prep)
+    if base_prep.sample_seg.shape[0] < 1:
+        return -1
+    pts, offsets, seg, seg_len, cum, next_good, seg_off, first_idx, last_idx, total, valid = (
+        lane_index.flat_prepared()
+    )
+    base_arr = base_ids if isinstance(base_ids, np.ndarray) else np.asarray(base_ids, dtype=np.int64)
+    listed_arr = listed_ids if isinstance(listed_ids, np.ndarray) else np.asarray(listed_ids, dtype=np.int64)
+    return int(
+        kernels.beside_find_at_point(
+            base_prep.sample_pts,
+            base_prep.sample_seg,
+            base_prep.sample_len,
+            base_prep.sample_cum,
+            float(s_base),
+            lane_index.minx,
+            lane_index.maxx,
+            lane_index.miny,
+            lane_index.maxy,
+            pts,
+            offsets,
+            seg,
+            seg_len,
+            cum,
+            next_good,
+            seg_off,
+            first_idx,
+            last_idx,
+            total,
+            valid,
+            lane_index.ids_arr,
+            base_arr,
+            listed_arr,
+            float(side_sign),
+            float(same_dir_rad),
+            float(min_sep),
+            float(max_sep),
+            float(tie_tol),
+            float(max_sep) + 0.5,
+            lane_index.beside_cand,
+            lane_index.beside_sep,
         )
     )
 
@@ -2283,3 +2968,44 @@ def condition_mask_series(
         out,
     )
     return out
+
+
+def queue_blocked_ahead(
+    valid: Any,
+    xy: Any,
+    heading: Any,
+    types: Any,
+    subject: int,
+    step: int,
+    stop_line: Any,
+    fwd: Any,
+    d_subject: float,
+    lateral_max: float,
+    past_line: float,
+    gap: float,
+    heading_cos: float,
+    vehicle_type: int,
+) -> bool:
+    """Whether another vehicle sits ahead in the same queue at ``step``."""
+    stop = np.asarray(stop_line, dtype=np.float64).reshape(2)
+    direction = np.asarray(fwd, dtype=np.float64).reshape(2)
+    return bool(
+        kernels.queue_blocked_ahead(
+            np.asarray(valid, dtype=np.bool_),
+            np.asarray(xy),
+            np.asarray(heading),
+            np.asarray(types),
+            int(subject),
+            int(step),
+            float(stop[0]),
+            float(stop[1]),
+            float(direction[0]),
+            float(direction[1]),
+            float(d_subject),
+            float(lateral_max),
+            float(past_line),
+            float(gap),
+            float(heading_cos),
+            int(vehicle_type),
+        )
+    )

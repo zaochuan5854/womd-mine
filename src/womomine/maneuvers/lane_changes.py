@@ -82,6 +82,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 import numpy as np
 
@@ -100,6 +101,7 @@ from womomine.heading_swings import (
 from womomine.lane_paths import (
     Beside,
     LanePath,
+    _array_content_key,
     _lane_index,
     _path_beside_rounded,
     lane_path,
@@ -245,6 +247,17 @@ class LaneChangeConfig:
     left_censored_progress_fraction: float = 0.25
     same_movement_min_ratio: float = 0.50
     heading_config: HeadingSwingConfig = HEADING_SWING_CONFIG
+    def __hash__(self) -> int:
+        cached = getattr(self, "_hash_cache", None)
+        if cached is not None:
+            return cached
+        value = hash(
+            tuple(getattr(self, name) for name in self.__dataclass_fields__)
+        )
+        object.__setattr__(self, "_hash_cache", value)
+        return value
+
+
 
 
 DEFAULT_CONFIG = LaneChangeConfig()
@@ -276,26 +289,18 @@ class _LaneChangeDetector:
         self.interp = ctx.interp
         self.track = ctx.lane_track(self.agent)
         self.agents = self.scenario.agents
-        self.valid = np.asarray(self.interp.valid[self.agent], dtype=bool)
-        self._obstacle_candidates = (
-            np.isin(
-                np.asarray(self.agents.types, dtype=np.int64),
-                (
-                    int(AgentType.VEHICLE),
-                    int(AgentType.CYCLIST),
-                    int(AgentType.PEDESTRIAN),
-                ),
-            )
-            & (np.arange(len(self.agents.ids)) != self.agent)
-        )
-        self.xy = np.asarray(self.interp.xy[self.agent], dtype=np.float64)
-        valid_steps = np.flatnonzero(self.valid & np.isfinite(self.xy).all(axis=-1))
+        self.valid = ctx.valid_xy_mask(self.agent)
+        self._obstacle_candidates: np.ndarray | None = None
+        self.xy = ctx.xy64(self.agent)
+        valid_steps = np.flatnonzero(self.valid)
         self.valid_steps = valid_steps
         self.valid_steps_list = valid_steps.tolist()
         self.xy_valid = self.xy[valid_steps] if valid_steps.size else np.zeros((0, 2), dtype=np.float64)
         self.first_valid = int(valid_steps[0]) if valid_steps.size else None
         self.last_valid = int(valid_steps[-1]) if valid_steps.size else None
-        self._driveway_polys: list[object] = self._build_driveways()
+        self._driveway_polys: list[tuple[object, tuple[float, float, float, float]]] | None = None
+        self._raw_driveway_data: list[tuple[np.ndarray, float, float, float, float]] | None = None
+        self._nearby_driveway_polys: dict[int, Any] | None = None
         self._agent_length, self._agent_width = agent_size(self.agents, self.agent)
         if valid_steps.size:
             traj = np.ascontiguousarray(self.xy[valid_steps], dtype=np.float64)
@@ -305,20 +310,21 @@ class _LaneChangeDetector:
         self.traj_pts = cleaned if cleaned is not None else np.zeros((0, 2), dtype=np.float64)
         self.traj_pts.setflags(write=False)
         self._traj_key = (
-            self.traj_pts.dtype.str.encode()
-            + b"\x00"
-            + repr(tuple(self.traj_pts.shape)).encode()
-            + b"\x00"
-            + np.ascontiguousarray(self.traj_pts, dtype=np.float64).tobytes()
+            _array_content_key(self.traj_pts) if len(self.traj_pts) >= 2 else None
+        )
+        self._traj_len = (
+            float(geometry.polyline_length(self.traj_pts))
+            if len(self.traj_pts) >= 2
+            else 0.0
         )
 
     # -- small geometry questions -----------------------------------------
 
-    def _build_driveways(self) -> list[object]:
-        def build() -> list[object]:
+    def _build_driveways(self) -> list[tuple[object, tuple[float, float, float, float]]]:
+        def build() -> list[tuple[object, tuple[float, float, float, float]]]:
             from shapely.geometry import Polygon
 
-            out: list[object] = []
+            out: list[tuple[object, tuple[float, float, float, float]]] = []
             for poly in self.scenario.map.driveways.values():
                 pts = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
                 if len(pts) < 3 or not np.isfinite(pts).all():
@@ -328,12 +334,70 @@ class _LaneChangeDetector:
                     if not p.is_valid:
                         p = p.buffer(0)
                     if not p.is_empty:
-                        out.append(p)
+                        out.append((p, tuple(float(v) for v in p.bounds)))
                 except Exception:
                     continue
             return out
 
         return self.ctx.memo(("lane_changes.driveway_polys",), build)
+
+    def _raw_driveways(self) -> list[tuple[np.ndarray, float, float, float, float]]:
+        cached = self._raw_driveway_data
+        if cached is not None:
+            return cached
+        out: list[tuple[np.ndarray, float, float, float, float]] = []
+        for poly in self.scenario.map.driveways.values():
+            pts = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
+            if len(pts) < 3 or not np.isfinite(pts).all():
+                continue
+            out.append(
+                (
+                    pts,
+                    float(pts[:, 0].min()),
+                    float(pts[:, 1].min()),
+                    float(pts[:, 0].max()),
+                    float(pts[:, 1].max()),
+                )
+            )
+        self._raw_driveway_data = out
+        return out
+
+    def _driveways_near(
+        self, minx: float, miny: float, maxx: float, maxy: float, limit: float
+    ) -> list[tuple[object, tuple[float, float, float, float]]]:
+        from shapely.geometry import Polygon
+
+        if self._nearby_driveway_polys is None:
+            self._nearby_driveway_polys = {}
+        cache = self._nearby_driveway_polys
+        out: list[tuple[object, tuple[float, float, float, float]]] = []
+        for idx, (pts, dminx, dminy, dmaxx, dmaxy) in enumerate(
+            self._raw_driveways()
+        ):
+            if (
+                maxx < dminx - limit
+                or minx > dmaxx + limit
+                or maxy < dminy - limit
+                or miny > dmaxy + limit
+            ):
+                continue
+            item = cache.get(idx)
+            if item is None:
+                try:
+                    p = Polygon(pts)
+                    if not p.is_valid:
+                        p = p.buffer(0)
+                    item = (
+                        False
+                        if p.is_empty
+                        else (p, tuple(float(v) for v in p.bounds))
+                    )
+                except Exception:
+                    item = False
+                cache[idx] = item
+            if item is not False:
+                out.append(item)  # type: ignore[arg-type]
+        return out
 
     def _xy_at(self, step: int) -> np.ndarray | None:
         if step < 0 or step >= N_STEPS:
@@ -358,8 +422,8 @@ class _LaneChangeDetector:
     def _own_turn_span(self, t0: int, t1: int) -> float:
         if int(t1) <= int(t0):
             return 0.0
-        valid = np.asarray(self.interp.valid[self.agent], dtype=bool)
-        heading = np.asarray(self.interp.heading[self.agent], dtype=np.float64)
+        valid = self.valid
+        heading = self.ctx.heading64(self.agent)
         return geometry.heading_turn_delta(
             valid, heading, int(t0), int(t1), 1.0, len(heading)
         )
@@ -374,6 +438,7 @@ class _LaneChangeDetector:
             side,
             follow,
             self._traj_key if follow is not None else None,
+            self._traj_len if follow is not None else None,
         )
 
     def _swings(self, path: LanePath, *, cache: bool = True) -> tuple[HeadingSwing, ...]:
@@ -393,10 +458,8 @@ class _LaneChangeDetector:
             return out
         flat, offsets = lane_index.flat_geometry()
         dists = geometry.polyline_distances_multi(flat, offsets, cand, qx, qy)
-        for cand_i, dist in zip(cand.tolist(), dists.tolist(), strict=True):
-            if np.isfinite(dist) and dist <= radius:
-                out.append(int(lane_index.ids[cand_i]))
-        return out
+        ok = np.isfinite(dists) & (dists <= radius)
+        return [int(lane_index.ids[i]) for i in cand[ok].tolist()]
 
     def _candidate_lane_ids(self) -> list[int]:
         ids: set[int] = set()
@@ -480,20 +543,35 @@ class _LaneChangeDetector:
     ) -> bool:
         cfg = self.config
         probes = sorted({int(start), int((start + end) // 2), int(end)})
-        interp = self.interp
         lateral_limit = cfg.obstacle_lateral_fraction * width
+        ctx = self.ctx
+        valid_all = ctx.valid_xy_mask()
+        xy_all = ctx.xy64()
+        vel_all = ctx.vel64()
         for t in probes:
             s_own = s_self.get(int(t))
             if s_own is None:
                 continue
-            if not bool(interp.valid[:, t].any()):
+            valid_t = valid_all[:, t]
+            if not bool(valid_t.any()):
                 continue
-            xy_t = np.asarray(interp.xy[:, t], dtype=np.float64)
-            vel_t = np.asarray(interp.vel[:, t], dtype=np.float64)
+            xy_t = xy_all[:, t]
+            vel_t = vel_all[:, t]
+            if self._obstacle_candidates is None:
+                self._obstacle_candidates = (
+                    np.isin(
+                        np.asarray(self.agents.types, dtype=np.int64),
+                        (
+                            int(AgentType.VEHICLE),
+                            int(AgentType.CYCLIST),
+                            int(AgentType.PEDESTRIAN),
+                        ),
+                    )
+                    & (np.arange(len(self.agents.ids)) != self.agent)
+                )
             mask = (
                 self._obstacle_candidates
-                & np.asarray(interp.valid[:, t], dtype=bool)
-                & np.isfinite(xy_t).all(axis=1)
+                & valid_t
                 & np.isfinite(vel_t).all(axis=1)
             )
             if not bool(mask.any()):
@@ -517,7 +595,7 @@ class _LaneChangeDetector:
         return False
 
     def _driveway_doubt(self, points: list[np.ndarray]) -> bool:
-        if not self._driveway_polys or not points:
+        if not points or not self.scenario.map.driveways:
             return False
         from shapely.geometry import Point
 
@@ -526,8 +604,8 @@ class _LaneChangeDetector:
             if not np.isfinite(p).all():
                 continue
             px, py = float(p[0]), float(p[1])
-            for poly in self._driveway_polys:
-                minx, miny, maxx, maxy = poly.bounds
+            near = self._driveways_near(px, py, px, py, limit)
+            for poly, (minx, miny, maxx, maxy) in near:
                 if (
                     px < minx - limit
                     or px > maxx + limit
@@ -672,9 +750,46 @@ class _LaneChangeDetector:
         candidate_ids = self._candidate_lane_ids()
         if not candidate_ids:
             return []
-        max_dist = (
-            float(geometry.polyline_length(self.traj_pts)) if len(self.traj_pts) >= 2 else 0.0
-        )
+        if len(candidate_ids) > 1:
+            # Collapse lanes joined by an unbranched one-to-one continuation:
+            # their long paths share the same center line through the
+            # observation, so only one representative need be built.
+            lanes_map = self.scenario.map.lanes
+            cand_set = set(candidate_ids)
+            parent = {int(lid): int(lid) for lid in candidate_ids}
+
+            def _root(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            for lid in candidate_ids:
+                lane = lanes_map.get(int(lid))
+                if lane is None or len(lane.exit_lanes) != 1:
+                    continue
+                nxt = int(lane.exit_lanes[0])
+                if nxt not in cand_set or nxt == int(lid):
+                    continue
+                nxt_lane = lanes_map.get(nxt)
+                if nxt_lane is None or len(nxt_lane.entry_lanes) != 1:
+                    continue
+                if int(nxt_lane.entry_lanes[0]) != int(lid):
+                    continue
+                ra, rb = _root(int(lid)), _root(nxt)
+                if ra != rb:
+                    if ra < rb:
+                        parent[rb] = ra
+                    else:
+                        parent[ra] = rb
+            reps: dict[int, int] = {}
+            for lid in candidate_ids:
+                r = _root(int(lid))
+                if r not in reps or int(lid) < reps[r]:
+                    reps[r] = int(lid)
+            if len(reps) < len(candidate_ids):
+                candidate_ids = sorted(reps.values())
+        max_dist = self._traj_len
         span = max(120.0, max_dist + 60.0)
         seen_paths: set[tuple[tuple[int, ...], int]] = set()
         seen_local: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
@@ -689,7 +804,7 @@ class _LaneChangeDetector:
             )
             if not path.lane_ids or len(path.points) < 2:
                 continue
-            key = (tuple(path.lane_ids), int(round(_path_length(path))))
+            key = (path.lane_ids, int(round(_path_length(path))))
             if key in seen_paths:
                 continue
             seen_paths.add(key)
@@ -704,7 +819,7 @@ class _LaneChangeDetector:
             d_min = float(d_ok.min())
             if max(d_max, -d_min) < self.config.min_observed_motion_m - 1e-9:
                 continue
-            min_abs = float(np.min(np.abs(d_ok)))
+            min_abs = float(np.abs(d_ok).min())
             # Every accepted change starts within 60% of the maximum lane width
             # from its source path centre, or from within the lateral-fallback
             # centre band.  A path that never comes this close cannot produce
@@ -842,10 +957,12 @@ class _LaneChangeDetector:
             ):
                 continue
             side_sign = 1.0 if sw.side == "left" else -1.0
+            t_lo = int(sw.t_start)
+            t_hi = int(sw.t_end)
             q_vals = [
                 side_sign * d_by_t[t]
                 for t in d_by_t
-                if sw.t_start <= t <= sw.t_end
+                if t_lo <= t <= t_hi
             ]
             if len(q_vals) < 2 or max(q_vals) - q_vals[0] < self.config.min_swing_lateral_m - 1e-9:
                 continue
@@ -902,6 +1019,8 @@ class _LaneChangeDetector:
             return []
         cfg = self.config
         out: list[LaneChange] = []
+        beside_fn = self._beside
+        evaluate = self._evaluate_swing
         times = list(d_by_t)
         n_times = len(times)
         if n_times < 3:
@@ -917,10 +1036,12 @@ class _LaneChangeDetector:
             return out
         min_peak0 = cfg.lateral_min_peak_fraction * fallback_width
         settle_steps = max(1, int(cfg.lateral_settle_steps))
+        d_max = max(d_list)
+        d_min = min(d_list)
         for side, side_sign in (("left", 1.0), ("right", -1.0)):
-            q_list = [side_sign * d for d in d_list]
-            if max(q_list) < min_peak0:
+            if (d_max if side_sign > 0.0 else -d_min) < min_peak0:
                 continue
+            q_list = d_list if side_sign > 0.0 else [-d for d in d_list]
             suffix_max = [0.0] * n_times
             suffix_idx = [0] * n_times
             best_val = q_list[n_times - 1]
@@ -950,7 +1071,7 @@ class _LaneChangeDetector:
                 # refine with the actual target path beside the peak
                 t_peak_candidate = times[peak_idx]
                 s_peak = s_by_t.get(t_peak_candidate)
-                beside = self._beside(path, float(s_peak), side) if s_peak is not None else None
+                beside = beside_fn(path, float(s_peak), side) if s_peak is not None else None
                 if beside is None:
                     idx = max(idx + 1, peak_idx + 1)
                     continue
@@ -986,7 +1107,7 @@ class _LaneChangeDetector:
                 if t_cross_guess == t_peak_candidate:
                     beside_probe = beside
                 else:
-                    beside_probe = self._beside(path, float(s_peak), side)
+                    beside_probe = beside_fn(path, float(s_peak), side)
                 if beside_probe is None:
                     idx += 1
                     continue
@@ -1012,17 +1133,34 @@ class _LaneChangeDetector:
                 end_observed = False
                 run = 0
                 tgt_center_tol = cfg.lateral_center_fraction * width
-                for k in range(peak_i, n_times):
+                hi_k = peak_i
+                while hi_k < n_times and times[hi_k] <= t_start + 90:
+                    hi_k += 1
+                db_abs: np.ndarray | None = None
+                if bpath._prepared().finite and hi_k > peak_i:
+                    sub_times = np.asarray(times[peak_i:hi_k], dtype=np.int64)
+                    sub_xy = self.xy[sub_times]
+                    sub_ok = self.valid[sub_times] & np.isfinite(sub_xy).all(axis=1)
+                    db_abs = np.full(hi_k - peak_i, np.inf, dtype=np.float64)
+                    if bool(np.any(sub_ok)):
+                        s_b, d_b = bpath.locate(sub_xy[sub_ok])
+                        ok_b = np.isfinite(s_b) & np.isfinite(d_b)
+                        vals = np.full(s_b.shape[0], np.inf, dtype=np.float64)
+                        vals[ok_b] = np.abs(d_b[ok_b])
+                        db_abs[sub_ok] = vals
+                for k in range(peak_i, hi_k):
                     t = times[k]
-                    if t > t_start + 90:
-                        break
                     q = q_list[k]
-                    loc_b = self._xy_at(t)
-                    db = None
-                    if loc_b is not None:
-                        s_b, d_b = bpath.locate(loc_b)
-                        if np.isfinite(s_b) and np.isfinite(d_b):
-                            db = abs(float(d_b))
+                    if db_abs is not None:
+                        db_val = float(db_abs[k - peak_i])
+                        db = db_val if np.isfinite(db_val) else None
+                    else:
+                        loc_b = self._xy_at(t)
+                        db = None
+                        if loc_b is not None:
+                            s_b, d_b = bpath.locate(loc_b)
+                            if np.isfinite(s_b) and np.isfinite(d_b):
+                                db = abs(float(d_b))
                     if (db is not None and db <= tgt_center_tol + 1e-9):
                         run += 1
                         if run >= settle_steps:
@@ -1083,7 +1221,7 @@ class _LaneChangeDetector:
                 if end_k - start_k < 1 or q_peak - q_start < 0.5 * width:
                     idx = max(idx + 1, peak_i + 1)
                     continue
-                result = self._evaluate_swing(
+                result = evaluate(
                     path,
                     s_by_t,
                     d_by_t,
@@ -1147,6 +1285,8 @@ class _LaneChangeDetector:
         seen: set[tuple[tuple[int, ...], int]] = set()
         seen_times: set[int] = set()
         seen_s: set[int] = set()
+        beside_fn = self._beside
+        evaluate = self._evaluate_target
         for t in probes:
             ti = int(t)
             if ti in seen_times:
@@ -1159,10 +1299,10 @@ class _LaneChangeDetector:
             if s_rounded in seen_s:
                 continue
             seen_s.add(s_rounded)
-            beside = self._beside(path, float(s), side)
+            beside = beside_fn(path, float(s), side)
             if beside is None:
                 continue
-            key = (tuple(beside.path.lane_ids), int(round(beside.separation_m * 10.0)))
+            key = (beside.path.lane_ids, int(round(beside.separation_m * 10.0)))
             if key in seen:
                 continue
             seen.add(key)
@@ -1171,7 +1311,7 @@ class _LaneChangeDetector:
                 continue
             if width < self.config.min_lane_width_m or width > self.config.max_lane_width_m:
                 continue
-            result = self._evaluate_target(
+            result = evaluate(
                 path, s_by_t, d_by_t, swings, index, consumed, beside,
                 lateral_fallback=lateral_fallback,
             )
@@ -1207,12 +1347,12 @@ class _LaneChangeDetector:
                 return {}
             arr = self.xy[np.asarray(times, dtype=np.int64)]
             s_arr, d_arr = bpath.locate(arr)
-            d_scaled = (side_sign * d_arr).tolist()
-            finite = (np.isfinite(s_arr) & np.isfinite(d_arr)).tolist()
+            finite = np.isfinite(s_arr) & np.isfinite(d_arr)
+            d_scaled = side_sign * d_arr
             return {
-                int(t): float(val)
-                for t, val, ok in zip(times, d_scaled, finite, strict=True)
-                if ok
+                int(t): float(d_scaled[i])
+                for i, t in enumerate(times)
+                if bool(finite[i])
             }
 
         # Source position at the start of the swing must be near the source
@@ -1224,6 +1364,24 @@ class _LaneChangeDetector:
         width0 = float(beside0.separation_m)
         if abs(qa_start) > cfg.max_start_offset_fraction * width0 + 1e-9:
             return None
+        decay_only = False
+        own_val = 0.0
+        if not lateral_fallback:
+            decay_only = not swing.grew and not swing.start_observed
+            own_val = (
+                self._own_turn_span(swing.t_start, swing.t_end)
+                if decay_only
+                else swing.own_turn_rad
+            )
+            if abs(own_val) < cfg.own_turn_doubt_rad - 1e-9:
+                return None
+            if (
+                swing.peak_rad
+                > cfg.max_heading_change_rad
+                + cfg.heading_doubt_extra_rad
+                + 1e-9
+            ):
+                return None
 
         # Look for an opposite swing that brings the vehicle back: the same
         # episode is then an aborted attempt rather than a completed change.
@@ -1316,21 +1474,21 @@ class _LaneChangeDetector:
             return None
         qa_vals: dict[int, float] = {}
         for t in times:
-            qa = qa_at(t)
-            if qa is not None:
-                qa_vals[t] = qa
+            d_t = d_get(t)
+            if d_t is not None:
+                qa_vals[t] = float(side_sign * d_t)
         if len(qa_vals) < 2:
+            return None
+        peak_t = max(qa_vals, key=qa_vals.__getitem__)
+        peak_val = float(qa_vals[peak_t])
+        shift = peak_val
+        if shift < cfg.min_observed_motion_m - 1e-9:
             return None
         qb_vals = qb_series(times)
         common = [t for t in times if t in qa_vals and qb_vals.get(t) is not None]
         if len(common) < 2:
             return None
         first_t = common[0]
-        peak_t = max(qa_vals, key=lambda t: qa_vals[t])
-        peak_val = float(qa_vals[peak_t])
-        shift = peak_val
-        if shift < cfg.min_observed_motion_m - 1e-9:
-            return None
         delta_a = float(peak_val - qa_vals[first_t])
         qb_peak = qb_vals.get(peak_t)
         qb_first = qb_vals.get(first_t)
@@ -1344,17 +1502,25 @@ class _LaneChangeDetector:
             return None
 
         # Crossing of the boundary between A and B: q_A + q_B = 0.
-        q_sum = {t: qa_vals[t] + float(qb_vals[t]) for t in common}
-        crossed = [t for t in common if q_sum[t] >= -1e-9]
+        first_crossed: int | None = None
+        q_sum_start: float | None = None
+        start_t_key = int(swing.t_start)
+        for t in common:
+            qsum = qa_vals[t] + float(qb_vals[t])
+            if qsum >= -1e-9 and first_crossed is None:
+                first_crossed = int(t)
+            if t == start_t_key:
+                q_sum_start = qsum
         already_crossed = bool(
-            q_sum.get(int(swing.t_start), -1.0) >= -1e-9
+            q_sum_start is not None
+            and q_sum_start >= -1e-9
             and self.first_valid is not None
             and swing.t_start <= self.first_valid + cfg.left_censor_steps
         )
         if already_crossed:
             t_cross: int | None = None
-        elif crossed:
-            t_cross = int(crossed[0])
+        elif first_crossed is not None:
+            t_cross = first_crossed
         else:
             t_cross = None
 
@@ -1410,17 +1576,9 @@ class _LaneChangeDetector:
             if abs(own_val) < cfg.min_own_turn_rad - 1e-9:
                 doubts.append("weak_own_turn")
         else:
-            decay_only = not swing.grew and not swing.start_observed
             growth = swing.peak_rad - swing.start_rad
             if decay_only or growth < cfg.min_growth_rad - 1e-9:
                 doubts.append("weak_heading_swing")
-            own_val = (
-                self._own_turn_span(swing.t_start, swing.t_end)
-                if decay_only
-                else swing.own_turn_rad
-            )
-            if abs(own_val) < cfg.own_turn_doubt_rad - 1e-9:
-                return None
             if abs(own_val) < cfg.min_own_turn_rad - 1e-9:
                 doubts.append("weak_own_turn")
             target_swings = self._swings(bpath)
@@ -1533,14 +1691,11 @@ class _LaneChangeDetector:
                     return None
 
         # Peak relative heading: a turn/curve is larger than a lane change.
-        if not lateral_fallback and swing.peak_rad > cfg.max_heading_change_rad + cfg.heading_doubt_extra_rad + 1e-9:
-            return None
         if swing.peak_rad > cfg.max_heading_change_rad + 1e-9:
             doubts.append("heading_change")
 
         # Structural and informational doubts.
-        s_self_probe = {t: s_by_t[t] for t in s_by_t if swing.t_start <= t <= episode_end_t}
-        if self._obstacle_doubt(path, s_self_probe, swing.t_start, episode_end_t, width):
+        if self._obstacle_doubt(path, s_by_t, swing.t_start, episode_end_t, width):
             doubts.append("obstacle_avoidance")
         path_points: list[np.ndarray] = []
         for t in {swing.t_start, swing.t_peak, episode_end_t, ref_t}:
@@ -1577,6 +1732,70 @@ class _LaneChangeDetector:
         )
 
 
+def _clearly_no_lane_change(ctx: ScenarioContext, idx: int, track: object) -> bool:
+    """Cheap sufficient condition for no lane change.
+
+    A returned change needs lateral motion of at least
+    ``min_observed_motion_m`` away from one lane path.  When the lane matcher
+    keeps the vehicle on one continuous lane chain (consecutive lane pieces
+    are connected successors) and the lateral offset stays well inside a
+    quarter metre of the centreline, the trajectory has no such movement.
+    """
+    valid = ctx.valid_xy_mask(idx)
+    steps = np.flatnonzero(valid)
+    if steps.size < 2:
+        return True
+    lane_arr = getattr(track, "lane_id", None)
+    d_arr = getattr(track, "d", None)
+    if lane_arr is None or d_arr is None:
+        return False
+    lane_vals = np.asarray(lane_arr, dtype=np.int64).reshape(-1)
+    if lane_vals.shape[0] <= int(steps[-1]):
+        return False
+    lanes = lane_vals[steps]
+    if bool(np.any(lanes < 0)):
+        return False
+    d_vals = np.asarray(d_arr, dtype=np.float64).reshape(-1)
+    if d_vals.shape[0] <= int(steps[-1]):
+        return False
+    d_sel = d_vals[steps]
+    finite = np.isfinite(d_sel)
+    if not bool(np.any(finite)):
+        return False
+    if float(np.max(np.abs(d_sel[finite]))) >= 0.34:
+        return False
+    sequence = getattr(track, "sequence", None)
+    if not sequence:
+        return False
+    map_lanes = ctx.scenario.map.lanes
+    prev: int | None = None
+    for raw_lid, _start, _end in sequence:
+        lid = int(raw_lid)
+        if lid < 0 or lid not in map_lanes:
+            return False
+        if prev is not None and lid != prev:
+            prev_lane = map_lanes.get(prev)
+            cur_lane = map_lanes.get(lid)
+            if prev_lane is None or cur_lane is None:
+                return False
+            forward = any(int(v) == lid for v in prev_lane.exit_lanes)
+            backward = any(int(v) == prev for v in cur_lane.exit_lanes)
+            if not (forward or backward):
+                return False
+        prev = lid
+    return True
+
+
+def _find_lane_changes(ctx: ScenarioContext, idx: int) -> list[LaneChange]:
+    scenario = ctx.scenario
+    n = len(scenario.agents.ids)
+    if not (0 <= idx < n):
+        return []
+    if int(scenario.agents.types[idx]) != int(AgentType.VEHICLE):
+        return []
+    return _LaneChangeDetector(ctx, idx, DEFAULT_CONFIG).find()
+
+
 def find_lane_changes(ctx: ScenarioContext, agent: int) -> list[LaneChange]:
     """Lane changes of ``agent`` in time order, for subjects and opponents alike.
 
@@ -1585,14 +1804,13 @@ def find_lane_changes(ctx: ScenarioContext, agent: int) -> list[LaneChange]:
     Forks, connectors and lanes that end or join another lane (see ``merges``)
     are not lane changes.
     """
-    scenario = ctx.scenario
     idx = int(agent)
-    n = len(scenario.agents.ids)
-    if not (0 <= idx < n):
-        return []
-    if int(scenario.agents.types[idx]) != int(AgentType.VEHICLE):
-        return []
-    return _LaneChangeDetector(ctx, idx, DEFAULT_CONFIG).find()
+    return list(
+        ctx.memo(
+            ("lane_changes.find", idx),
+            lambda: _find_lane_changes(ctx, idx),
+        )
+    )
 
 
 __all__ = [

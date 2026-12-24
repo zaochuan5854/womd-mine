@@ -13,6 +13,7 @@ is next to it (``lane_order``) are decided by its callers.
 from __future__ import annotations
 
 import contextlib
+import math
 import weakref
 from bisect import bisect_right
 from dataclasses import dataclass, field
@@ -145,48 +146,73 @@ class _LaneData:
         "_exits",
         "_joined",
         "_paths",
+        "_branchless",
         "_beside",
         "_follow_preps",
         "_follow_s",
         "_branches",
+        "_branch_scores",
+        "_follow_slices",
         "_succ",
         "_pred",
         "_raw",
         "_len",
         "_ranges",
         "_lane_set",
+        "_chains",
+        "_listed",
+        "_ctx",
     )
 
-    def __init__(self, lanes: dict[int, object]) -> None:
+    def __init__(self, lanes: dict[int, object], ctx: ScenarioContext | None = None) -> None:
         self._lanes = lanes
+        self._ctx = ctx
         self._cache: dict[int, geometry.PreparedPolyline | None] = {}
         self._reverse: dict[int, geometry.PreparedPolyline | None] = {}
         self._single: dict[int, LanePath | None] = {}
         self._entries: dict[int, frozenset[int]] = {}
         self._exits: dict[int, frozenset[int]] = {}
         self._joined: dict[tuple[int, ...], LanePath] = {}
-        self._paths: dict[tuple[int, float, float, bytes | None], LanePath] = {}
+        self._paths: dict[tuple[int, float, float, Any], LanePath] = {}
+        self._branchless: dict[tuple[int, float, float], LanePath] = {}
         self._beside: dict[tuple[Any, ...], Beside | None] = {}
         self._follow_preps: dict[bytes, geometry.PreparedPolyline | None] = {}
         self._follow_s: dict[bytes, np.ndarray | None] = {}
         self._branches: dict[tuple[Any, ...], int | None] = {}
+        self._branch_scores: dict[tuple[Any, ...], float | None] = {}
+        self._follow_slices: dict[tuple[Any, ...], tuple[np.ndarray, float]] = {}
         self._succ: dict[int, tuple[int, ...]] = {}
         self._pred: dict[int, tuple[int, ...]] = {}
         self._raw: dict[int, np.ndarray | None] = {}
         self._len: dict[int, float] = {}
         self._ranges: dict[tuple[Any, ...], tuple[Any, ...]] = {}
         self._lane_set = frozenset(lanes)
+        self._chains: dict[tuple[int, ...], tuple[np.ndarray, geometry.PreparedPolyline]] = {}
+        self._listed: dict[tuple[int, str], np.ndarray] = {}
 
     def raw_points(self, lane_id: int) -> np.ndarray | None:
         lid = int(lane_id)
         if lid in self._raw:
             return self._raw[lid]
-        lane = self._lanes.get(lid)
         pts: np.ndarray | None = None
-        if lane is not None:
-            arr = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-            if arr.shape[0] >= 2 and np.isfinite(arr).all():
-                pts = np.ascontiguousarray(arr)
+        if self._ctx is not None:
+            graph = getattr(self._ctx, "_lane_graph", None)
+            if graph is not None:
+                bboxes = getattr(graph, "_lane_bboxes", None)
+                if bboxes is not None and lid in bboxes:
+                    cand = graph._lane_points_cache.get(lid)
+                    if cand is not None and cand.shape[0] >= 2:
+                        pts = (
+                            cand
+                            if cand.flags.c_contiguous
+                            else np.ascontiguousarray(cand)
+                        )
+        if pts is None:
+            lane = self._lanes.get(lid)
+            if lane is not None:
+                arr = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
+                if arr.shape[0] >= 2 and np.isfinite(arr).all():
+                    pts = np.ascontiguousarray(arr)
         self._raw[lid] = pts
         return pts
 
@@ -307,6 +333,9 @@ class _LaneIndex:
         "by_id",
         "_flat",
         "_flat_prepared",
+        "ids_arr",
+        "beside_cand",
+        "beside_sep",
     )
 
     def __init__(
@@ -329,6 +358,9 @@ class _LaneIndex:
         self.by_id = {int(lid): i for i, lid in enumerate(ids)}
         self._flat: tuple[np.ndarray, np.ndarray] | None = flat
         self._flat_prepared: tuple[Any, ...] | None = None
+        self.ids_arr = np.asarray(ids, dtype=np.int64)
+        self.beside_cand = np.empty(len(ids), dtype=np.int64)
+        self.beside_sep = np.empty(len(ids), dtype=np.float64)
 
     def find(self, lane_id: int) -> int | None:
         return self.by_id.get(int(lane_id))
@@ -395,71 +427,67 @@ def _lane_data(ctx: ScenarioContext) -> _LaneData:
         return cached
     data = ctx.memo(
         ("lane_paths.lane_data",),
-        lambda: _LaneData(ctx.scenario.map.lanes),
+        lambda: _LaneData(ctx.scenario.map.lanes, ctx),
     )
     with contextlib.suppress(Exception):
         ctx._lane_paths_data = data  # type: ignore[attr-defined]
     return data
 
 
-_ARRAY_KEY_CACHE: dict[int, tuple[weakref.ref[Any], bytes]] = {}
+_ARRAY_KEY_CACHE: dict[int, tuple[weakref.ref[Any], bytes, bytes, tuple[int, ...]]] = {}
 _ARRAY_KEY_LIMIT = 512
 
 
 def _array_content_key(value: Any) -> bytes:
-    """Single bytes key for a float64 array, cached for read-only arrays."""
+    """Single bytes key for a float64 array, cached while contents match."""
     arr = np.asarray(value, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[1] != 2:
         arr = arr.reshape(-1, 2)
-    if isinstance(value, np.ndarray) and not value.flags.writeable:
+    cacheable = isinstance(value, np.ndarray) and arr is value
+    if cacheable:
         key = id(value)
         hit = _ARRAY_KEY_CACHE.get(key)
-        if hit is not None and hit[0]() is value:
-            return hit[1]
-        contig = np.ascontiguousarray(arr)
-        payload = (
-            contig.dtype.str.encode()
-            + b"\x00"
-            + repr(contig.shape).encode()
-            + b"\x00"
-            + contig.tobytes()
-        )
+        if hit is not None and hit[0]() is value and hit[3] == value.shape:
+            ref, payload, raw, _shape = hit
+            if not value.flags.writeable:
+                return payload
+            if value.flags.c_contiguous:
+                try:
+                    if memoryview(value).cast("B") == raw:
+                        return payload
+                except (TypeError, ValueError):
+                    pass
+    contig = np.ascontiguousarray(arr)
+    raw = contig.tobytes()
+    payload = (
+        contig.dtype.str.encode()
+        + b"\x00"
+        + repr(contig.shape).encode()
+        + b"\x00"
+        + raw
+    )
+    if cacheable:
         if len(_ARRAY_KEY_CACHE) >= _ARRAY_KEY_LIMIT:
             _ARRAY_KEY_CACHE.clear()
         try:
             ref = weakref.ref(value)
         except TypeError:
             return payload
-        _ARRAY_KEY_CACHE[key] = (ref, payload)
-        return payload
-    contig = np.ascontiguousarray(arr)
-    return (
-        contig.dtype.str.encode()
-        + b"\x00"
-        + repr(contig.shape).encode()
-        + b"\x00"
-        + contig.tobytes()
-    )
+        _ARRAY_KEY_CACHE[key] = (ref, payload, raw, value.shape)
+    return payload
 
 
-def _path_key_parts(path: LanePath) -> bytes:
-    """Content key of a ``LanePath`` with cached bytes for immutable arrays."""
-    pts = path.points
-    if isinstance(pts, np.ndarray) and not pts.flags.writeable:
-        cached = getattr(path, "_points_key_cache", None)
-        if cached is None:
-            cached = (
-                repr((path.lane_ids, path.lane_start_s)).encode()
-                + b"\x00"
-                + _array_content_key(pts)
-            )
-            object.__setattr__(path, "_points_key_cache", cached)
-        return cached
-    return (
-        repr((path.lane_ids, path.lane_start_s)).encode()
-        + b"\x00"
-        + _array_content_key(pts)
-    )
+def _path_key_parts(path: LanePath) -> tuple[Any, ...]:
+    """Content key of a ``LanePath`` with cached array bytes."""
+    cached = getattr(path, "_path_key_parts_cache", None)
+    if cached is None:
+        cached = (
+            path.lane_ids,
+            path.lane_start_s,
+            _array_content_key(path.points),
+        )
+        object.__setattr__(path, "_path_key_parts_cache", cached)
+    return cached
 
 
 def _follow_prepared(
@@ -477,23 +505,6 @@ def _follow_prepared(
     result = geometry.prepare_polyline(
         follow_pts, assume_finite=True, need_bounds=False, need_headings=False
     )
-    cache[follow_key] = result
-    return result
-
-
-def _follow_arclengths(
-    ctx: ScenarioContext,
-    follow_pts: np.ndarray | None,
-    follow_key: bytes | None = None,
-) -> np.ndarray | None:
-    if follow_pts is None or len(follow_pts) < 2:
-        return None
-    if follow_key is None:
-        follow_key = _array_content_key(follow_pts)
-    cache = _lane_data(ctx)._follow_s
-    if follow_key in cache:
-        return cache[follow_key]
-    result = geometry.polyline_arclengths(follow_pts, follow_pts)[0]
     cache[follow_key] = result
     return result
 
@@ -522,23 +533,12 @@ def _follow_slice(
     if follow_pts is None or len(follow_pts) < 2:
         return np.zeros((0, 2), dtype=np.float64), 0.0
     prep = follow_prep if follow_prep is not None else geometry.prepare_polyline(follow_pts)
-    s_j, dist_j = geometry.prepared_project(prep, junction)
-    if not np.isfinite(dist_j) or dist_j > _FOLLOW_MAX_JUNCTION_DIST_M:
+    ordered, length = geometry.follow_slice_prepared(
+        prep, junction, int(direction), float(_FOLLOW_MAX_JUNCTION_DIST_M)
+    )
+    if len(ordered) < 2 or length < _FOLLOW_MIN_REACH_M:
         return np.zeros((0, 2), dtype=np.float64), 0.0
-    if follow_s is None:
-        follow_s, _ = geometry.polyline_arclengths(follow_pts, follow_pts)
-    mask = follow_s > s_j + 1e-6 if direction > 0 else follow_s < s_j - 1e-6
-    pts = prep.points[mask]
-    if direction > 0:
-        ordered = np.vstack([junction.reshape(1, 2), pts])
-    else:
-        ordered = np.vstack([junction.reshape(1, 2), pts[::-1]])
-    if len(ordered) < 2:
-        return np.zeros((0, 2), dtype=np.float64), 0.0
-    length = geometry.polyline_length(ordered)
-    if length < _FOLLOW_MIN_REACH_M:
-        return np.zeros((0, 2), dtype=np.float64), 0.0
-    return ordered, float(length)
+    return ordered, length
 
 
 def _choose_branch(
@@ -599,10 +599,29 @@ def _choose_branch_impl(
     lane_data: _LaneData,
     follow_key: bytes | None = None,
 ) -> int | None:
-    _ = follow_key
-    follow_slice, reach = _follow_slice(
-        follow_pts, junction, direction, follow_prep, follow_s
+    jx, jy = float(junction[0]), float(junction[1])
+    slice_key = (
+        None
+        if follow_key is None or follow_pts is None
+        else (follow_key, jx, jy, int(direction))
     )
+    if slice_key is not None:
+        cached_slice = lane_data._follow_slices.get(slice_key)
+        if cached_slice is not None:
+            follow_slice, reach = cached_slice
+        else:
+            if follow_prep is None and follow_pts is not None:
+                follow_prep = _follow_prepared(ctx, follow_pts, follow_key)
+            follow_slice, reach = _follow_slice(
+                follow_pts, junction, direction, follow_prep, follow_s
+            )
+            lane_data._follow_slices[slice_key] = (follow_slice, reach)
+    else:
+        if follow_prep is None and follow_pts is not None:
+            follow_prep = _follow_prepared(ctx, follow_pts, follow_key)
+        follow_slice, reach = _follow_slice(
+            follow_pts, junction, direction, follow_prep, follow_s
+        )
     scores: dict[int, float] = {}
     if len(follow_slice) >= 2 and reach >= _FOLLOW_MIN_REACH_M:
         for lid in candidates:
@@ -616,7 +635,17 @@ def _choose_branch_impl(
             if cand_len <= 1e-9:
                 continue
             upto = min(reach, cand_len)
-            score = geometry.prepared_branch_score(oriented_prep, upto, follow_slice)
+            score_key = (
+                (slice_key, int(lid), float(upto)) if slice_key is not None else None
+            )
+            if score_key is not None and score_key in lane_data._branch_scores:
+                score = lane_data._branch_scores[score_key]
+            else:
+                score = geometry.prepared_branch_score(
+                    oriented_prep, upto, follow_slice
+                )
+                if score_key is not None:
+                    lane_data._branch_scores[score_key] = score
             if score is not None:
                 scores[int(lid)] = float(score)
     if scores:
@@ -631,7 +660,7 @@ def _choose_branch_impl(
     if cur_prep is None:
         return min(int(c) for c in candidates)
     incoming = cur_prep.heading_end if direction > 0 else cur_prep.heading_end_rev
-    if not np.isfinite(incoming):
+    if not math.isfinite(incoming):
         return min(int(c) for c in candidates)
     best: tuple[float, int] | None = None
     for lid in candidates:
@@ -639,13 +668,44 @@ def _choose_branch_impl(
         if prep is None:
             continue
         out_heading = prep.heading_start if direction > 0 else prep.heading_start_rev
-        if not np.isfinite(out_heading):
+        if not math.isfinite(out_heading):
             continue
         bend = abs(float(wrap_angle(out_heading - incoming)))
         score = (bend, int(lid))
         if best is None or score < best:
             best = score
     return None if best is None else best[1]
+
+
+def lane_chain_polyline(
+    ctx: ScenarioContext, lane_ids: Any
+) -> tuple[np.ndarray, geometry.PreparedPolyline]:
+    """Merged, deduped points and prepared geometry for one lane sequence."""
+    data = _lane_data(ctx)
+    key = tuple(int(v) for v in lane_ids)
+    cached = data._chains.get(key)
+    if cached is not None:
+        return cached
+    parts: list[np.ndarray] = []
+    raw_points = data.raw_points
+    for lid in key:
+        pts = data._raw.get(lid)
+        if pts is None:
+            pts = raw_points(lid)
+        if pts is not None and len(pts):
+            parts.append(pts)
+    if not parts:
+        points = np.zeros((0, 2), dtype=np.float64)
+    else:
+        points = geometry.polyline_dedupe(np.concatenate(parts, axis=0))
+    if points.shape[0] >= 1:
+        points.setflags(write=False)
+    prep = geometry.prepare_polyline(
+        points, assume_finite=True, need_bounds=False, need_headings=False
+    )
+    result = (points, prep)
+    data._chains[key] = result
+    return result
 
 
 def _joined_path(
@@ -711,11 +771,14 @@ def _joined_path_compute(
             last_pt = pts[-1]
     if not chunks:
         return LanePath(lane_ids=(), points=np.zeros((0, 2), dtype=np.float64), lane_start_s=())
-    points = np.concatenate(chunks, axis=0).reshape(-1, 2)
+    points = (
+        chunks[0].copy() if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    )
+    points.setflags(write=False)
     prep = geometry.prepare_polyline(
         points, assume_finite=True, need_bounds=False, need_headings=False
     )
-    starts = tuple(float(prep.cum[int(i)]) for i in start_indices)
+    starts = tuple(prep.cum[start_indices].tolist())
     path = LanePath(lane_ids=tuple(ids), points=points, lane_start_s=starts)
     object.__setattr__(path, "_prep_geometry", prep)
     return path
@@ -741,22 +804,28 @@ def lane_path(
     lane_data = _lane_data(ctx)
     if start not in lanes or lane_data.raw_points(start) is None:
         return LanePath(lane_ids=(), points=np.zeros((0, 2), dtype=np.float64), lane_start_s=())
+    back_val = float(back_m)
+    ahead_val = float(ahead_m)
+    base_key = (start, back_val, ahead_val)
+    branchless = lane_data._branchless.get(base_key)
+    if branchless is not None:
+        return branchless
     if follow_key is not None and follow is not None:
         follow_pts = follow if isinstance(follow, np.ndarray) else np.asarray(follow, dtype=np.float64)
     else:
         follow_pts = _clean_follow(follow)
         follow_key = _array_content_key(follow_pts) if follow_pts is not None else None
-    back_val = float(back_m)
-    ahead_val = float(ahead_m)
     key = (start, back_val, ahead_val, follow_key)
     cached = lane_data._paths.get(key)
     if cached is not None:
         return cached
-    result = _lane_path_impl(
+    result, used_follow = _lane_path_impl(
         ctx, lane_data, start, follow_pts, back_val, ahead_val, follow_key
     )
     result.points.setflags(write=False)
     lane_data._paths[key] = result
+    if not used_follow:
+        lane_data._branchless[base_key] = result
     return result
 
 
@@ -768,13 +837,9 @@ def _lane_path_impl(
     back_m: float,
     ahead_m: float,
     follow_key: bytes | None = None,
-) -> LanePath:
-    follow_prep = _follow_prepared(ctx, follow_pts, follow_key)
-    follow_s = (
-        _follow_arclengths(ctx, follow_pts, follow_key)
-        if follow_pts is not None
-        else None
-    )
+) -> tuple[LanePath, bool]:
+    follow_prep: geometry.PreparedPolyline | None = None
+    follow_s: np.ndarray | None = None
     visited: set[int] = {start}
     successors = lane_data.successors
     predecessors = lane_data.predecessors
@@ -785,6 +850,7 @@ def _lane_path_impl(
     succ_cache = lane_data._succ
     pred_cache = lane_data._pred
 
+    used_follow = False
     # Forward continuation.
     fwd: list[int] = []
     cur = start
@@ -806,6 +872,7 @@ def _lane_path_impl(
             if len(succ) == 1:
                 nxt = succ[0]
             else:
+                used_follow = True
                 cur_pts = raw_cache.get(cur)
                 if cur_pts is None:
                     cur_pts = raw_points(cur)
@@ -844,6 +911,7 @@ def _lane_path_impl(
             if len(pred) == 1:
                 nxt = pred[0]
             else:
+                used_follow = True
                 cur_pts = raw_cache.get(cur)
                 if cur_pts is None:
                     cur_pts = raw_points(cur)
@@ -862,11 +930,11 @@ def _lane_path_impl(
         cur = nxt
 
     seq = list(reversed(back)) + [start] + fwd
-    return _joined_path(ctx, seq, lane_data)
+    return _joined_path(ctx, seq, lane_data), used_follow
 
 
 class _BesideRange:
-    __slots__ = ("ctx", "base", "neighbor", "sf", "side_sign")
+    __slots__ = ("ctx", "base", "neighbor", "sf", "side_sign", "_span", "_invalid")
 
     def __init__(
         self,
@@ -881,10 +949,31 @@ class _BesideRange:
         self.neighbor = neighbor
         self.sf = sf
         self.side_sign = side_sign
+        self._span: tuple[float, float] | None = None
+        self._invalid = False
 
-    def compute(self) -> tuple[float, float, str, str]:
-        return _beside_range(
-            self.ctx, self.base, self.neighbor, self.sf, self.side_sign
+    def compute(self) -> tuple[float, float]:
+        if self._span is None:
+            s_from, s_to, valid = _beside_span(
+                self.ctx, self.base, self.neighbor, self.sf, self.side_sign
+            )
+            self._span = (s_from, s_to)
+            self._invalid = not valid
+        return self._span
+
+    def compute_reasons(self) -> tuple[str, str]:
+        self.compute()
+        if self._invalid:
+            return "horizon", "horizon"
+        assert self._span is not None
+        return _beside_reasons(
+            self.ctx,
+            self.base,
+            self.neighbor,
+            self.sf,
+            self.side_sign,
+            self._span[0],
+            self._span[1],
         )
 
 
@@ -899,44 +988,50 @@ class Beside:
     path: LanePath
     separation_m: float  # centre to centre at the queried position
     _lazy: Any = field(default=None, repr=False, compare=False)
-    _resolved: tuple[float, float, str, str] | None = field(
-        default=None, repr=False, compare=False
-    )
+    _span: tuple[float, float] | None = field(default=None, repr=False, compare=False)
+    _reasons: tuple[str, str] | None = field(default=None, repr=False, compare=False)
 
-    def _resolve(self) -> tuple[float, float, str, str]:
-        if self._resolved is None:
+    def _span_values(self) -> tuple[float, float]:
+        if self._span is None:
             if self._lazy is None:
                 raise RuntimeError("Beside has no lazy range")
-            object.__setattr__(self, "_resolved", self._lazy.compute())
-        return self._resolved  # type: ignore[return-value]
+            object.__setattr__(self, "_span", self._lazy.compute())
+        return self._span  # type: ignore[return-value]
+
+    def _reason_values(self) -> tuple[str, str]:
+        if self._reasons is None:
+            if self._lazy is None:
+                raise RuntimeError("Beside has no lazy range")
+            object.__setattr__(self, "_reasons", self._lazy.compute_reasons())
+        return self._reasons  # type: ignore[return-value]
 
     @property
     def s_from(self) -> float:  # Range of arclength on the *base* path over which
-        return self._resolve()[0]  # the two are separate lanes.
+        return self._span_values()[0]  # the two are separate lanes.
 
     @property
     def s_to(self) -> float:
-        return self._resolve()[1]
+        return self._span_values()[1]
 
     # What bounds that range: "fork" (they part from one lane), "join" (they
     # become one lane), "opens"/"ends" (the neighbour begins or stops without
     # a connection), or "horizon" (still separate where the path was cut off).
     @property
     def from_reason(self) -> str:
-        return self._resolve()[2]
+        return self._reason_values()[0]
 
     @property
     def to_reason(self) -> str:
-        return self._resolve()[3]
+        return self._reason_values()[1]
 
 
-def _beside_range(
+def _beside_span(
     ctx: ScenarioContext,
     base: LanePath,
     neighbor: LanePath,
     sf: float,
     side_sign: float,
-) -> tuple[float, float, str, str]:
+) -> tuple[float, float, bool]:
     base_prep = base._prepared()
     total = base_prep.total
     neighbor_pts = np.asarray(neighbor.points, dtype=np.float64)
@@ -1005,9 +1100,24 @@ def _beside_range(
         # not sampled above; require the exact position itself to be valid.
         valid_now, _ = _relation_at(base, neighbor, sf, side_sign)
         if not valid_now:
-            return (sf, sf, "horizon", "horizon")
+            return (sf, sf, False)
         chosen = (sf, sf)
-    s_from, s_to = chosen
+    return (float(chosen[0]), float(chosen[1]), True)
+
+
+def _beside_reasons(
+    ctx: ScenarioContext,
+    base: LanePath,
+    neighbor: LanePath,
+    sf: float,
+    side_sign: float,
+    s_from: float,
+    s_to: float,
+) -> tuple[str, str]:
+    base_prep = base._prepared()
+    total = base_prep.total
+    neighbor_pts = np.asarray(neighbor.points, dtype=np.float64)
+    lane_data = _lane_data(ctx)
     base_lane_set = {int(v) for v in base.lane_ids}
     neighbor_lane_set = {int(v) for v in neighbor.lane_ids}
     from_reason = _range_reason(
@@ -1034,10 +1144,15 @@ def _beside_range(
         base_lane_set=base_lane_set,
         neighbor_lane_set=neighbor_lane_set,
     )
-    return (float(s_from), float(s_to), from_reason, to_reason)
+    return (from_reason, to_reason)
 
 
 def _lane_index(ctx: ScenarioContext) -> _LaneIndex:
+    graph = getattr(ctx, "_lane_graph", None)
+    cached = getattr(ctx, "_lane_paths_index_cache", None)
+    if cached is not None and cached[0] is ctx.scenario.map and cached[1] is graph:
+        return cached[2]
+
     def build() -> _LaneIndex:
         ids: list[int] = []
         minx_l: list[float] = []
@@ -1049,23 +1164,52 @@ def _lane_index(ctx: ScenarioContext) -> _LaneIndex:
         count = 0
         lane_data = _lane_data(ctx)
         raw_cache = lane_data._raw
+        graph = getattr(ctx, "_lane_graph", None)
+        graph_pts = (
+            getattr(graph, "_lane_points_cache", None) if graph is not None else None
+        )
+        graph_bboxes = (
+            graph.lane_bboxes()
+            if graph is not None and hasattr(graph, "lane_bboxes")
+            else None
+        )
         for lid, lane in ctx.scenario.map.lanes.items():
-            raw = lane.centerline
-            pts = np.asarray(raw, dtype=np.float64)
-            if pts.ndim != 2 or pts.shape[1] != 2:
-                pts = pts.reshape(-1, 2)
-            if pts.shape[0] < 2 or not np.isfinite(pts).all():
-                continue
-            pts = np.ascontiguousarray(pts)
-            mins = pts.min(axis=0)
-            maxs = pts.max(axis=0)
             lid_i = int(lid)
+            pts = graph_pts.get(lid_i) if graph_pts is not None else None
+            finite_known = (
+                pts is not None
+                and graph_bboxes is not None
+                and lid_i in graph_bboxes
+            )
+            if pts is None:
+                raw = lane.centerline
+                pts = np.asarray(raw, dtype=np.float64)
+                if pts.ndim != 2 or pts.shape[1] != 2:
+                    pts = pts.reshape(-1, 2)
+            if pts.shape[0] < 2:
+                continue
+            if not finite_known and not np.isfinite(pts).all():
+                continue
+            if not pts.flags.c_contiguous:
+                pts = np.ascontiguousarray(pts)
+            bbox = graph_bboxes.get(lid_i) if graph_bboxes is not None else None
+            if bbox is not None:
+                mnx, mny, mxx, mxy = bbox
+            else:
+                mins = pts.min(axis=0)
+                maxs = pts.max(axis=0)
+                mnx, mny, mxx, mxy = (
+                    float(mins[0]),
+                    float(mins[1]),
+                    float(maxs[0]),
+                    float(maxs[1]),
+                )
             ids.append(lid_i)
             raw_cache[lid_i] = pts
-            minx_l.append(float(mins[0]))
-            maxx_l.append(float(maxs[0]))
-            miny_l.append(float(mins[1]))
-            maxy_l.append(float(maxs[1]))
+            minx_l.append(mnx)
+            maxx_l.append(mxx)
+            miny_l.append(mny)
+            maxy_l.append(mxy)
             chunks.append(pts)
             count += pts.shape[0]
             offsets.append(count)
@@ -1085,7 +1229,10 @@ def _lane_index(ctx: ScenarioContext) -> _LaneIndex:
             flat,
         )
 
-    return ctx.memo(("lane_paths.lane_index",), build)
+    result = ctx.memo(("lane_paths.lane_index",), build)
+    with contextlib.suppress(Exception):
+        ctx._lane_paths_index_cache = (ctx.scenario.map, graph, result)
+    return result
 
 
 def _point_and_tangent_values(
@@ -1172,6 +1319,7 @@ def _path_beside_rounded(
     side: str,
     follow_pts: np.ndarray | None,
     follow_key: bytes | None,
+    follow_len: float | None = None,
 ) -> Beside | None:
     """Scene-cached beside fact keyed by the detector's rounded position."""
     if side not in ("left", "right"):
@@ -1180,9 +1328,12 @@ def _path_beside_rounded(
         return None
     cache = _lane_data(ctx)._beside
     key = (_path_key_parts(base), int(rounded_s), side, follow_key)
-    if key in cache:
-        return cache[key]
-    result = _path_beside_impl(ctx, base, float(s), side, follow_pts, follow_key)
+    cached = cache.get(key)
+    if cached is not None or key in cache:
+        return cached
+    result = _path_beside_impl(
+        ctx, base, float(s), side, follow_pts, follow_key, follow_len
+    )
     cache[key] = result
     return result
 
@@ -1194,6 +1345,7 @@ def _path_beside_impl(
     side: str,
     follow_pts: np.ndarray | None,
     follow_key: bytes | None = None,
+    follow_len: float | None = None,
 ) -> Beside | None:
     side_sign = 1.0 if side == "left" else -1.0
     base_prep = base._prepared()
@@ -1202,47 +1354,54 @@ def _path_beside_impl(
     if not np.isfinite(sf) or sf < -1e-6 or sf > total + 1e-6:
         return None
     sf = min(max(sf, 0.0), total)
-    base_values = _point_and_tangent_values(base, sf)
-    if base_values is None:
-        return None
-    bx, by, btx, bty = base_values
 
     # --- find candidate lanes alongside the queried position ------------
-    pad = _MAX_SEPARATION_M + 0.5
     lane_index = _lane_index(ctx)
-    base_lane = base.lane_at(sf)
+    lane_index_lane_data = _lane_data(ctx)
+    lane_ids = base.lane_ids
+    lane_starts = base.lane_start_s
+    if not lane_ids or len(lane_starts) != len(lane_ids):
+        base_lane = -1
+    else:
+        k = bisect_right(lane_starts, sf) - 1
+        if k < 0:
+            k = 0
+        elif k > len(lane_ids) - 1:
+            k = len(lane_ids) - 1
+        base_lane = int(lane_ids[k])
     base_lane_obj = ctx.scenario.map.lanes.get(int(base_lane))
-    neighbor_entries = (
-        (
-            base_lane_obj.left_neighbors
-            if side == "left"
-            else base_lane_obj.right_neighbors
+    listed_key = (int(base_lane), side)
+    listed_arr = lane_index_lane_data._listed.get(listed_key)
+    if listed_arr is None:
+        neighbor_entries = (
+            (
+                base_lane_obj.left_neighbors
+                if side == "left"
+                else base_lane_obj.right_neighbors
+            )
+            if base_lane_obj is not None
+            else ()
         )
-        if base_lane_obj is not None
-        else ()
-    )
-    listed_neighbors = [int(n.lane_id) for n in neighbor_entries]
-    cand = lane_index.candidates(bx, by, pad)
-    if cand.size == 0:
-        return None
-    seps = geometry.beside_candidates_many_flat(
-        lane_index.flat_prepared(),
-        cand,
-        bx,
-        by,
-        btx,
-        bty,
+        listed_arr = np.fromiter(
+            (int(n.lane_id) for n in neighbor_entries),
+            dtype=np.int64,
+            count=len(neighbor_entries),
+        )
+        lane_index_lane_data._listed[listed_key] = listed_arr
+    base_ids_arr = getattr(base, "_lane_ids_arr", None)
+    if base_ids_arr is None:
+        base_ids_arr = np.asarray(base.lane_ids, dtype=np.int64)
+        object.__setattr__(base, "_lane_ids_arr", base_ids_arr)
+    chosen_lid = geometry.beside_lane_at_point(
+        base_prep,
+        sf,
+        lane_index,
+        base_ids_arr,
+        listed_arr,
         side_sign,
         float(_SAME_DIRECTION_RAD),
         float(_MIN_SEPARATION_M),
         float(_MAX_SEPARATION_M),
-    )
-    chosen_lid = geometry.beside_pick_candidate(
-        seps,
-        cand,
-        lane_index.ids,
-        base.lane_ids,
-        listed_neighbors,
         float(_TIE_TOL_M),
     )
     if chosen_lid < 0:
