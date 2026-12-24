@@ -651,6 +651,12 @@ def joining_region(
     It begins where the bodies can no longer be side by side, not at the point
     where the map joins the lanes, and it is short so that the time between the
     first body leaving and the second one entering is the real gap.
+
+    The two agents must come from different places and then share a path for a
+    while. If the one in front was already past the joining point when first
+    observed, the area starts where its body was then. ``None`` when one simply
+    follows the other in the same lane from the start, or when the paths touch
+    at a shallow angle and part again (that is ``crossing_region``).
     """
     cfg = DEFAULT_CONFIG
     sweep_s, pts_s = _sweep_for_route(ctx, subject, subject_route, cfg)
