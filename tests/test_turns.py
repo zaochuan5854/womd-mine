@@ -325,3 +325,21 @@ def test_find_turns_memo_separates_configs():
     assert find_turns(ctx, 0, stricter) == []
     # Same config again hits the memo and still gives the same answer.
     assert find_turns(ctx, 0) == default_turns
+
+
+def test_route_after_the_turn_does_not_lead_around_the_block() -> None:
+    map_data, path = _arc_map(90.0)
+    end, start = map_data.lanes[3].centerline[-1], map_data.lanes[1].centerline[0]
+    # The exit road leads back to the approach lane around the block.
+    loop = np.array(
+        [end, [end[0], 60.0], [-60.0, 60.0], [-60.0, start[1]], start], dtype=np.float32
+    )
+    map_data.lanes[3].exit_lanes = [5]
+    map_data.lanes[5] = Lane(5, LaneType.SURFACE_STREET, 11.0, False, loop, [3], [1])
+    map_data.lanes[1].entry_lanes = [5]
+    b = synth.SceneBuilder(map_data, scenario_id="block")
+    b.add_agent(path, synth.constant_speed(6.0), 2.0)
+    (turn,) = find_turns(_ctx(b.build()), 0)
+    assert turn.stage is TurnStage.COMPLETED
+    route_length = float(np.sum(np.linalg.norm(np.diff(turn.route, axis=0), axis=1)))
+    assert route_length - turn.observed_length <= 20.0

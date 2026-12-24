@@ -539,6 +539,22 @@ def _region_for_option(
     return regions.crossing_region(ctx, subject, subject_route, opponent, option.points)
 
 
+def _before_turn(
+    ctx: ScenarioContext, subject_route: np.ndarray, turn: Turn, region: np.ndarray
+) -> bool:
+    """Whether the paths only meet before the right turn starts.
+
+    A vehicle crossing the subject's path at an earlier side road does not
+    enter the road the subject turns into, even when the two roads are parallel.
+    """
+    connector = turn_routes.turn_connector_points(ctx, turn)
+    if connector.shape[0] == 0:
+        return False
+    corners = np.asarray(region, dtype=np.float64).reshape(-1, 2)
+    along = geometry.polyline_arclengths(subject_route, np.vstack([connector[:1], corners]))[0]
+    return bool(np.max(along[1:]) < along[0])
+
+
 def _select_opponent(
     ctx: ScenarioContext,
     subject: int,
@@ -603,7 +619,7 @@ def _select_opponent(
             continue
         if not turn_routes.region_near_subject_junction(
             ctx, subject_turn, region, config.junction_near_m
-        ):
+        ) or _before_turn(ctx, subject_route, subject_turn, region):
             continue
         covered.append(
             _CoveredOption(

@@ -540,8 +540,14 @@ def _capture_route(
         last_xy = observed[-1] if observed.shape[0] else None
         last_lane = -1
         if last_xy is not None and last_obs_t is not None:
-            lid = int(ctx.lane_track(agent).lane_id[last_obs_t])
-            if lid >= 0 and lid in scenario.map.lanes:
+            lane_ids = ctx.lane_track(agent).lane_id
+            lid = int(lane_ids[last_obs_t])
+            # Past the junction the lanes ahead only lead back to it around the
+            # block; the upstream part is needed only by a vehicle still before it.
+            passed = lid == exit_lane or bool(
+                np.isin(lane_ids[start_t : last_obs_t + 1], connector_lanes).any()
+            )
+            if lid >= 0 and lid in scenario.map.lanes and not passed:
                 last_lane = lid
         prefix: list[int] = []
         if (
