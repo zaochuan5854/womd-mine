@@ -14,7 +14,7 @@ import numpy as np
 import shapely
 from shapely.geometry import Polygon
 
-from womomine import geometry
+from womomine import geometry, route_extension
 from womomine.context import ScenarioContext
 
 
@@ -171,14 +171,29 @@ def _agent_routes(ctx: ScenarioContext, agent: int, cfg: RegionConfig) -> list[A
     if observed is None:
         return []
     points, observed_length, _run_start, run_end = observed
+    interp = ctx.interp
+    heading = float(interp.heading[agent, int(run_end)])
+    if not np.isfinite(heading) and points.shape[0] >= 2:
+        delta = points[-1] - points[-2]
+        if float(np.linalg.norm(delta)) > 1e-9:
+            heading = float(np.arctan2(delta[1], delta[0]))
     routes: list[AgentRoute] = []
     for candidate in ctx.future_paths(agent, int(run_end)):
         raw = np.asarray(getattr(candidate, "points", candidate), dtype=np.float64).reshape(-1, 2)
         if raw.shape[0] == 0:
             continue
         starts_at_end = float(np.linalg.norm(raw[0] - points[-1])) <= 1e-3
-        extension = raw[1:] if starts_at_end else raw
-        full = np.vstack([points, extension]) if extension.shape[0] else points.copy()
+        if starts_at_end and raw.shape[0] >= 2:
+            # future_paths already joined the candidate to the observation with
+            # route_extension; only remove the duplicated join point.
+            full = np.vstack([points, raw[1:]])
+        else:
+            remaining = (
+                float(np.sum(np.linalg.norm(np.diff(raw, axis=0), axis=1)))
+                if raw.shape[0] >= 2
+                else 0.0
+            )
+            full = route_extension.extend_along(points, heading, raw, remaining)
         if full.shape[0] >= 2:
             keep = np.ones(full.shape[0], dtype=bool)
             keep[1:] = np.linalg.norm(np.diff(full, axis=0), axis=1) > 1e-9

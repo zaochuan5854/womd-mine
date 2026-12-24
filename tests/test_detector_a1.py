@@ -144,17 +144,18 @@ def _right_turn_map(*, separate_lane: bool):
     m = _no_stop_cross()
     if not separate_lane:
         return m, synth.route(2, "right")
-    radius = 1.0
-    start = np.array([5.0, 1.75], dtype=np.float64)
+    radius = 4.0  # a car cannot follow a much tighter lane, it would swing wide
+    start = np.array([9.5, 1.75], dtype=np.float64)
     center = start + np.array([0.0, radius])
     angles = np.linspace(-np.pi / 2.0, -np.pi, 16)
     arc = center + np.array([np.cos(angles), np.sin(angles)]).T * radius
     lane60 = synth._make_lane(
         60,
-        np.array([[4.0, 2.75], [4.0, 30.0]]),
+        np.array([[5.5, 5.75], [5.5, 30.0]]),
         entry_lanes=[15],
     )
     m.lanes[60] = lane60
+    m.lanes[3].centerline = np.array([[30.0, 1.75], start], dtype=np.float32)
     m.lanes[15].centerline = arc.astype(np.float32)
     m.lanes[15].exit_lanes = [60]
     path = np.vstack([m.lanes[3].centerline, arc, m.lanes[60].centerline])

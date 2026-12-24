@@ -31,10 +31,12 @@ from typing import Literal
 import numpy as np
 from scipy.spatial import cKDTree
 
-from womomine import geometry, kernels, kinematics
+from womomine import geometry, kernels, kinematics, route_extension
 from womomine.types import AgentType, Lane, LaneType, MapData, Scenario
 
 N_STEPS = 91
+# A cyclist at a larger angle to a lane is crossing it, not riding along it.
+CYCLIST_ALONG_LANE_MAX_RAD = np.deg2rad(45.0)
 DT = 0.1
 TWO_PI = 2.0 * np.pi
 
@@ -1533,6 +1535,28 @@ def _observed_sequence(interp_xy: np.ndarray, interp_valid: np.ndarray, t0: int)
     return arr[keep]
 
 
+def _recent_direction(xy: np.ndarray, valid: np.ndarray, t: int) -> float | None:
+    """Direction of the last second of movement, or None when nearly standing."""
+    first = t
+    while first > max(0, t - 10) and valid[first - 1]:
+        first -= 1
+    delta = np.asarray(xy[t], dtype=np.float64) - np.asarray(xy[first], dtype=np.float64)
+    if not np.linalg.norm(delta) >= 0.5:
+        return None
+    return float(np.arctan2(delta[1], delta[0]))
+
+
+def _travels_along(
+    graph: LaneGraph, lane_id: int, xy: np.ndarray, heading: float, agent_type: int
+) -> bool:
+    """Whether a pedestrian or cyclist uses the lane; pedestrians never do."""
+    if agent_type != AgentType.CYCLIST:
+        return False
+    s, _offset = graph.project(lane_id, xy)
+    _xy, lane_heading = graph.point_at(lane_id, float(s))
+    return bool(np.cos(heading - lane_heading) >= np.cos(CYCLIST_ALONG_LANE_MAX_RAD))
+
+
 def _lane_ids_in_span(track: LaneTrack, t0: int, count: int) -> list[int]:
     out: list[int] = []
     for t in range(t0, min(N_STEPS, t0 + count)):
@@ -1581,7 +1605,11 @@ def future_paths(
             break
         obs_end_t = step
     head_heading: float | None = None
-    if len(obs) >= 2:
+    if 0 <= obs_end_t < N_STEPS:
+        h_end = float(interp.heading[idx, obs_end_t])
+        if np.isfinite(h_end):
+            head_heading = h_end
+    if head_heading is None and len(obs) >= 2:
         delta = obs[-1] - obs[-2]
         if np.linalg.norm(delta) > 1e-9:
             head_heading = float(np.arctan2(delta[1], delta[0]))
@@ -1600,6 +1628,16 @@ def future_paths(
             if int(track.lane_id[tt]) >= 0:
                 start_lane = int(track.lane_id[tt])
                 break
+
+    if int(agents.types[idx]) != AgentType.VEHICLE:
+        # Someone crossing the road is near a lane without following it.
+        moved = _recent_direction(interp.xy[idx], interp.valid[idx], obs_end_t)
+        if moved is not None:
+            head_heading = moved
+        if start_lane >= 0 and not _travels_along(
+            graph, start_lane, last_xy, head_heading, int(agents.types[idx])
+        ):
+            start_lane = -1
 
     leaves: list[tuple[list[np.ndarray], list[int], bool]] = []
     leaves_truncated = False
@@ -1689,10 +1727,10 @@ def future_paths(
 
     for pts_parts, lids, was_truncated in leaves:
         if pts_parts:
-            ext_pts = np.concatenate(pts_parts, axis=0)
-            if len(ext_pts) and np.linalg.norm(ext_pts[0] - obs[-1]) <= 1e-6:
-                ext_pts = ext_pts[1:]
-            full = np.concatenate([obs, ext_pts], axis=0) if len(ext_pts) else obs
+            centre = np.concatenate(pts_parts, axis=0)
+            full = route_extension.extend_along(
+                obs, head_heading, centre, max(remaining, 0.0)
+            )
             source: Literal["observed", "lane", "straight"] = "lane"
             lane_ids = _lane_ids_in_span(track, t0, obs_end_t - t0 + 1)
             for lid in lids:

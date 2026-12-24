@@ -931,3 +931,56 @@ def polyline_dedupe_indices(points, tol, out_indices):
             count += 1
             last = i
     return count
+
+
+# ---------------------------------------------------------------------------
+# Driving along a lane
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def _lane_point_at(points, cum, s):
+    """Position at ``s``; straight on beyond either end."""
+    i = np.searchsorted(cum, s, side="right") - 1
+    i = min(max(i, 0), points.shape[0] - 2)
+    f = (s - cum[i]) / (cum[i + 1] - cum[i])
+    return (
+        points[i, 0] + f * (points[i + 1, 0] - points[i, 0]),
+        points[i, 1] + f * (points[i + 1, 1] - points[i, 1]),
+    )
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_heading_at(points, cum, s, half_chord):
+    ax, ay = _lane_point_at(points, cum, s - half_chord)
+    bx, by = _lane_point_at(points, cum, s + half_chord)
+    return np.arctan2(by - ay, bx - ax)
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def steer_along(points, cum, s, x, y, heading, n_steps, step, approach, response, kappa_max, chord):
+    """Positions of a vehicle steered along ``points`` for ``n_steps`` of ``step`` metres.
+
+    ``points`` must have no zero-length segments and ``cum`` is its arclength;
+    ``s`` is where the vehicle at (``x``, ``y``) stands along it.
+    """
+    out = np.empty((n_steps, 2))
+    for k in range(n_steps):
+        # The foot on the lane only moves forward, so a bend never pulls it back.
+        for _ in range(3):
+            cx, cy = _lane_point_at(points, cum, s)
+            lane = lane_heading_at(points, cum, s, chord)
+            ahead = (x - cx) * np.cos(lane) + (y - cy) * np.sin(lane)
+            s += min(max(ahead, 0.0), 2.0 * step)
+        cx, cy = _lane_point_at(points, cum, s)
+        lane = lane_heading_at(points, cum, s, chord)
+        offset = (y - cy) * np.cos(lane) - (x - cx) * np.sin(lane)
+        wanted = lane_heading_at(points, cum, s + response, chord) - np.arctan(offset / approach)
+        error = (wanted - heading + np.pi) % (2.0 * np.pi) - np.pi
+        kappa = min(max(error / response, -kappa_max), kappa_max)
+        middle = heading + 0.5 * kappa * step
+        x += step * np.cos(middle)
+        y += step * np.sin(middle)
+        heading += kappa * step
+        out[k, 0] = x
+        out[k, 1] = y
+    return out
