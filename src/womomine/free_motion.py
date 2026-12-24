@@ -382,6 +382,8 @@ def free_motion(
     s_out = x[seg] + v_lo * local_t + 0.5 * accel_seg * local_t * local_t
     v_out = v_lo + accel_seg * local_t
 
-    v_free = np.minimum(target, np.sqrt(v0 * v0 + 2.0 * a_acc * np.maximum(s_out, 0.0)))
+    # Without bends, on the same grid, so that both profiles are rounded alike.
+    straight_sq = np.minimum(target * target, v0 * v0 + 2.0 * a_acc * x)
+    v_free = np.sqrt(np.interp(s_out, x, straight_sq))
     curve_limited = v_out < v_free - cfg.curve_tolerance_mps
     return FreeMotion(t0=t0, s=s_out, v=v_out, curve_limited=curve_limited)
