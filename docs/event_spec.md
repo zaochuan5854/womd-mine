@@ -170,7 +170,7 @@ WOMDの信号状態は欠けが多いため、記録と軌跡の両方から `si
 | ID | 名称 | 追加条件 |
 |---|---|---|
 | C1 | 狭い場所でのすれ違い | 主体と対向する車両が、2台並んで通れない狭い区間（道幅から2台の車幅を引いた余裕が1.5 m未満）を通る、または通ろうとする。交差点内は除く |
-| C2 | 歩行者・自転車との譲り合い | 相手が歩行者・自転車で、A3に当たらない |
+| C2 | 歩行者・自転車との譲り合い | 相手が歩行者・自転車で、A3に当たらない。場所を `location` に記録する: `crosswalk`（横断歩道）、`roadway`（横断歩道の外） |
 | C3 | 駐車場・私道からの出入り | 主体または相手が、私道・駐車場・路肩の駐車位置と、走行レーンの間を出入りする。種類を `location` に記録する |
 
 ### D. 安全タグ
@@ -218,7 +218,7 @@ D1は単独のイベントではなく、A〜Cに付けるタグである。A〜
 | 状況 | `signal_state`, `signal_control`, `signal_source`, `intent_source`, `d1_tag` |
 | 品質 | `left_censored`, `right_censored` |
 
-`evidence` は、その相手について成り立った3.3の証拠をすべて並べる（`subject_stopped`、`subject_decel`、`opponent_stopped`、`opponent_decel`、`short_pet`、`aborted`）。`short_pet` だけのイベントは影響の証拠が弱いので、評価で別に集計する。`location` はA3だけで使う。
+`evidence` は、その相手について成り立った3.3の証拠をすべて並べる（`subject_stopped`、`subject_decel`、`opponent_stopped`、`opponent_decel`、`short_pet`、`aborted`）。`short_pet` だけのイベントは影響の証拠が弱いので、評価で別に集計する。`location` はA3とC2で使う（A3: `entry_crosswalk`・`exit_crosswalk`・`roadway`、C2: `crosswalk`・`roadway`）。
 
 `subject_max_decel` と相手の `max_decel` は、3.2の成立中とその直後（反応の遅れの分）の値とし、競合と無関係な時刻の減速を含めない。
 

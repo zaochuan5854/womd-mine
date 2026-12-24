@@ -29,6 +29,7 @@ FORBIDDEN: dict[str, set[str]] = {
     "maneuvers": JUDGEMENTS | {"behavior"},
     "lane_order": JUDGEMENTS | {"maneuvers", "behavior"},
     "regions": JUDGEMENTS | {"maneuvers", "behavior"},
+    "vru_paths": JUDGEMENTS | {"maneuvers", "behavior"},
     "right_of_way": {"evidence", "encounter", "detectors", "regions"},
     "evidence": FACTS | {"right_of_way", "encounter", "detectors"},
     "encounter": FACTS | {"right_of_way", "detectors"},

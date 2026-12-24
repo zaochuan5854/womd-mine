@@ -87,8 +87,14 @@ class Evidence(StrEnum):
 
 
 class ConflictLocation(StrEnum):
-    """Where a turning subject's path meets a pedestrian or cyclist (A3)."""
+    """Where a subject's path meets a pedestrian or cyclist (A3 and C2).
 
+    A3 distinguishes the crosswalk before/after the turn; C2 reports a
+    crosswalk met while going straight as ``crosswalk``.  ``roadway`` is the
+    meeting place outside a crosswalk for both.
+    """
+
+    CROSSWALK = "crosswalk"
     ENTRY_CROSSWALK = "entry_crosswalk"
     EXIT_CROSSWALK = "exit_crosswalk"
     ROADWAY = "roadway"
