@@ -27,10 +27,10 @@ from womomine.evidence import (
     EventSummary,
     EvidenceConfig,
     OpponentAssessment,
-    RejectionReason,
     assess_opponent,
     summarize,
 )
+from womomine.evidence.types import CAUSE_REJECTIONS as _CAUSE_REJECTIONS
 from womomine.signals import SignalClassification
 
 
@@ -216,41 +216,25 @@ class _Relaxation:
     rationale: str
 
 
-# One relaxation width per threshold, in threshold units.  A near miss is a
-# candidate that clears the evidence bar with this small margin, not a scene
-# that merely resembles an event.  The widths are about one observation-frame
-# or sensor-resolution step for the timing/speed values (0.3 s, 0.2 s, 0.2 m/s)
-# and 0.3 m/s^2 for braking; they are initial values to tune with the
+# One relaxation width per threshold.  A near miss is a candidate that clears
+# the evidence bar with this small margin, not a scene that merely resembles an
+# event.  The widths match one observation/sensor step: 0.3 s, 0.2 s, 0.2 m/s,
+# 0.1 m/s and 0.3 m/s of speed drop.  They are initial values to tune with the
 # thresholds in EvidenceConfig.
 _NEAR_MISS_RELAXATIONS: dict[str, _Relaxation] = {
     "short_pet_s": _Relaxation(0.3, "0.3 s: three 10 Hz steps above the PET limit"),
-    "slow_min_s": _Relaxation(-0.2, "0.2 s: two steps shorter slow duration"),
+    "slow_min_s": _Relaxation(-0.2, "0.2 s: two steps shorter wait duration"),
     "slow_speed_mps": _Relaxation(0.2, "0.2 m/s faster slow speed"),
     "stop_speed_mps": _Relaxation(0.1, "0.1 m/s faster stop speed"),
-    "decel_mps2": _Relaxation(-0.3, "0.3 m/s^2 weaker braking"),
+    "decel_drop_vehicle_mps": _Relaxation(-0.3, "0.3 m/s weaker speed drop"),
 }
-
-_CAUSE_REJECTIONS = frozenset(
-    {
-        RejectionReason.RED_SIGNAL,
-        RejectionReason.STOP_SIGN,
-        RejectionReason.LAUNCHING,
-        RejectionReason.LEADER,
-        RejectionReason.OTHER_OPPONENT,
-        RejectionReason.OPPONENT_ALREADY_CLEARED,
-        RejectionReason.OPPONENT_HELD_BY_SIGNAL,
-        RejectionReason.NO_CONFLICT,
-        RejectionReason.NO_PATH_OVERLAP,
-        RejectionReason.INFERRED_ONLY,
-    }
-)
 
 _VALUE_KEYS = {
     "short_pet_s": "pet",
-    "slow_min_s": "slow_duration_s",
+    "slow_min_s": "wait_for_opponent_s",
     "slow_speed_mps": "speed_mps",
     "stop_speed_mps": "speed_mps",
-    "decel_mps2": "decel_mps2",
+    "decel_drop_vehicle_mps": "speed_drop_mps",
 }
 
 
@@ -302,7 +286,7 @@ def _relaxed_condition_value(
             if near_values:
                 values.append(min(near_values))
         return min(values) if values else None
-    if condition == "decel_mps2":
+    if condition == "decel_drop_vehicle_mps":
         values = [
             finding.value
             for ev in (Evidence.SUBJECT_DECEL, Evidence.OPPONENT_DECEL)

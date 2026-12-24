@@ -175,7 +175,9 @@ def test_right_turn_cyclist_on_right_is_roadway():
     assert event.opponents[0].location is ConflictLocation.ROADWAY
 
 
-def test_oncoming_car_alone_explains_stop_no_a3():
+def test_oncoming_car_and_pedestrian_both_count_for_the_stop():
+    # Another causal opponent (the oncoming car) no longer removes evidence for
+    # the pedestrian when the subject's stop also conflicts with the pedestrian.
     b = synth.SceneBuilder(
         synth.build_cross_intersection_map(with_stop_signs=False),
         scenario_id="oncoming_only",
@@ -184,7 +186,9 @@ def test_oncoming_car_alone_explains_stop_no_a3():
     b.add_agent(synth.route(2, "straight"), synth.constant_speed(8.0), 0.0)
     b.add_agent(_north_ped(-8.0, 8.0), synth.constant_speed(1.2), 0.0, **PED)
     events, _near = _run(b.build())
-    assert events == []
+    assert len(events) == 1
+    assert events[0].type is EventType.A3
+    assert events[0].opponents[0].id == 102
 
 
 def test_standing_pedestrian_on_crosswalk_is_not_detected():

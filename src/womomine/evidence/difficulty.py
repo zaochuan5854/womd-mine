@@ -5,68 +5,24 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import Polygon
 
-from womomine import behavior, kinematics
+from womomine import kinematics
 from womomine.geometry import agent_size
 
-from .types import N_STEPS, EvidenceConfig, _bcfg
+from .motion import phase_profile
+from .passage import route_projection, route_region_profile
+from .types import N_STEPS, EvidenceConfig
 
 
-def path_for_agent(
-    interp: kinematics.InterpolationResult, agent: int, t_start: float, route_pts: np.ndarray | None
-) -> tuple[np.ndarray | None, np.ndarray | None, float | None]:
-    valid = np.flatnonzero(np.asarray(interp.valid[agent], dtype=bool))
+def _speed_at_step(ctx: Any, agent: int, t_start: float) -> float | None:
+    profile = phase_profile(ctx, int(agent))
+    valid = np.flatnonzero(profile.valid)
     if valid.size == 0:
-        return (None, None, None)
-    idx = valid[np.argmin(np.abs(valid.astype(float) - float(t_start)))]
-    pos = np.asarray(interp.xy[agent, int(idx)], dtype=np.float64)
-    if not np.isfinite(pos).all():
-        return (None, None, None)
-    vel = np.asarray(interp.vel[agent, int(idx)], dtype=np.float64)
-    speed = float(np.linalg.norm(vel)) if np.isfinite(vel).all() else 0.0
-    parts = [pos[None, :]]
-    later = valid[valid >= idx]
-    if later.size > 1:
-        pts = np.asarray(interp.xy[agent, later], dtype=np.float64)
-        if np.isfinite(pts).all():
-            parts.append(pts[1:])
-    if route_pts is not None:
-        parts.append(route_pts)
-    raw = np.vstack(parts)
-    keep = np.ones(raw.shape[0], dtype=bool)
-    if raw.shape[0] > 1:
-        keep[1:] = np.linalg.norm(np.diff(raw, axis=0), axis=1) > 1e-06
-    raw = raw[keep]
-    return (raw if raw.shape[0] >= 2 else None, pos, speed)
-
-
-def distance_to_region(
-    path_pts: np.ndarray, start_pos: np.ndarray, region: Polygon
-) -> float | None:
-    line = LineString(path_pts)
-    s0 = float(line.project(Point(float(start_pos[0]), float(start_pos[1]))))
-    inter = line.intersection(region)
-    if inter.is_empty:
         return None
-    coords: list[tuple[float, float]] = []
-    geoms = list(getattr(inter, "geoms", [inter]))
-    while geoms:
-        g = geoms.pop()
-        if hasattr(g, "exterior"):
-            coords.extend(list(g.exterior.coords))
-        elif hasattr(g, "coords"):
-            coords.extend(list(g.coords))
-        elif hasattr(g, "geoms"):
-            geoms.extend(list(g.geoms))
-    cand = []
-    for c in coords:
-        s = float(line.project(Point(float(c[0]), float(c[1]))))
-        if s >= s0 - 1e-06:
-            cand.append(s)
-    if not cand:
-        return None
-    return max(0.0, min(cand) - s0)
+    near = valid[np.argmin(np.abs(valid.astype(float) - float(t_start)))]
+    sp = profile.speed[int(near)]
+    return float(sp) if np.isfinite(sp) else None
 
 
 def virtual_arrival(
@@ -77,15 +33,11 @@ def virtual_arrival(
     subject_route: np.ndarray | None,
     cfg: EvidenceConfig,
 ) -> float | None:
-    path, pos, _speed = path_for_agent(ctx.interp, subject, t_start, subject_route)
-    if path is None or pos is None:
-        return None
-    dist = distance_to_region(path, pos, region)
-    if dist is None:
-        return None
-    return behavior.free_flow_arrival(
-        ctx.scenario, subject, float(t_start), path, dist, None, _bcfg(cfg)
-    )
+    """Free-motion arrival at the region from the conflict start (spec 3.5)."""
+    from .timing import ArrivalModel
+
+    model = ArrivalModel(ctx, int(subject), subject_route, region, cfg)
+    return model.arrival_from(int(round(float(t_start))))
 
 
 def required_decel(
@@ -99,17 +51,33 @@ def required_decel(
 ) -> float | None:
     if opponent_target is None or opponent_target <= t_start:
         return None
-    path, pos, speed = path_for_agent(ctx.interp, subject, t_start, subject_route)
-    if path is None or pos is None or speed is None:
+    if subject_route is None:
         return None
-    dist = distance_to_region(path, pos, region)
-    if dist is None or dist <= 0.001:
+    profile_info = route_region_profile(ctx, int(subject), subject_route, region, cfg)
+    if profile_info is None or profile_info.s_enter is None:
+        return None
+    s_arr, _d = route_projection(ctx, int(subject), subject_route)
+    valid = np.flatnonzero(np.isfinite(s_arr))
+    if valid.size == 0:
+        return None
+    step = int(valid[np.argmin(np.abs(valid.astype(float) - float(t_start)))])
+    s_now = float(s_arr[step])
+    dist = float(profile_info.s_enter - s_now)
+    if dist <= 0.001:
+        return None
+    speed = _speed_at_step(ctx, int(subject), float(t_start))
+    if speed is None:
         return None
     arrival = (float(opponent_target) - float(t_start)) * cfg.dt
-    val = behavior.required_decel(speed, dist, arrival)
-    if not np.isfinite(val) or val < 0:
+    if arrival <= 0:
         return None
-    return float(val)
+    v, d, t = float(speed), float(dist), float(arrival)
+    if v <= 0.0:
+        return 0.0
+    if v * t <= d + 1e-12:
+        return 0.0
+    val = 2.0 * (v * t - d) / (t * t) if d >= 0.5 * v * t - 1e-12 else v * v / (2.0 * d)
+    return float(val) if np.isfinite(val) and val >= 0 else None
 
 
 def min_ttc(

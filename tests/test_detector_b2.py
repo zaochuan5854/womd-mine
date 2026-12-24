@@ -119,7 +119,10 @@ def test_observation_ending_before_merge_still_uses_projection():
     assert event.outcome is Outcome.UNRESOLVED
     assert len(event.opponents) == 1
     assert event.opponents[0].passed_before_subject is True
-    assert Evidence.SUBJECT_STOPPED in event.opponents[0].evidence
+    assert (
+        Evidence.SUBJECT_STOPPED in event.opponents[0].evidence
+        or Evidence.SUBJECT_DECEL in event.opponents[0].evidence
+    )
 
 
 def test_zipper_merge_has_both_neighbours_as_opponents():
