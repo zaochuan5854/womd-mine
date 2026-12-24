@@ -1,10 +1,13 @@
 """Places where lanes join outside intersections, and vehicles using them (B2).
 
+Only lanes sharing a map successor count. Lanes that simply end are not merges in
+WOMD: of 438 such places in 4,396 training scenes, vehicles used the lane 24
+times and moved over once. They are turn pockets, driveway bays and centre turn
+lanes, while real lane drops are connected in the map. Being close to a junction
+is no reason to drop a site either: bays and extra lanes often end there.
+
 Doubt names returned in ``Merge.doubts`` (see :class:`MergeConfig` for widths):
 
-- ``entered_downstream_early``: a lane-end merge crossed into the continuing
-  lane while the ending lane still had between 10 m and 16 m left.  Beyond
-  16 m the move is treated as a voluntary lane change and is not returned.
 - ``approach_lane_not_matched``: the approach lane was recovered geometrically
   because the lane matcher never named it (usually a very short connector).
 - ``merge_entry_gap``: more than 0.5 s of off-lane/observation gap lies between
@@ -16,7 +19,6 @@ Doubt names returned in ``Merge.doubts`` (see :class:`MergeConfig` for widths):
 
 from __future__ import annotations
 
-import contextlib
 import math
 from dataclasses import dataclass
 from enum import StrEnum
@@ -29,16 +31,10 @@ from womomine.lanes import LaneGraph, TurnType
 from womomine.types import AgentType, LaneType
 
 
-class MergeKind(StrEnum):
-    CONNECTED = "connected"  # several lanes share one successor
-    LANE_END = "lane_end"  # a lane ends beside the lane it must join
-
-
 @dataclass(frozen=True)
 class MergeSite:
     """A genuine merge on the map. Map artefacts and junctions are excluded."""
 
-    kind: MergeKind
     xy: np.ndarray
     downstream_lane: int
     approach_lanes: tuple[int, ...]
@@ -71,24 +67,15 @@ class MergeConfig:
 
     Lengths are metres and angles radians.  The map-quality values follow the
     initial B2 detector's training-set checks (docs/detectors/b2.md): short
-    connectors and dead-end stubs are map artefacts, and merges close to a
-    junction or fed by turn connectors are junction movements.
+    connectors are map artefacts, and merges fed by turn connectors are junction
+    movements.
     """
 
     # Connected candidates (shared successor).
     min_downstream_lane_len_m: float = 10.0  # short open-ended fragment
-    min_intersection_lane_distance_m: float = 6.0  # junction artefacts sit 3..5 m away
     upstream_turn_lookback_m: float = 45.0  # junction connectors feed the approach
     split_return_max_span_m: float = 30.0  # same lane briefly split and rejoined
     upstream_turn_max_hops: int = 6  # look-back cap for turn and split searches
-
-    # Lane-end candidates (ending lane beside a continuing lane).
-    drop_min_lane_len_m: float = 15.0  # shorter stubs are map artefacts
-    drop_max_lateral_m: float = 5.0
-    drop_min_lateral_m: float = 0.15
-    drop_min_behind_m: float = 3.0
-    drop_min_remaining_m: float = 8.0
-    drop_max_heading_diff_rad: float = math.radians(25.0)
 
     # Approach/lane recognition.
     approach_geom_tolerance_m: float = 1.6
@@ -100,11 +87,6 @@ class MergeConfig:
     lane_change_guard_m: float = 25.0
     lane_change_guard_s: float = 2.5
     lane_change_lookback_steps: int = 5
-    # Lane-end merge versus voluntary lane change.  A vehicle crossing into the
-    # continuing lane with <=10 m of ending lane left is a merge; 10..16 m
-    # (one vehicle length band) is doubtful; beyond 16 m is a lane change.
-    lane_end_early_change_m: float = 10.0
-    lane_end_early_change_doubt_m: float = 6.0
     # Observation gap tolerated between approach and downstream before the
     # merge entry itself becomes too uncertain to return.
     merge_entry_max_gap_steps: int = 30
@@ -215,29 +197,6 @@ def _upstream_has_turn(graph: LaneGraph, scenario: ScenarioContext, start_lane: 
     return False
 
 
-def _intersection_geoms(graph: LaneGraph, scenario: ScenarioContext) -> list[np.ndarray]:
-    out: list[np.ndarray] = []
-    for lid, lane in scenario.scenario.map.lanes.items():
-        lid_i = int(lid)
-        if graph.is_intersection_lane(lid_i):
-            pts = _polyline_points(lane.centerline)
-            if len(pts) > 0:
-                out.append(pts)
-    return out
-
-
-def _nearest_intersection_distance(
-    graph: LaneGraph,
-    scenario: ScenarioContext,
-    xy: np.ndarray,
-    geoms: list[np.ndarray],
-) -> float:
-    if not geoms:
-        return math.inf
-    point = np.asarray(xy, dtype=np.float64).reshape(2)
-    return min(_point_polyline_distance(point, pts) for pts in geoms)
-
-
 def _is_short_split_return(graph: LaneGraph, downstream: int, approaches: tuple[int, ...]) -> bool:
     """True when approaches are short branches of one lane that rejoins at downstream."""
     if len(approaches) < 2:
@@ -278,9 +237,7 @@ def _is_short_split_return(graph: LaneGraph, downstream: int, approaches: tuple[
     return False
 
 
-def _connected_sites(
-    graph: LaneGraph, scenario: ScenarioContext, geoms: list[np.ndarray]
-) -> list[MergeSite]:
+def _connected_sites(graph: LaneGraph, scenario: ScenarioContext) -> list[MergeSite]:
     lanes_map = scenario.scenario.map.lanes
     out: list[MergeSite] = []
     for mp in graph.merge_points():
@@ -311,104 +268,13 @@ def _connected_sites(
         xy = np.asarray(mp.xy, dtype=np.float64).reshape(2)
         if not np.isfinite(xy).all():
             continue
-        if (
-            _nearest_intersection_distance(graph, scenario, xy, geoms)
-            < CONFIG.min_intersection_lane_distance_m
-        ):
-            continue
         if _is_short_split_return(graph, lid, preds):
             continue
         out.append(
             MergeSite(
-                kind=MergeKind.CONNECTED,
                 xy=xy.copy(),
                 downstream_lane=lid,
                 approach_lanes=preds,
-            )
-        )
-    return out
-
-
-def _lane_end_sites(
-    graph: LaneGraph, scenario: ScenarioContext, geoms: list[np.ndarray]
-) -> list[MergeSite]:
-    lanes_map = scenario.scenario.map.lanes
-    vehicle_types = (int(LaneType.SURFACE_STREET), int(LaneType.FREEWAY))
-    tree = getattr(graph, "_sample_tree", None)
-    sample_lane = getattr(graph, "_sample_lane", None)
-
-    ending: list[int] = []
-    for lid, lane in lanes_map.items():
-        lid_i = int(lid)
-        if int(lane.type) not in vehicle_types:
-            continue
-        if lane.exit_lanes:
-            continue
-        if graph.is_intersection_lane(lid_i):
-            continue
-        if _lane_length(graph, lid_i) < CONFIG.drop_min_lane_len_m:
-            continue
-        ending.append(lid_i)
-
-    out: list[MergeSite] = []
-    for a in sorted(ending):
-        lane_a = lanes_map[a]
-        pts_a = _polyline_points(lane_a.centerline)
-        if len(pts_a) < 2:
-            continue
-        pa = pts_a[-1]
-        if not np.isfinite(pa).all():
-            continue
-        h_a = _end_heading(pts_a)
-        if h_a is None:
-            continue
-        if tree is not None and sample_lane is not None:
-            hits = tree.query_ball_point(pa, r=CONFIG.drop_max_lateral_m + 1.0)
-            cand_b = {int(sample_lane[i]) for i in hits}
-        else:
-            cand_b = {int(k) for k in lanes_map}
-        cand_b.discard(a)
-        best: tuple[float, int, float] | None = None
-        for b in sorted(cand_b):
-            lane_b = lanes_map.get(b)
-            if lane_b is None or int(lane_b.type) not in vehicle_types:
-                continue
-            if graph.is_intersection_lane(b):
-                continue
-            blen = _lane_length(graph, b)
-            if blen < CONFIG.drop_min_behind_m + CONFIG.drop_min_remaining_m:
-                continue
-            sb, d = graph.project(b, pa)
-            if not (math.isfinite(sb) and math.isfinite(d)):
-                continue
-            dist_lat = abs(float(d))
-            if dist_lat < CONFIG.drop_min_lateral_m or dist_lat > CONFIG.drop_max_lateral_m:
-                continue
-            if sb < CONFIG.drop_min_behind_m or blen - sb < CONFIG.drop_min_remaining_m:
-                continue
-            pb, h_b = graph.point_at(b, float(sb))
-            if not np.isfinite(pb).all() or not math.isfinite(h_b):
-                continue
-            if abs(_wrap_angle(h_a - float(h_b))) > CONFIG.drop_max_heading_diff_rad:
-                continue
-            if best is None or dist_lat < best[0]:
-                best = (float(dist_lat), b, float(sb))
-        if best is None:
-            continue
-        _lat, b, sb = best
-        pb, _hb = graph.point_at(b, max(0.0, float(sb)))
-        xy = 0.5 * (pa + pb)
-        if (
-            _nearest_intersection_distance(graph, scenario, xy, geoms)
-            < CONFIG.min_intersection_lane_distance_m
-        ):
-            continue
-        out.append(
-            MergeSite(
-                kind=MergeKind.LANE_END,
-                xy=np.asarray(xy, dtype=np.float64),
-                downstream_lane=b,
-                approach_lanes=(a,),
             )
         )
     return out
@@ -418,13 +284,11 @@ def _compute_sites(ctx: ScenarioContext) -> list[MergeSite]:
     graph: LaneGraph = ctx.lane_graph
     if not ctx.scenario.map.lanes:
         return []
-    geoms = _intersection_geoms(graph, ctx)
-    cands = _connected_sites(graph, ctx, geoms) + _lane_end_sites(graph, ctx, geoms)
+    cands = _connected_sites(graph, ctx)
     seen: set[tuple[object, ...]] = set()
     unique: list[MergeSite] = []
     for site in cands:
         key = (
-            site.kind,
             site.downstream_lane,
             site.approach_lanes,
             round(float(site.xy[0]), 2),
@@ -438,7 +302,6 @@ def _compute_sites(ctx: ScenarioContext) -> list[MergeSite]:
         key=lambda s: (
             round(float(s.xy[0]), 2),
             round(float(s.xy[1]), 2),
-            s.kind.value,
             s.downstream_lane,
             s.approach_lanes,
         )
@@ -454,22 +317,12 @@ def find_merge_sites(ctx: ScenarioContext) -> list[MergeSite]:
     if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
         return list(cached[1])
     sites = _compute_sites(ctx)
-    with contextlib.suppress(Exception):
-        ctx._womomine_merge_sites_cache = (key, sites)  # type: ignore[attr-defined]
+    ctx._womomine_merge_sites_cache = (key, sites)  # type: ignore[attr-defined]
     return list(sites)
 
 
 # ---------------------------------------------------------------------------
 # Vehicle motion through a site
-
-
-def _site_merge_s(graph: LaneGraph, site: MergeSite) -> float:
-    if site.kind is MergeKind.CONNECTED or len(site.approach_lanes) != 1:
-        return 0.0
-    s_down, _d = graph.project(site.downstream_lane, site.xy)
-    if not math.isfinite(s_down):
-        return 0.0
-    return max(0.0, float(s_down))
 
 
 def _approach_geometric_steps(
@@ -752,7 +605,6 @@ def _build_route(
     if not pts:
         return np.zeros((0, 2), dtype=np.float64)
     s_arr = np.asarray(track.s, dtype=np.float64)
-    s_merge = _site_merge_s(graph, site)
     down = int(site.downstream_lane)
     down_len = _lane_length(graph, down)
     last_xy = pts[-1]
@@ -777,8 +629,7 @@ def _build_route(
         a_len = _lane_length(graph, use.lane)
         if math.isfinite(s_val) and s_val < a_len - 1e-6:
             _append_polyline(pts, _lane_arc_points(graph, use.lane, s_val, a_len))
-    start_s = s_merge if site.kind is MergeKind.LANE_END else 0.0
-    _append_polyline(pts, _lane_arc_points(graph, down, start_s, down_len))
+    _append_polyline(pts, _lane_arc_points(graph, down, 0.0, down_len))
     return np.asarray(pts, dtype=np.float64)
 
 
@@ -814,18 +665,6 @@ def _merge_for_site(
                 return None
             if distance > CONFIG.in_progress_near_m + 1e-9:
                 doubts.append("ended_far_before_merge")
-
-    if t_merge is not None and site.kind is MergeKind.LANE_END:
-        # Reject voluntary early lane changes; a narrow band just beyond the
-        # clear threshold is returned with a named doubt.
-        s_arr = np.asarray(track.s, dtype=np.float64)
-        s_val = float(s_arr[use.t_last]) if np.isfinite(s_arr[use.t_last]) else math.nan
-        remaining = _lane_length(graph, use.lane) - s_val if math.isfinite(s_val) else 0.0
-        early_limit = CONFIG.lane_end_early_change_m + CONFIG.lane_end_early_change_doubt_m
-        if remaining > early_limit + 1e-9:
-            return None
-        if remaining > CONFIG.lane_end_early_change_m + 1e-9:
-            doubts.append("entered_downstream_early")
 
     stage = MergeStage.COMPLETED if t_merge is not None else MergeStage.IN_PROGRESS
     route = _build_route(graph, site, track, valid, interp_xy, use, t_merge)
@@ -880,7 +719,6 @@ def find_merges(ctx: ScenarioContext, agent: int) -> list[Merge]:
             m.t_merge if m.t_merge is not None else m.t_first,
             m.t_first,
             m.site.downstream_lane,
-            m.site.kind.value,
             m.site.approach_lanes,
         )
     )

@@ -8,7 +8,7 @@ import pytest
 from womomine import synth
 from womomine.context import ScenarioContext
 from womomine.maneuvers import merges
-from womomine.maneuvers.merges import MergeKind, MergeStage
+from womomine.maneuvers.merges import MergeStage
 from womomine.types import AgentType, Lane, LaneNeighbor, LaneType, MapData
 
 
@@ -83,34 +83,16 @@ def _lane_end_map() -> MapData:
     )
 
 
-def _lane_end_route(start_x: float = 0.0) -> np.ndarray:
-    parts = [np.array([[-30.0, 1.75], [start_x, 1.75]])]
-    if start_x < 10.0:
-        parts.append(_smooth((start_x, 1.75), (10.0, -1.75)))
-    parts.append(np.array([[30.0, -1.75]]))
-    return np.vstack(parts)
-
-
 def _ctx(scenario):
     return ScenarioContext(scenario, load_signals=False)
 
 
-def test_sites_include_connected_and_lane_end_and_exclude_short_split_return():
+def test_shared_successor_is_a_site_but_short_split_is_not():
     scn = synth.two_lane_merge()
     sites = merges.find_merge_sites(_ctx(scn))
     assert len(sites) == 1
-    assert sites[0].kind is MergeKind.CONNECTED
     assert sites[0].downstream_lane == 3
     assert sites[0].approach_lanes == (1, 2)
-
-    builder = synth.SceneBuilder(_lane_end_map(), scenario_id="lane_end")
-    builder.add_agent(np.array([[-5.0, -1.75], [30.0, -1.75]]), synth.constant_speed(8.0), 0.0)
-    scn = builder.build()
-    sites = merges.find_merge_sites(_ctx(scn))
-    assert len(sites) == 1
-    assert sites[0].kind is MergeKind.LANE_END
-    assert sites[0].downstream_lane == 2
-    assert sites[0].approach_lanes == (1,)
 
     # A lane briefly split into two short branches and rejoined is a map
     # artefact, not a merge.
@@ -158,7 +140,7 @@ def test_intersection_and_turn_connector_merges_are_excluded():
     assert merges.find_merge_sites(ctx) == []
 
 
-def test_both_merge_kinds_are_completed_and_extend_route():
+def test_completed_merges_of_both_approaches():
     scn = synth.two_lane_merge()
     ctx = _ctx(scn)
     m0 = merges.find_merges(ctx, 0)
@@ -166,7 +148,6 @@ def test_both_merge_kinds_are_completed_and_extend_route():
     assert len(m0) == 1 and len(m1) == 1
     assert m0[0].approach_lane == 1
     assert m1[0].approach_lane == 2
-    assert m0[0].site.kind is MergeKind.CONNECTED
     assert m0[0].stage is MergeStage.COMPLETED
     assert m0[0].t_merge is not None and m0[0].t_merge > m0[0].t_first
     assert not m0[0].entered_by_lane_change
@@ -174,28 +155,8 @@ def test_both_merge_kinds_are_completed_and_extend_route():
     assert m0[0].route.ndim == 2 and m0[0].route.shape[1] == 2
     assert len(m0[0].route) > 2
 
-    builder = synth.SceneBuilder(_lane_end_map(), scenario_id="lane_end_late")
-    builder.add_agent(_lane_end_route(0.0), synth.constant_speed(8.0), 0.0)
-    scn = builder.build()
-    ctx = _ctx(scn)
-    m = merges.find_merges(ctx, 0)
-    assert len(m) == 1
-    assert m[0].site.kind is MergeKind.LANE_END
-    assert m[0].approach_lane == 1
-    assert m[0].stage is MergeStage.COMPLETED
-    assert m[0].t_merge is not None
-    assert not m[0].entered_by_lane_change
-    assert m[0].doubts == ()
-
 
 def test_vehicle_without_observed_approach_is_not_returned():
-    # Starts already on the continuing lane and passes the merge point.
-    builder = synth.SceneBuilder(_lane_end_map(), scenario_id="no_approach")
-    builder.add_agent(np.array([[-5.0, -1.75], [30.0, -1.75]]), synth.constant_speed(8.0), 0.0)
-    scn = builder.build()
-    assert merges.find_merges(_ctx(scn), 0) == []
-
-    # Same for a shared-successor merge: starts on the downstream lane.
     builder = synth.SceneBuilder(_parallel_connected_map(), scenario_id="downstream_only")
     builder.add_agent(np.array([[12.0, 0.0], [60.0, 0.0]]), synth.constant_speed(8.0), 0.0)
     scn = builder.build()
@@ -278,42 +239,6 @@ def test_observation_ending_on_approach_and_stopped_vehicle_are_in_progress():
     assert m[0].doubts == ()
 
 
-def test_voluntary_early_lane_change_into_adjacent_continuing_lane_is_excluded():
-    route = np.vstack(
-        [
-            np.array([[-30.0, 1.75], [-15.0, 1.75]]),
-            _smooth((-15.0, 1.75), (-5.0, -1.75)),
-            np.array([[30.0, -1.75]]),
-        ]
-    )
-    builder = synth.SceneBuilder(_lane_end_map(), scenario_id="early_change")
-    builder.add_agent(route, synth.constant_speed(8.0), 0.0)
-    scn = builder.build()
-    assert merges.find_merges(_ctx(scn), 0) == []
-
-
-def test_narrowly_early_lane_end_entry_is_returned_with_doubt():
-    route = np.vstack(
-        [
-            np.array([[-30.0, 1.75], [-8.0, 1.75]]),
-            _smooth((-8.0, 1.75), (2.0, -1.75)),
-            np.array([[30.0, -1.75]]),
-        ]
-    )
-    builder = synth.SceneBuilder(_lane_end_map(), scenario_id="slightly_early")
-    builder.add_agent(route, synth.constant_speed(8.0), 0.0)
-    scn = builder.build()
-    m = merges.find_merges(_ctx(scn), 0)
-    assert len(m) == 1
-    assert m[0].stage is MergeStage.COMPLETED
-    assert "entered_downstream_early" in m[0].doubts
-    # differential check: a clearly late merge has no doubts
-    builder = synth.SceneBuilder(_lane_end_map(), scenario_id="late")
-    builder.add_agent(_lane_end_route(0.0), synth.constant_speed(8.0), 0.0)
-    scn = builder.build()
-    assert merges.find_merges(_ctx(scn), 0)[0].doubts == ()
-
-
 def test_non_vehicle_and_out_of_range():
     builder = synth.SceneBuilder(synth.build_merge_map(), scenario_id="ped")
     builder.add_agent(
@@ -341,34 +266,34 @@ def test_crossing_vehicle_perpendicular_to_approach_is_not_a_merge():
     assert merges.find_merges(_ctx(scn), 0) == []
 
 
-def _long_lane_end_map() -> MapData:
-    ending = np.array([[-200, 1.75], [10, 1.75]], dtype=np.float64)
-    continuing = np.array([[-200, -1.75], [30, -1.75]], dtype=np.float64)
+def test_ending_lane_beside_a_continuing_one_is_not_a_site():
+    builder = synth.SceneBuilder(_lane_end_map(), scenario_id="lane_end")
+    builder.add_agent(np.array([[-5.0, -1.75], [30.0, -1.75]]), synth.constant_speed(8.0), 0.0)
+    assert merges.find_merge_sites(_ctx(builder.build())) == []
+
+
+def _long_approach_map() -> MapData:
     return _map(
         {
-            1: _lane(1, ending, right=[LaneNeighbor(2, 0, 1, 0, 1)]),
-            2: _lane(2, continuing, left=[LaneNeighbor(1, 0, 1, 0, 1)]),
+            1: _lane(1, [[-200, 1.75], [10, 1.75]], exit=[3]),
+            2: _lane(2, [[-200, -1.75], [10, -1.75]], exit=[3]),
+            3: _lane(3, [[10, 0], [50, 0]], entry=[1, 2]),
         }
     )
 
 
-def test_observation_ending_far_before_merge_is_dropped_or_doubtful():
-    route = _lane_end_route(0.0)
-    # Very far upstream at the end of observation: clearly outside the merge.
-    far_route = np.vstack([[[-150.0, 1.75]], route])
+@pytest.mark.parametrize(
+    ("start_x", "expected"),
+    [(-150.0, None), (-65.0, ("ended_far_before_merge",)), (-40.0, ())],
+)
+def test_distance_to_the_merge_when_observation_ends(start_x, expected):
     valid = np.ones(91, dtype=bool)
-    valid[20:] = False
-    builder = synth.SceneBuilder(_long_lane_end_map(), scenario_id="very_far")
-    builder.add_agent(far_route, synth.constant_speed(8.0), 0.0, valid=valid)
-    scn = builder.build()
-    assert merges.find_merges(_ctx(scn), 0) == []
-
-    # ~55 m upstream at the end of observation: borderline, kept with a doubt.
-    near_route = np.vstack([[[-60.0, 1.75]], route])
-    builder = synth.SceneBuilder(_long_lane_end_map(), scenario_id="somewhat_far")
-    builder.add_agent(near_route, synth.constant_speed(8.0), 0.0, valid=valid)
-    scn = builder.build()
-    m = merges.find_merges(_ctx(scn), 0)
-    assert len(m) == 1
-    assert m[0].stage is MergeStage.IN_PROGRESS
-    assert "ended_far_before_merge" in m[0].doubts
+    valid[20:] = False  # drives about 15 m before it disappears
+    builder = synth.SceneBuilder(_long_approach_map(), scenario_id="far")
+    route = np.array([[start_x, 1.75], [10.0, 1.75], [50.0, 0.0]])
+    builder.add_agent(route, synth.constant_speed(8.0), 0.0, valid=valid)
+    found = merges.find_merges(_ctx(builder.build()), 0)
+    if expected is None:
+        assert found == []
+    else:
+        assert [(m.stage, m.doubts) for m in found] == [(MergeStage.IN_PROGRESS, expected)]
