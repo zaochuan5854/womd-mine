@@ -140,6 +140,10 @@ class OpponentAssessment:
     subject_max_decel: float | None = None
     aborted: bool = False
     eligibility_rejection: RejectionReason | None = None
+    # Maximum deceleration accepted as evidence with this opponent (negative m/s^2).
+    subject_evidence_max_decel: float | None = None
+    opponent_evidence_max_decel: float | None = None
+    findings: dict[Evidence, Any] = field(default_factory=dict)
 
     @property
     def has_evidence(self) -> bool:

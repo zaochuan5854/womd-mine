@@ -67,8 +67,29 @@ class BehaviorConfig:
 
 CONFIG = BehaviorConfig()
 
+_INTERP_ACCEL_CACHE: dict[tuple[int, float, float], tuple[object, np.ndarray]] = {}
 
-def _interpolation(source: Scenario | Agents | kinematics.InterpolationResult, config: BehaviorConfig):
+
+def _accel_for_interp(
+    interp: kinematics.InterpolationResult, window_s: float, dt: float
+) -> np.ndarray:
+    key = (id(interp), float(window_s), float(dt))
+    hit = _INTERP_ACCEL_CACHE.get(key)
+    if hit is not None and hit[0] is interp:
+        return hit[1]
+    arr = np.asarray(
+        kinematics.longitudinal_acceleration(interp, window_s=window_s, dt=dt),
+        dtype=np.float64,
+    )
+    if len(_INTERP_ACCEL_CACHE) >= 32:
+        _INTERP_ACCEL_CACHE.clear()
+    _INTERP_ACCEL_CACHE[key] = (interp, arr)
+    return arr
+
+
+def _interpolation(
+    source: Scenario | Agents | kinematics.InterpolationResult, config: BehaviorConfig
+):
     if isinstance(source, kinematics.InterpolationResult):
         return source
     if isinstance(source, Scenario):
@@ -79,9 +100,7 @@ def _interpolation(source: Scenario | Agents | kinematics.InterpolationResult, c
 
 
 def _agent_speed(interp: kinematics.InterpolationResult, agent: int) -> np.ndarray:
-    return np.asarray(
-        kinematics.speed(interp.vel[agent], interp.valid[agent]), dtype=np.float64
-    )
+    return np.asarray(kinematics.speed(interp.vel[agent], interp.valid[agent]), dtype=np.float64)
 
 
 def slow_intervals(
@@ -112,9 +131,7 @@ def decel_intervals(
         interp = scenario
     else:
         interp = _interpolation(scenario, config)
-    accel = kinematics.longitudinal_acceleration(
-        interp, window_s=config.decel_window_s, dt=config.dt
-    )
+    accel = _accel_for_interp(interp, config.decel_window_s, config.dt)
     if accel.ndim == 2:
         acc_agent = np.asarray(accel[agent], dtype=np.float64)
     else:  # pragma: no cover - defensive for a single-agent array
@@ -260,17 +277,13 @@ def _baseline_step(
     slow = slow_intervals(interp_agent, agent, config)
     decel = decel_intervals(interp_agent, agent, config)
     episodes: list[tuple[float, float]] = []
-    raw = [(float(s), float(e)) for s, e, _ in slow] + [
-        (float(s), float(e)) for s, e, _ in decel
-    ]
+    raw = [(float(s), float(e)) for s, e, _ in slow] + [(float(s), float(e)) for s, e, _ in decel]
     for s, e in sorted(raw):
         if episodes and s <= episodes[-1][1] + 3.0 + 1e-9:
             episodes[-1] = (episodes[-1][0], max(episodes[-1][1], e))
         else:
             episodes.append((s, e))
-    containing = [
-        ep for ep in episodes if ep[0] - 1e-9 <= t_start_step <= ep[1] + 1e-9
-    ]
+    containing = [ep for ep in episodes if ep[0] - 1e-9 <= t_start_step <= ep[1] + 1e-9]
     if not containing:
         step = _nearest_valid_at_or_before(interp_agent, agent, t_start_step)
         assert step is not None
@@ -293,9 +306,7 @@ def _baseline_step(
         assert step is not None
         return step, float(speed[step])
     max_speed = float(np.max(vals[finite]))
-    near_max = window_steps[
-        finite & (vals >= max_speed - config.free_flow_baseline_speed_tol_mps)
-    ]
+    near_max = window_steps[finite & (vals >= max_speed - config.free_flow_baseline_speed_tol_mps)]
     # Latest sample still at the pre-brake speed, i.e. just before braking.
     step = int(near_max[-1]) if near_max.size else int(window_steps[finite][-1])
     return step, max_speed
@@ -347,7 +358,11 @@ def free_flow_arrival(
     if distance <= 0:
         return float(baseline_step)
     pts = _extract_path_points(path)
-    cap = float(speed_limit) if speed_limit is not None and speed_limit > 0 else config.default_speed_limit_mps
+    cap = (
+        float(speed_limit)
+        if speed_limit is not None and speed_limit > 0
+        else config.default_speed_limit_mps
+    )
     if pts is not None and pts.shape[0] >= 3:
         cap = min(cap, _curvature_speed_cap(pts, config))
     else:
@@ -562,11 +577,7 @@ def yield_evidence(
     t_limit = (
         conflict.opponent_exit
         if conflict.opponent_exit is not None
-        else (
-            conflict.opponent_enter
-            if conflict.opponent_enter is not None
-            else 90.0
-        )
+        else (conflict.opponent_enter if conflict.opponent_enter is not None else 90.0)
     )
     slow = slow_intervals(interp, subject, config)
     decel = decel_intervals(interp, subject, config)
@@ -581,13 +592,9 @@ def yield_evidence(
         scenario, interp, subject, t_start, region_poly, paths, config
     )
     limit = speed_limit if speed_limit is not None else path_limit
-    virtual_arrival = free_flow_arrival(
-        scenario, subject, t_start, pts, distance, limit, config
-    )
+    virtual_arrival = free_flow_arrival(scenario, subject, t_start, pts, distance, limit, config)
     opp_time = (
-        conflict.opponent_enter
-        if conflict.opponent_enter is not None
-        else conflict.opponent_exit
+        conflict.opponent_enter if conflict.opponent_enter is not None else conflict.opponent_exit
     )
     if virtual_arrival is None or opp_time is None:
         return "weak"
@@ -654,7 +661,9 @@ def _unit(vec: np.ndarray) -> np.ndarray | None:
     return vec / n
 
 
-def _motion_direction(interp: kinematics.InterpolationResult, agent: int, t: int, config: BehaviorConfig) -> np.ndarray | None:
+def _motion_direction(
+    interp: kinematics.InterpolationResult, agent: int, t: int, config: BehaviorConfig
+) -> np.ndarray | None:
     vel = np.asarray(interp.vel[agent, t], dtype=np.float64)
     sp = float(np.linalg.norm(vel))
     if sp >= config.moving_speed_mps:
@@ -667,7 +676,9 @@ def _motion_direction(interp: kinematics.InterpolationResult, agent: int, t: int
     return None
 
 
-def _project_polyline(points: np.ndarray, query: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _project_polyline(
+    points: np.ndarray, query: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Project points onto a polyline; return (s, distance, segment index)."""
     if points.shape[0] < 2:
         return (
@@ -680,46 +691,71 @@ def _project_polyline(points: np.ndarray, query: np.ndarray) -> tuple[np.ndarray
     l2 = np.maximum(np.einsum("ij,ij->i", seg, seg), 1e-12)
     seg_len = np.sqrt(l2)
     cum = np.concatenate(([0.0], np.cumsum(seg_len)))
-    diff = query[:, None, :] - a[None, :, :]
-    t = np.clip(np.einsum("qsi,si->qs", diff, seg) / l2[None, :], 0.0, 1.0)
-    proj = a[None, :, :] + t[..., None] * seg[None, :, :]
-    dist = np.linalg.norm(query[:, None, :] - proj, axis=2)
-    idx = np.argmin(dist, axis=1)
+    qx = query[:, 0, None]
+    qy = query[:, 1, None]
+    ax = a[None, :, 0]
+    ay = a[None, :, 1]
+    sx = seg[None, :, 0]
+    sy = seg[None, :, 1]
+    dx = qx - ax
+    dy = qy - ay
+    dot = dx * sx + dy * sy
+    t = np.clip(dot / l2[None, :], 0.0, 1.0)
+    gx = ax + t * sx
+    gy = ay + t * sy
+    ex = qx - gx
+    ey = qy - gy
+    dist2 = ex * ex + ey * ey
+    idx = np.argmin(dist2, axis=1)
     rows = np.arange(query.shape[0])
+    dist = np.sqrt(dist2[rows, idx])
     s = cum[idx] + t[rows, idx] * seg_len[idx]
-    return s, dist[rows, idx], idx
+    return s, dist, idx
 
 
 _LANE_GRAPH_CACHE: dict[int, tuple[Any, Any]] = {}
+_LANE_PATH_CACHE: dict[tuple[int, int, int], tuple[object, object, int, np.ndarray | None]] = {}
 
 
-def _lane_path_extension(scenario: Scenario, interp: kinematics.InterpolationResult, agent: int) -> np.ndarray | None:
-    try:
-        from womomine import lanes
-    except Exception:
+def _lane_path_extension(
+    scenario: Scenario, interp: kinematics.InterpolationResult, agent: int
+) -> np.ndarray | None:
+    from womomine import lanes
+
+    path_key = (id(interp), id(scenario.map), int(agent))
+    path_hit = _LANE_PATH_CACHE.get(path_key)
+    if (
+        path_hit is not None
+        and path_hit[0] is interp
+        and path_hit[1] is scenario.map
+        and path_hit[2] == int(agent)
+    ):
+        return path_hit[3]
+    valid = np.flatnonzero(np.asarray(interp.valid[agent], dtype=bool))
+    if valid.size == 0:
+        _LANE_PATH_CACHE[path_key] = (interp, scenario.map, int(agent), None)
         return None
-    try:
-        valid = np.flatnonzero(np.asarray(interp.valid[agent], dtype=bool))
-        if valid.size == 0:
-            return None
-        key = id(scenario.map)
-        cached = _LANE_GRAPH_CACHE.get(key)
-        if cached is not None and cached[0] is scenario.map:
-            graph = cached[1]
-        else:
-            graph = lanes.LaneGraph(scenario.map)
-            if len(_LANE_GRAPH_CACHE) >= 8:
-                _LANE_GRAPH_CACHE.clear()
-            _LANE_GRAPH_CACHE[key] = (scenario.map, graph)
-        track = lanes.match_lanes(scenario, agent, graph=graph)
-        paths = lanes.future_paths(scenario, graph, track, agent, int(valid[-1]))
-        for cand in paths or []:
-            pts = _extract_path_points(cand)
-            if pts is not None and pts.shape[0] >= 2:
-                return pts
-    except Exception:
-        return None
-    return None
+    key = id(scenario.map)
+    cached = _LANE_GRAPH_CACHE.get(key)
+    if cached is not None and cached[0] is scenario.map:
+        graph = cached[1]
+    else:
+        graph = lanes.LaneGraph(scenario.map)
+        if len(_LANE_GRAPH_CACHE) >= 8:
+            _LANE_GRAPH_CACHE.clear()
+        _LANE_GRAPH_CACHE[key] = (scenario.map, graph)
+    track = lanes.match_lanes(scenario, agent, graph=graph)
+    paths = lanes.future_paths(scenario, graph, track, agent, int(valid[-1]))
+    result: np.ndarray | None = None
+    for cand in paths or []:
+        pts = _extract_path_points(cand)
+        if pts is not None and pts.shape[0] >= 2:
+            result = pts
+            break
+    if len(_LANE_PATH_CACHE) >= 512:
+        _LANE_PATH_CACHE.clear()
+    _LANE_PATH_CACHE[path_key] = (interp, scenario.map, int(agent), result)
+    return result
 
 
 def _leader_reference(
@@ -762,95 +798,135 @@ def _leader_matches(
     """Per-other (matched, considered) boolean arrays over ``steps``."""
     agents = scenario.agents
     n = int(len(agents.ids))
-    step_list = [int(t) for t in steps]
-    pos = {t: k for k, t in enumerate(step_list)}
-    considered_base = np.array(
-        [
-            bool(interp.valid[agent, t])
-            and _motion_direction(interp, agent, t, config) is not None
-            for t in step_list
-        ],
-        dtype=bool,
-    )
+    step_arr = np.asarray([int(t) for t in steps], dtype=np.int64)
+    size = int(step_arr.size)
+    if size == 0:
+        return {}, {}
+    valid = np.asarray(interp.valid, dtype=bool)
+    xy = np.asarray(interp.xy, dtype=np.float64)
+    vel_s = np.asarray(interp.vel, dtype=np.float64)[:, step_arr, :]
+    speed_s = np.linalg.norm(vel_s, axis=2)
+    directions = np.zeros((n, size, 2), dtype=np.float64)
+    direction_ok = np.zeros((n, size), dtype=bool)
+    moving = np.isfinite(speed_s) & (speed_s >= config.moving_speed_mps)
+    if np.any(moving):
+        directions[moving] = vel_s[moving] / speed_s[moving, None]
+        direction_ok[moving] = True
+    heading_s = np.asarray(interp.heading, dtype=np.float64)[:, step_arr]
+    fallback = ~direction_ok & np.isfinite(heading_s)
+    if np.any(fallback):
+        h = heading_s[fallback]
+        directions[fallback, 0] = np.cos(h)
+        directions[fallback, 1] = np.sin(h)
+        direction_ok[fallback] = True
+
+    considered_base = valid[agent, step_arr] & direction_ok[agent]
     if not np.any(considered_base):
         return {}, {}
     ref = _leader_reference(scenario, interp, agent, route, config)
-    ref_s: dict[int, float] = {}
+    ref_s_full = np.full(size, np.nan, dtype=np.float64)
     if ref is not None:
-        idx = [t for t in step_list if considered_base[pos[t]]]
-        if idx:
-            s_ref, _, _ = _project_polyline(
-                ref, np.asarray(interp.xy[agent, idx], dtype=np.float64)
+        idx = np.flatnonzero(considered_base)
+        s_ref, _, _ = _project_polyline(ref, np.asarray(xy[agent, step_arr[idx]], dtype=np.float64))
+        ref_s_full[idx] = s_ref
+
+    types = agents.types
+    candidates = [
+        other
+        for other in range(n)
+        if other != agent
+        and int(types[other]) in config.leader_vehicle_types
+        and bool(np.any(valid[other]))
+    ]
+    if not candidates:
+        return {}, {}
+    considered_all = considered_base[None, :] & valid[candidates][:, step_arr]
+    keep_rows = np.flatnonzero(np.any(considered_all, axis=1))
+    if keep_rows.size == 0:
+        return {}, {}
+    candidates_arr = np.asarray(candidates, dtype=np.int64)[keep_rows]
+    considered = considered_all[keep_rows]
+    dirs_o = directions[candidates_arr]
+    dir_ok_o = direction_ok[candidates_arr]
+    matched = np.zeros(considered.shape, dtype=bool)
+
+    if ref is not None:
+        rows, cols = np.nonzero(considered)
+        if rows.size:
+            # A point outside the reference's box widened by the lateral
+            # tolerance cannot project within that tolerance; skip it before
+            # the more expensive projection.
+            q_xy = xy[candidates_arr[rows], step_arr[cols]]
+            margin = config.leader_turn_lateral_m + 1e-09
+            in_box = (
+                (q_xy[:, 0] >= float(ref[:, 0].min()) - margin)
+                & (q_xy[:, 0] <= float(ref[:, 0].max()) + margin)
+                & (q_xy[:, 1] >= float(ref[:, 1].min()) - margin)
+                & (q_xy[:, 1] <= float(ref[:, 1].max()) + margin)
             )
-            ref_s = {t: float(s_ref[k]) for k, t in enumerate(idx)}
+            rows = rows[in_box]
+            cols = cols[in_box]
+            o_xy = q_xy[in_box]
+        if rows.size:
+            o_s, o_d, o_seg = _project_polyline(ref, o_xy)
+            gap = o_s - ref_s_full[cols]
+            sp_agent = speed_s[agent, cols]
+            seg = ref[o_seg + 1] - ref[o_seg]
+            seg_norm = np.linalg.norm(seg, axis=1)
+            tangent_ok = np.isfinite(seg_norm) & (seg_norm > 1e-9)
+            tangent = np.zeros_like(seg)
+            tangent[tangent_ok] = seg[tangent_ok] / seg_norm[tangent_ok, None]
+            keep = gap > config.leader_turn_min_ahead_m
+            keep &= o_d <= config.leader_turn_lateral_m
+            safe_sp = np.where(sp_agent > 0.5, sp_agent, 1.0)
+            far = gap > config.leader_max_gap_m
+            headway_bad = (sp_agent <= 0.5) | (
+                (sp_agent > 0.5) & (gap / safe_sp > config.leader_max_headway_s)
+            )
+            keep &= ~(far & headway_bad)
+            keep &= tangent_ok & dir_ok_o[rows, cols]
+            dir_o = dirs_o[rows, cols]
+            cross = tangent[:, 0] * dir_o[:, 1] - tangent[:, 1] * dir_o[:, 0]
+            dot = tangent[:, 0] * dir_o[:, 0] + tangent[:, 1] * dir_o[:, 1]
+            angle = np.abs(np.arctan2(cross, dot))
+            keep &= angle <= config.leader_turn_max_angle_rad
+            if np.any(keep):
+                matched[rows[keep], cols[keep]] = True
+
+    rows, cols = np.nonzero(considered & ~matched)
+    if rows.size:
+        base_ok = direction_ok[agent, cols] & dir_ok_o[rows, cols]
+        rows = rows[base_ok]
+        cols = cols[base_ok]
+        if rows.size:
+            dir_s = directions[agent, cols]
+            dir_o = dirs_o[rows, cols]
+            cross = dir_s[:, 0] * dir_o[:, 1] - dir_s[:, 1] * dir_o[:, 0]
+            dot = dir_s[:, 0] * dir_o[:, 0] + dir_s[:, 1] * dir_o[:, 1]
+            angle = np.abs(np.arctan2(cross, dot))
+            same = angle < config.leader_same_direction_rad
+            p_s = xy[agent, step_arr[cols]]
+            p_o = xy[candidates_arr[rows], step_arr[cols]]
+            rel = p_o - p_s
+            lon = rel[:, 0] * dir_s[:, 0] + rel[:, 1] * dir_s[:, 1]
+            lat = np.abs(dir_s[:, 0] * rel[:, 1] - dir_s[:, 1] * rel[:, 0])
+            keep = same & ~((lon <= 0.0) | (lat > config.leader_lateral_m))
+            sp_agent = speed_s[agent, cols]
+            headway = np.where(
+                sp_agent > 0.5,
+                lon / np.where(sp_agent > 0.5, sp_agent, 1.0),
+                np.inf,
+            )
+            keep &= ~((lon > config.leader_max_gap_m) & (headway > config.leader_max_headway_s))
+            if np.any(keep):
+                matched[rows[keep], cols[keep]] = True
+
     matched_map: dict[int, np.ndarray] = {}
     considered_map: dict[int, np.ndarray] = {}
-    for other in range(n):
-        if other == agent:
-            continue
-        if int(agents.types[other]) not in config.leader_vehicle_types:
-            continue
-        if not np.any(interp.valid[other]):
-            continue
-        considered = np.array(
-            [considered_base[k] and bool(interp.valid[other, t]) for k, t in enumerate(step_list)],
-            dtype=bool,
-        )
-        if not np.any(considered):
-            continue
-        matched = np.zeros(len(step_list), dtype=bool)
-        if ref is not None:
-            o_idx = [k for k, ok in enumerate(considered) if ok and step_list[k] in ref_s]
-            if o_idx:
-                o_steps = [step_list[k] for k in o_idx]
-                o_xy = np.asarray(interp.xy[other, o_steps], dtype=np.float64)
-                o_s, o_d, o_seg = _project_polyline(ref, o_xy)
-                for j, k in enumerate(o_idx):
-                    t = step_list[k]
-                    gap = float(o_s[j] - ref_s[t])
-                    if gap <= config.leader_turn_min_ahead_m:
-                        continue
-                    if float(o_d[j]) > config.leader_turn_lateral_m:
-                        continue
-                    sp = float(np.linalg.norm(interp.vel[agent, t]))
-                    if gap > config.leader_max_gap_m and (
-                        sp <= 0.5 or gap / sp > config.leader_max_headway_s
-                    ):
-                        continue
-                    seg = ref[int(o_seg[j]) + 1] - ref[int(o_seg[j])]
-                    tangent = _unit(seg)
-                    dir_o = _motion_direction(interp, other, t, config)
-                    if tangent is not None and dir_o is not None:
-                        cross = float(tangent[0] * dir_o[1] - tangent[1] * dir_o[0])
-                        dot = float(tangent[0] * dir_o[0] + tangent[1] * dir_o[1])
-                        if abs(float(np.arctan2(cross, dot))) <= config.leader_turn_max_angle_rad:
-                            matched[k] = True
-        for k, t in enumerate(step_list):
-            if not considered[k] or matched[k]:
-                continue
-            p_s = np.asarray(interp.xy[agent, t], dtype=np.float64)
-            p_o = np.asarray(interp.xy[other, t], dtype=np.float64)
-            dir_s = _motion_direction(interp, agent, t, config)
-            dir_o = _motion_direction(interp, other, t, config)
-            if dir_s is None or dir_o is None:
-                continue
-            cross = float(dir_s[0] * dir_o[1] - dir_s[1] * dir_o[0])
-            dot = float(dir_s[0] * dir_o[0] + dir_s[1] * dir_o[1])
-            if abs(float(np.arctan2(cross, dot))) >= config.leader_same_direction_rad:
-                continue
-            rel = p_o - p_s
-            lon = float(rel[0] * dir_s[0] + rel[1] * dir_s[1])
-            lat = abs(float(dir_s[0] * rel[1] - dir_s[1] * rel[0]))
-            if lon <= 0.0 or lat > config.leader_lateral_m:
-                continue
-            sp = float(np.linalg.norm(interp.vel[agent, t]))
-            headway = lon / sp if sp > 0.5 else float("inf")
-            if lon > config.leader_max_gap_m and headway > config.leader_max_headway_s:
-                continue
-            matched[k] = True
-        if np.any(matched):
-            matched_map[other] = matched
-            considered_map[other] = considered
+    for row, other in enumerate(candidates_arr.tolist()):
+        if np.any(matched[row]):
+            matched_map[int(other)] = matched[row]
+            considered_map[int(other)] = considered[row]
     return matched_map, considered_map
 
 
@@ -880,6 +956,7 @@ def leader_explained_mask(
     config: BehaviorConfig = CONFIG,
     *,
     route: Any = None,
+    interpolated: kinematics.InterpolationResult | None = None,
 ) -> np.ndarray:
     """Steps (0..90) explained by a vehicle immediately ahead.
 
@@ -888,7 +965,7 @@ def leader_explained_mask(
     projected onto the subject's observed path (plus optional ``route``
     extension) and compared by distance along that path.
     """
-    interp = _interpolation(scenario, config)
+    interp = interpolated if interpolated is not None else _interpolation(scenario, config)
     step_list = [int(t) for t in (range(kinematics.N_STEPS) if steps is None else steps)]
     out = np.zeros(kinematics.N_STEPS, dtype=bool)
     if not step_list or agent < 0 or agent >= int(len(scenario.agents.ids)):
@@ -934,9 +1011,7 @@ def explained_by_leader(
                 return False
             nearest = int(cand[np.argmin(np.abs(cand - nearest))])
         steps = [nearest]
-    matched_map, considered_map = _leader_matches(
-        scenario, interp, agent, steps, config, route
-    )
+    matched_map, considered_map = _leader_matches(scenario, interp, agent, steps, config, route)
     margin = config.leader_interval_margin_steps
     lo = start - margin
     hi = end + margin

@@ -13,9 +13,15 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 from shapely.geometry import MultiPoint
 
-from womomine import kinematics
 from womomine.context import ScenarioContext
-from womomine.events import ConflictLocation, Event, EventType, IntentSource, NearMiss
+from womomine.events import (
+    ConflictLocation,
+    Event,
+    EventType,
+    Evidence,
+    IntentSource,
+    NearMiss,
+)
 from womomine.evidence import (
     DEFAULT_CONFIG,
     N_STEPS,
@@ -26,9 +32,7 @@ from womomine.evidence import (
     assess_opponent,
     summarize,
 )
-from womomine.geometry import true_runs
 from womomine.signals import SignalClassification
-from womomine.types import AgentType
 
 
 @dataclass(frozen=True)
@@ -119,13 +123,16 @@ def _d1_tag(summary: EventSummary, config: EvidenceConfig) -> bool:
         return True
     if summary.min_ttc is not None and summary.min_ttc < config.d1_ttc_s - 1e-09:
         return True
-    if (
-        summary.subject_max_decel is not None
-        and summary.subject_max_decel <= -config.d1_decel_mps2 + 1e-09
-    ):
-        return True
-    for opponent in summary.opponents:
-        if opponent.max_decel is not None and opponent.max_decel <= -config.d1_decel_mps2 + 1e-09:
+    for assessment in summary.assessments:
+        if (
+            assessment.subject_evidence_max_decel is not None
+            and assessment.subject_evidence_max_decel <= -config.d1_decel_mps2 + 1e-09
+        ):
+            return True
+        if (
+            assessment.opponent_evidence_max_decel is not None
+            and assessment.opponent_evidence_max_decel <= -config.d1_decel_mps2 + 1e-09
+        ):
             return True
     return False
 
@@ -133,20 +140,44 @@ def _d1_tag(summary: EventSummary, config: EvidenceConfig) -> bool:
 def _censoring(
     ctx: ScenarioContext, encounter: Encounter, summary: EventSummary
 ) -> tuple[bool, bool]:
-    participants = [encounter.subject]
-    participants.extend(a.opponent for a in summary.assessments)
+    """Whether the conflict's start or end was not visible (spec chapter 6)."""
+    subject = int(encounter.subject)
+    retained = list(summary.assessments)
+    valid_cache: dict[int, np.ndarray] = {}
+
+    def valid_steps(agent: int) -> np.ndarray:
+        if agent not in valid_cache:
+            valid_cache[agent] = np.flatnonzero(np.asarray(ctx.interp.valid[agent], dtype=bool))
+        return valid_cache[agent]
+
+    if not retained:
+        steps = valid_steps(subject)
+        if steps.size == 0:
+            return True, True
+        return (int(steps[0]) > 0, int(steps[-1]) < N_STEPS - 1)
+
     left = False
     right = False
-    for agent in participants:
-        valid = np.asarray(ctx.interp.valid[agent], dtype=bool)
-        steps = np.flatnonzero(valid)
-        if steps.size == 0:
-            left = True
-            right = True
+    for assessment in retained:
+        opponent = int(assessment.opponent)
+        runs = assessment.conflict_runs
+        if not runs:
             continue
-        if int(steps[0]) > 0:
-            left = True
-        if int(steps[-1]) < N_STEPS - 1:
+        run_start = int(runs[0][0])
+        for agent in (subject, opponent):
+            steps = valid_steps(agent)
+            if steps.size == 0:
+                left = True
+                right = True
+                continue
+            first = int(steps[0])
+            if first > 0 and run_start <= first + 1e-09:
+                left = True
+        subject_interval = assessment.subject_interval
+        opponent_interval = assessment.opponent_interval
+        if subject_interval is None or subject_interval.actual_exit is None:
+            right = True
+        if opponent_interval is None or opponent_interval.actual_exit is None:
             right = True
     return left, right
 
@@ -252,124 +283,64 @@ _VALUE_KEYS = {
 }
 
 
-def _speed_series(ctx: ScenarioContext, agent: int) -> np.ndarray:
-    valid = np.asarray(ctx.interp.valid[agent], dtype=bool)
-    return np.asarray(kinematics.speed(ctx.interp.vel[agent], valid), dtype=np.float64)
-
-
-def _run_duration(a: int, b: int, dt: float) -> float:
-    return float(b - a) * dt
-
-
-def _relaxed_slow_value(
-    speed: np.ndarray, valid: np.ndarray, old: float, new: float, dt: float, min_s: float
-) -> float | None:
-    if new <= old:
-        return None
-    mask = valid & np.isfinite(speed) & (speed < new)
-    best: float | None = None
-    for a, b in true_runs(mask):
-        if _run_duration(a, b, dt) < min_s - 1e-09:
-            continue
-        run = speed[a : b + 1]
-        near = run[np.isfinite(run) & (run >= old) & (run < new)]
-        if near.size == 0:
-            continue
-        value = float(np.min(near))
-        if best is None or value < best:
-            best = value
-    return best
-
-
-def _slow_duration_near(
-    speed: np.ndarray,
-    valid: np.ndarray,
-    threshold: float,
-    old_min: float,
-    new_min: float,
-    dt: float,
-) -> float | None:
-    mask = valid & np.isfinite(speed) & (speed < threshold)
-    near: list[float] = []
-    for a, b in true_runs(mask):
-        duration = _run_duration(a, b, dt)
-        if new_min - 1e-09 <= duration < old_min - 1e-09:
-            near.append(duration)
-    return max(near) if near else None
-
-
-def _condition_candidates(
+def _relaxed_condition_value(
     ctx: ScenarioContext,
     encounter: Encounter,
     candidate: OpponentCandidate,
-    assessment: OpponentAssessment,
-) -> list[tuple[float, str, float]]:
-    """(slack fraction, condition name, actual value) for plausible relaxations."""
-    cfg = encounter.evidence_config
-    agents = ctx.scenario.agents
-    subject = int(encounter.subject)
-    opponent = int(candidate.agent)
-    speed_s = _speed_series(ctx, subject)
-    speed_o = _speed_series(ctx, opponent)
-    valid_s = np.asarray(ctx.interp.valid[subject], dtype=bool)
-    valid_o = np.asarray(ctx.interp.valid[opponent], dtype=bool)
-    near: list[tuple[float, str, float]] = []
+    relaxed: OpponentAssessment,
+    condition: str,
+    original_cfg: EvidenceConfig,
+    relaxed_cfg: EvidenceConfig,
+) -> float | None:
+    """Actual measured value that just cleared the relaxed threshold."""
+    if condition == "short_pet_s":
+        finding = relaxed.findings.get(Evidence.SHORT_PET)
+        if finding is None or not finding.accepted:
+            return None
+        return finding.value
+    if condition == "slow_min_s":
+        values = [
+            finding.value
+            for ev in (Evidence.SUBJECT_STOPPED, Evidence.OPPONENT_STOPPED)
+            if (finding := relaxed.findings.get(ev)) is not None
+            and finding.accepted
+            and finding.value is not None
+        ]
+        return max(values) if values else None
+    if condition in ("slow_speed_mps", "stop_speed_mps"):
+        from womomine.evidence.motion import agent_motion
+        from womomine.evidence.passage import extract_points
 
-    def add(condition: str, actual: float) -> None:
-        threshold = float(getattr(cfg, condition))
-        relaxed = threshold + _NEAR_MISS_RELAXATIONS[condition].delta
-        span = abs(relaxed - threshold)
-        if span > 0:
-            near.append((abs(actual - threshold) / span, condition, actual))
-
-    # PET.
-    pet = assessment.pet
-    if pet is not None:
-        th = cfg.short_pet_s
-        new = th + _NEAR_MISS_RELAXATIONS["short_pet_s"].delta
-        if th - 1e-09 <= pet < new - 1e-09:
-            add("short_pet_s", float(pet))
-
-    # Slow duration and speed thresholds for both participants.
-    for agent, speed, valid in ((subject, speed_s, valid_s), (opponent, speed_o, valid_o)):
-        is_vehicle = int(agents.types[agent]) == int(AgentType.VEHICLE)
-        slow_thr = cfg.slow_speed_mps if is_vehicle else cfg.stop_speed_mps
-        dur_actual = _slow_duration_near(
-            speed,
-            valid,
-            slow_thr,
-            cfg.slow_min_s,
-            cfg.slow_min_s + _NEAR_MISS_RELAXATIONS["slow_min_s"].delta,
-            cfg.dt,
-        )
-        if dur_actual is not None:
-            add("slow_min_s", dur_actual)
-        # Increasing the slow-speed threshold can only matter if speed is in the margin.
-        old_speed = cfg.slow_speed_mps
-        new_speed = old_speed + _NEAR_MISS_RELAXATIONS["slow_speed_mps"].delta
-        val = _relaxed_slow_value(speed, valid, old_speed, new_speed, cfg.dt, cfg.slow_min_s)
-        if val is not None:
-            add("slow_speed_mps", val)
-        if not is_vehicle:
-            old_stop = cfg.stop_speed_mps
-            new_stop = old_stop + _NEAR_MISS_RELAXATIONS["stop_speed_mps"].delta
-            val = _relaxed_slow_value(speed, valid, old_stop, new_stop, cfg.dt, cfg.slow_min_s)
-            if val is not None:
-                add("stop_speed_mps", val)
-
-    # Deceleration.
-    decel_thr = cfg.decel_mps2
-    new_decel = decel_thr + _NEAR_MISS_RELAXATIONS["decel_mps2"].delta
-    decel_values: list[float] = []
-    for value in (assessment.subject_max_decel, assessment.max_decel):
-        if value is not None and np.isfinite(value):
-            decel_values.append(max(0.0, -float(value)))
-    if decel_values:
-        actual_decel = max(decel_values)
-        if new_decel - 1e-09 <= actual_decel < decel_thr - 1e-09:
-            add("decel_mps2", float(actual_decel))
-    near.sort(key=lambda item: (item[0], item[1]))
-    return near
+        old_thr = float(getattr(original_cfg, condition))
+        new_thr = float(getattr(relaxed_cfg, condition))
+        values: list[float] = []
+        for ev, agent, route in (
+            (Evidence.SUBJECT_STOPPED, int(encounter.subject), encounter.route),
+            (Evidence.OPPONENT_STOPPED, int(candidate.agent), candidate.route),
+        ):
+            finding = relaxed.findings.get(ev)
+            if finding is None or not finding.accepted:
+                continue
+            motion = agent_motion(ctx, agent, extract_points(route), relaxed_cfg)
+            near_values: list[float] = []
+            for a, b in finding.runs:
+                speeds = motion.speed[a : b + 1]
+                near = speeds[np.isfinite(speeds) & (speeds >= old_thr) & (speeds < new_thr)]
+                if near.size:
+                    near_values.append(float(np.min(near)))
+            if near_values:
+                values.append(min(near_values))
+        return min(values) if values else None
+    if condition == "decel_mps2":
+        values = [
+            finding.value
+            for ev in (Evidence.SUBJECT_DECEL, Evidence.OPPONENT_DECEL)
+            if (finding := relaxed.findings.get(ev)) is not None
+            and finding.accepted
+            and finding.value is not None
+        ]
+        return max(values) if values else None
+    return None
 
 
 def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> list[NearMiss]:
@@ -392,12 +363,13 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
             reason in _CAUSE_REJECTIONS for reason in assessment.rejected.values()
         ):
             continue
-        conditions = _condition_candidates(ctx, encounter, candidate, assessment)
         context = _context_for(encounter, idx)
-        for _slack, condition, actual in conditions:
-            delta = _NEAR_MISS_RELAXATIONS[condition].delta
-            relaxed_value = float(getattr(encounter.evidence_config, condition)) + delta
-            relaxed_cfg = replace(encounter.evidence_config, **{condition: relaxed_value})
+        cfg = encounter.evidence_config
+        hits: list[tuple[float, str, float]] = []
+        for condition, relaxation in _NEAR_MISS_RELAXATIONS.items():
+            threshold = float(getattr(cfg, condition))
+            relaxed_value = threshold + relaxation.delta
+            relaxed_cfg = replace(cfg, **{condition: relaxed_value})
             relaxed = assess_opponent(
                 ctx,
                 encounter.subject,
@@ -410,19 +382,38 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
             )
             if not relaxed.has_evidence:
                 continue
-            misses.append(
-                NearMiss(
-                    split=str(scenario.split),
-                    shard=int(scenario.shard),
-                    scenario_id=str(scenario.scenario_id),
-                    subject_id=subject_id,
-                    opponent_id=int(agents.ids[int(candidate.agent)]),
-                    type=encounter.type,
-                    failed_conditions=[condition],
-                    values={_VALUE_KEYS[condition]: actual},
-                )
+            actual = _relaxed_condition_value(
+                ctx, encounter, candidate, relaxed, condition, cfg, relaxed_cfg
             )
-            break
+            if actual is None:
+                continue
+            if relaxation.delta < 0:
+                in_margin = relaxed_value - 1e-09 <= actual < threshold - 1e-09
+            else:
+                in_margin = threshold - 1e-09 <= actual < relaxed_value - 1e-09
+            if not in_margin:
+                continue
+            span = abs(relaxation.delta)
+            if span <= 0:
+                continue
+            slack = abs(actual - threshold) / span
+            hits.append((slack, condition, float(actual)))
+        if not hits:
+            continue
+        hits.sort(key=lambda item: (item[0], item[1]))
+        _slack, condition, actual = hits[0]
+        misses.append(
+            NearMiss(
+                split=str(scenario.split),
+                shard=int(scenario.shard),
+                scenario_id=str(scenario.scenario_id),
+                subject_id=subject_id,
+                opponent_id=int(agents.ids[int(candidate.agent)]),
+                type=encounter.type,
+                failed_conditions=[condition],
+                values={_VALUE_KEYS[condition]: actual},
+            )
+        )
     return misses
 
 

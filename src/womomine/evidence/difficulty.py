@@ -83,12 +83,9 @@ def virtual_arrival(
     dist = distance_to_region(path, pos, region)
     if dist is None:
         return None
-    try:
-        return behavior.free_flow_arrival(
-            ctx.scenario, subject, float(t_start), path, dist, None, _bcfg(cfg)
-        )
-    except Exception:
-        return None
+    return behavior.free_flow_arrival(
+        ctx.scenario, subject, float(t_start), path, dist, None, _bcfg(cfg)
+    )
 
 
 def required_decel(
@@ -109,10 +106,7 @@ def required_decel(
     if dist is None or dist <= 0.001:
         return None
     arrival = (float(opponent_target) - float(t_start)) * cfg.dt
-    try:
-        val = behavior.required_decel(speed, dist, arrival)
-    except Exception:
-        return None
+    val = behavior.required_decel(speed, dist, arrival)
     if not np.isfinite(val) or val < 0:
         return None
     return float(val)
@@ -130,53 +124,75 @@ def min_ttc(
     ls, ws = agent_size(agents, subject)
     lo_, wo = agent_size(agents, opponent)
     hl_s, hw_s, hl_o, hw_o = (0.5 * ls, 0.5 * ws, 0.5 * lo_, 0.5 * wo)
-    best: float | None = None
-    for t in range(max(0, lo), min(N_STEPS - 1, hi) + 1):
-        if not (bool(interp.valid[subject, t]) and bool(interp.valid[opponent, t])):
-            continue
-        ps = np.asarray(interp.xy[subject, t], dtype=np.float64)
-        po = np.asarray(interp.xy[opponent, t], dtype=np.float64)
-        vs = np.asarray(interp.vel[subject, t], dtype=np.float64)
-        vo = np.asarray(interp.vel[opponent, t], dtype=np.float64)
-        hs = float(interp.heading[subject, t])
-        ho = float(interp.heading[opponent, t])
-        if not (
-            np.isfinite(ps).all() and np.isfinite(po).all() and np.isfinite(hs) and np.isfinite(ho)
-        ):
-            continue
-        us = np.array([np.cos(hs), np.sin(hs)])
-        vls = np.array([-np.sin(hs), np.cos(hs)])
-        uo = np.array([np.cos(ho), np.sin(ho)])
-        vlo = np.array([-np.sin(ho), np.cos(ho)])
-        d = po - ps
-        vr = vo - vs
-        tau_lo, tau_hi = (0.0, cfg.ttc_horizon_s)
-        hit = True
-        for axis in (us, vls, uo, vlo):
-            r = (
-                abs(float(axis @ us)) * hl_s
-                + abs(float(axis @ vls)) * hw_s
-                + abs(float(axis @ uo)) * hl_o
-                + abs(float(axis @ vlo)) * hw_o
-            )
-            da, va = (float(axis @ d), float(axis @ vr))
-            if abs(va) <= 1e-09:
-                if abs(da) > r + 1e-09:
-                    hit = False
-                    break
-                continue
-            t1, t2 = ((-r - da) / va, (r - da) / va)
-            if t1 > t2:
-                t1, t2 = (t2, t1)
-            tau_lo, tau_hi = (max(tau_lo, t1), min(tau_hi, t2))
-            if tau_lo > tau_hi + 1e-09:
-                hit = False
-                break
-        if hit and tau_lo <= tau_hi + 1e-09 and (tau_hi >= -1e-09):
-            tau = max(0.0, tau_lo)
-            if best is None or tau < best:
-                best = tau
-    return best
+    start = max(0, lo)
+    stop = min(N_STEPS - 1, hi)
+    if start > stop:
+        return None
+    steps = np.arange(start, stop + 1, dtype=np.int64)
+    valid_s = np.asarray(interp.valid[subject], dtype=bool)[steps]
+    valid_o = np.asarray(interp.valid[opponent], dtype=bool)[steps]
+    sel = valid_s & valid_o
+    if not np.any(sel):
+        return None
+    steps = steps[sel]
+    ps = np.asarray(interp.xy[subject, steps], dtype=np.float64)
+    po = np.asarray(interp.xy[opponent, steps], dtype=np.float64)
+    vs = np.asarray(interp.vel[subject, steps], dtype=np.float64)
+    vo = np.asarray(interp.vel[opponent, steps], dtype=np.float64)
+    hs = np.asarray(interp.heading[subject, steps], dtype=np.float64)
+    ho = np.asarray(interp.heading[opponent, steps], dtype=np.float64)
+    finite = (
+        np.isfinite(ps).all(axis=1)
+        & np.isfinite(po).all(axis=1)
+        & np.isfinite(hs)
+        & np.isfinite(ho)
+    )
+    if not np.any(finite):
+        return None
+    ps = ps[finite]
+    po = po[finite]
+    vs = vs[finite]
+    vo = vo[finite]
+    hs = hs[finite]
+    ho = ho[finite]
+    n = ps.shape[0]
+    cs, ss = np.cos(hs), np.sin(hs)
+    co, so = np.cos(ho), np.sin(ho)
+    us = np.stack([cs, ss], axis=1)
+    vls = np.stack([-ss, cs], axis=1)
+    uo = np.stack([co, so], axis=1)
+    vlo = np.stack([-so, co], axis=1)
+    d = po - ps
+    vr = vo - vs
+    tau_lo = np.zeros(n, dtype=np.float64)
+    tau_hi = np.full(n, float(cfg.ttc_horizon_s), dtype=np.float64)
+    hit = np.ones(n, dtype=bool)
+    for axis in (us, vls, uo, vlo):
+        du = np.abs(np.sum(axis * us, axis=1))
+        dv = np.abs(np.sum(axis * vls, axis=1))
+        duo = np.abs(np.sum(axis * uo, axis=1))
+        dvo = np.abs(np.sum(axis * vlo, axis=1))
+        r = du * hl_s + dv * hw_s + duo * hl_o + dvo * hw_o
+        da = np.sum(axis * d, axis=1)
+        va = np.sum(axis * vr, axis=1)
+        par = np.abs(va) <= 1e-09
+        hit &= ~(par & (np.abs(da) > r + 1e-09))
+        nonpar = ~par
+        if np.any(nonpar):
+            safe_va = np.where(nonpar, va, 1.0)
+            t1 = (-r - da) / safe_va
+            t2 = (r - da) / safe_va
+            swap = t1 > t2
+            lo_t = np.where(swap, t2, t1)
+            hi_t = np.where(swap, t1, t2)
+            tau_lo = np.where(nonpar, np.maximum(tau_lo, lo_t), tau_lo)
+            tau_hi = np.where(nonpar, np.minimum(tau_hi, hi_t), tau_hi)
+            hit &= ~(nonpar & (tau_lo > tau_hi + 1e-09))
+    ok = hit & (tau_lo <= tau_hi + 1e-09) & (tau_hi >= -1e-09)
+    if not np.any(ok):
+        return None
+    tau = np.maximum(0.0, tau_lo[ok])
+    return float(np.min(tau))
 
 
 def max_decel_value(
