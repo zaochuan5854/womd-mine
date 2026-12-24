@@ -59,6 +59,10 @@ class BehaviorConfig:
     leader_min_match_fraction: float = 0.5
     leader_interval_margin_steps: float = 10.0  # 1 s before/after interval
     leader_vehicle_types: tuple[int, ...] = (int(AgentType.VEHICLE),)
+    # Route-following fallback for turning leaders (same curved lane / arc).
+    leader_turn_lateral_m: float = 2.5
+    leader_turn_max_angle_rad: float = np.pi / 3.0
+    leader_turn_min_ahead_m: float = 0.5
 
 
 CONFIG = BehaviorConfig()
@@ -663,47 +667,124 @@ def _motion_direction(interp: kinematics.InterpolationResult, agent: int, t: int
     return None
 
 
-def explained_by_leader(
+def _project_polyline(points: np.ndarray, query: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Project points onto a polyline; return (s, distance, segment index)."""
+    if points.shape[0] < 2:
+        return (
+            np.zeros(query.shape[0], dtype=np.float64),
+            np.linalg.norm(query - points[0], axis=1),
+            np.zeros(query.shape[0], dtype=np.int64),
+        )
+    a = points[:-1]
+    seg = points[1:] - a
+    l2 = np.maximum(np.einsum("ij,ij->i", seg, seg), 1e-12)
+    seg_len = np.sqrt(l2)
+    cum = np.concatenate(([0.0], np.cumsum(seg_len)))
+    diff = query[:, None, :] - a[None, :, :]
+    t = np.clip(np.einsum("qsi,si->qs", diff, seg) / l2[None, :], 0.0, 1.0)
+    proj = a[None, :, :] + t[..., None] * seg[None, :, :]
+    dist = np.linalg.norm(query[:, None, :] - proj, axis=2)
+    idx = np.argmin(dist, axis=1)
+    rows = np.arange(query.shape[0])
+    s = cum[idx] + t[rows, idx] * seg_len[idx]
+    return s, dist[rows, idx], idx
+
+
+_LANE_GRAPH_CACHE: dict[int, tuple[Any, Any]] = {}
+
+
+def _lane_path_extension(scenario: Scenario, interp: kinematics.InterpolationResult, agent: int) -> np.ndarray | None:
+    try:
+        from womomine import lanes
+    except Exception:
+        return None
+    try:
+        valid = np.flatnonzero(np.asarray(interp.valid[agent], dtype=bool))
+        if valid.size == 0:
+            return None
+        key = id(scenario.map)
+        cached = _LANE_GRAPH_CACHE.get(key)
+        if cached is not None and cached[0] is scenario.map:
+            graph = cached[1]
+        else:
+            graph = lanes.LaneGraph(scenario.map)
+            if len(_LANE_GRAPH_CACHE) >= 8:
+                _LANE_GRAPH_CACHE.clear()
+            _LANE_GRAPH_CACHE[key] = (scenario.map, graph)
+        track = lanes.match_lanes(scenario, agent, graph=graph)
+        paths = lanes.future_paths(scenario, graph, track, agent, int(valid[-1]))
+        for cand in paths or []:
+            pts = _extract_path_points(cand)
+            if pts is not None and pts.shape[0] >= 2:
+                return pts
+    except Exception:
+        return None
+    return None
+
+
+def _leader_reference(
     scenario: Scenario,
+    interp: kinematics.InterpolationResult,
     agent: int,
-    interval: Sequence[float] | Any,
-    config: BehaviorConfig = CONFIG,
-) -> bool:
-    """Whether a slowdown/stop is explained by a vehicle immediately ahead.
+    route: Any,
+    config: BehaviorConfig,
+) -> np.ndarray | None:
+    valid = np.flatnonzero(np.asarray(interp.valid[agent], dtype=bool))
+    parts: list[np.ndarray] = []
+    if valid.size:
+        pts = np.asarray(interp.xy[agent, valid], dtype=np.float64)
+        keep = np.ones(pts.shape[0], dtype=bool)
+        if pts.shape[0] > 1:
+            keep[1:] = np.linalg.norm(np.diff(pts, axis=0), axis=1) > 1e-6
+        parts.append(pts[keep])
+    ext = _extract_path_points(route)
+    if ext is None:
+        ext = _lane_path_extension(scenario, interp, agent)
+    if ext is not None:
+        if parts and np.linalg.norm(ext[0] - parts[-1][-1]) <= 1e-3:
+            ext = ext[1:]
+        if ext.shape[0]:
+            parts.append(ext)
+    if not parts:
+        return None
+    pts = np.vstack(parts)
+    return pts if pts.shape[0] >= 2 else None
 
-    A leader must share the subject's path/direction (lateral offset <= 2 m,
-    a positive longitudinal gap within 20 m or 3 s headway) during the
-    interval, and must itself be decelerating or slow/stopped around it.
 
-    The leader candidate set includes all vehicle tracks, **including the
-    conflict opponent itself** when that opponent is the vehicle ahead.  In
-    that case returning True means the slowdown is ordinary car-following
-    behind the conflict opponent, not evidence of yielding to a crossing
-    opponent; callers should use the conflict kind (e.g. exclude FOLLOWING)
-    or the opponent identity as appropriate.
-    """
-    start, end = _interval_bounds(interval)
-    interp = kinematics.interpolate(scenario, max_gap_s=config.max_gap_s)
+def _leader_matches(
+    scenario: Scenario,
+    interp: kinematics.InterpolationResult,
+    agent: int,
+    steps: Sequence[int],
+    config: BehaviorConfig,
+    route: Any = None,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """Per-other (matched, considered) boolean arrays over ``steps``."""
     agents = scenario.agents
     n = int(len(agents.ids))
-    if agent < 0 or agent >= n:
-        return False
-    valid = np.asarray(interp.valid[agent], dtype=bool)
-    steps = [
-        t
-        for t in np.flatnonzero(valid).tolist()
-        if start - 1e-9 <= t <= end + 1e-9
-    ]
-    if not steps:
-        nearest = int(np.clip(round(0.5 * (start + end)), 0, 90))
-        if valid[nearest]:
-            steps = [nearest]
-        else:
-            cand = np.flatnonzero(valid)
-            if cand.size == 0:
-                return False
-            steps = [int(cand[np.argmin(np.abs(cand - nearest))])]
-    any_valid = False
+    step_list = [int(t) for t in steps]
+    pos = {t: k for k, t in enumerate(step_list)}
+    considered_base = np.array(
+        [
+            bool(interp.valid[agent, t])
+            and _motion_direction(interp, agent, t, config) is not None
+            for t in step_list
+        ],
+        dtype=bool,
+    )
+    if not np.any(considered_base):
+        return {}, {}
+    ref = _leader_reference(scenario, interp, agent, route, config)
+    ref_s: dict[int, float] = {}
+    if ref is not None:
+        idx = [t for t in step_list if considered_base[pos[t]]]
+        if idx:
+            s_ref, _, _ = _project_polyline(
+                ref, np.asarray(interp.xy[agent, idx], dtype=np.float64)
+            )
+            ref_s = {t: float(s_ref[k]) for k, t in enumerate(idx)}
+    matched_map: dict[int, np.ndarray] = {}
+    considered_map: dict[int, np.ndarray] = {}
     for other in range(n):
         if other == agent:
             continue
@@ -711,10 +792,41 @@ def explained_by_leader(
             continue
         if not np.any(interp.valid[other]):
             continue
-        matched = 0
-        total = 0
-        for t in steps:
-            if not interp.valid[other, t]:
+        considered = np.array(
+            [considered_base[k] and bool(interp.valid[other, t]) for k, t in enumerate(step_list)],
+            dtype=bool,
+        )
+        if not np.any(considered):
+            continue
+        matched = np.zeros(len(step_list), dtype=bool)
+        if ref is not None:
+            o_idx = [k for k, ok in enumerate(considered) if ok and step_list[k] in ref_s]
+            if o_idx:
+                o_steps = [step_list[k] for k in o_idx]
+                o_xy = np.asarray(interp.xy[other, o_steps], dtype=np.float64)
+                o_s, o_d, o_seg = _project_polyline(ref, o_xy)
+                for j, k in enumerate(o_idx):
+                    t = step_list[k]
+                    gap = float(o_s[j] - ref_s[t])
+                    if gap <= config.leader_turn_min_ahead_m:
+                        continue
+                    if float(o_d[j]) > config.leader_turn_lateral_m:
+                        continue
+                    sp = float(np.linalg.norm(interp.vel[agent, t]))
+                    if gap > config.leader_max_gap_m and (
+                        sp <= 0.5 or gap / sp > config.leader_max_headway_s
+                    ):
+                        continue
+                    seg = ref[int(o_seg[j]) + 1] - ref[int(o_seg[j])]
+                    tangent = _unit(seg)
+                    dir_o = _motion_direction(interp, other, t, config)
+                    if tangent is not None and dir_o is not None:
+                        cross = float(tangent[0] * dir_o[1] - tangent[1] * dir_o[0])
+                        dot = float(tangent[0] * dir_o[0] + tangent[1] * dir_o[1])
+                        if abs(float(np.arctan2(cross, dot))) <= config.leader_turn_max_angle_rad:
+                            matched[k] = True
+        for k, t in enumerate(step_list):
+            if not considered[k] or matched[k]:
                 continue
             p_s = np.asarray(interp.xy[agent, t], dtype=np.float64)
             p_o = np.asarray(interp.xy[other, t], dtype=np.float64)
@@ -722,11 +834,9 @@ def explained_by_leader(
             dir_o = _motion_direction(interp, other, t, config)
             if dir_s is None or dir_o is None:
                 continue
-            total += 1
             cross = float(dir_s[0] * dir_o[1] - dir_s[1] * dir_o[0])
             dot = float(dir_s[0] * dir_o[0] + dir_s[1] * dir_o[1])
-            angle = abs(float(np.arctan2(cross, dot)))
-            if angle >= config.leader_same_direction_rad:
+            if abs(float(np.arctan2(cross, dot))) >= config.leader_same_direction_rad:
                 continue
             rel = p_o - p_s
             lon = float(rel[0] * dir_s[0] + rel[1] * dir_s[1])
@@ -737,18 +847,111 @@ def explained_by_leader(
             headway = lon / sp if sp > 0.5 else float("inf")
             if lon > config.leader_max_gap_m and headway > config.leader_max_headway_s:
                 continue
-            matched += 1
-        if total == 0 or matched < max(1, int(np.ceil(config.leader_min_match_fraction * total))):
+            matched[k] = True
+        if np.any(matched):
+            matched_map[other] = matched
+            considered_map[other] = considered
+    return matched_map, considered_map
+
+
+def _leader_slow_mask(
+    interp: kinematics.InterpolationResult,
+    other: int,
+    steps: Sequence[int],
+    config: BehaviorConfig,
+) -> np.ndarray:
+    slow = slow_intervals(interp, other, config)
+    decel = decel_intervals(interp, other, config)
+    margin = config.leader_interval_margin_steps
+    out = np.zeros(len(steps), dtype=bool)
+    for k, t in enumerate(steps):
+        tt = float(t)
+        if any(s <= tt + margin + 1e-9 and e >= tt - margin - 1e-9 for s, e, _ in slow) or any(
+            s <= tt + margin + 1e-9 and e >= tt - margin - 1e-9 for s, e, _ in decel
+        ):
+            out[k] = True
+    return out
+
+
+def leader_explained_mask(
+    scenario: Scenario,
+    agent: int,
+    steps: Sequence[int] | None = None,
+    config: BehaviorConfig = CONFIG,
+    *,
+    route: Any = None,
+) -> np.ndarray:
+    """Steps (0..90) explained by a vehicle immediately ahead.
+
+    Turning leaders can have heading differences above the straight threshold
+    and lateral offsets beyond 2 m from the tangent; both vehicles are
+    projected onto the subject's observed path (plus optional ``route``
+    extension) and compared by distance along that path.
+    """
+    interp = _interpolation(scenario, config)
+    step_list = [int(t) for t in (range(kinematics.N_STEPS) if steps is None else steps)]
+    out = np.zeros(kinematics.N_STEPS, dtype=bool)
+    if not step_list or agent < 0 or agent >= int(len(scenario.agents.ids)):
+        return out
+    matched_map, _ = _leader_matches(scenario, interp, agent, step_list, config, route)
+    for other, matched in matched_map.items():
+        hits = matched & _leader_slow_mask(interp, other, step_list, config)
+        if np.any(hits):
+            for k in np.flatnonzero(hits).tolist():
+                out[step_list[k]] = True
+    return out
+
+
+def explained_by_leader(
+    scenario: Scenario,
+    agent: int,
+    interval: Sequence[float] | Any,
+    config: BehaviorConfig = CONFIG,
+    *,
+    route: Any = None,
+) -> bool:
+    """Whether a slowdown/stop is explained by a vehicle immediately ahead.
+
+    A leader must be ahead in the same direction (straight criterion: lateral
+    <= 2 m, heading difference < 30 deg; or route-following criterion for
+    turning arcs) and itself be slow or decelerating around the interval.
+    The leader candidate set includes **all vehicle tracks, including the
+    conflict opponent itself** when it is the vehicle ahead.
+    """
+    start, end = _interval_bounds(interval)
+    interp = _interpolation(scenario, config)
+    agents = scenario.agents
+    n = int(len(agents.ids))
+    if agent < 0 or agent >= n:
+        return False
+    valid = np.asarray(interp.valid[agent], dtype=bool)
+    steps = [t for t in np.flatnonzero(valid).tolist() if start - 1e-9 <= t <= end + 1e-9]
+    if not steps:
+        nearest = int(np.clip(round(0.5 * (start + end)), 0, kinematics.N_STEPS - 1))
+        if not valid[nearest]:
+            cand = np.flatnonzero(valid)
+            if cand.size == 0:
+                return False
+            nearest = int(cand[np.argmin(np.abs(cand - nearest))])
+        steps = [nearest]
+    matched_map, considered_map = _leader_matches(
+        scenario, interp, agent, steps, config, route
+    )
+    margin = config.leader_interval_margin_steps
+    lo = start - margin
+    hi = end + margin
+    for other, matched in matched_map.items():
+        total = int(np.count_nonzero(considered_map.get(other, matched)))
+        if total == 0:
             continue
-        any_valid = True
-        margin = config.leader_interval_margin_steps
-        lo = start - margin
-        hi = end + margin
+        if int(np.count_nonzero(matched)) < max(
+            1, int(np.ceil(config.leader_min_match_fraction * total))
+        ):
+            continue
         leader_slow = slow_intervals(interp, other, config)
         leader_decel = decel_intervals(interp, other, config)
         if any(s <= hi + 1e-9 and e >= lo - 1e-9 for s, e, _ in leader_slow):
             return True
         if any(s <= hi + 1e-9 and e >= lo - 1e-9 for s, e, _ in leader_decel):
             return True
-    del any_valid
     return False

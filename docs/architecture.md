@@ -180,6 +180,64 @@ def required_decel(speed, distance, arrival_time) -> float
 def explained_by_leader(scenario, agent, interval, ...) -> bool  # 同一経路の前車による減速か
 ```
 
+### 相手ごとの証拠判定（`evidence.py`）
+
+```
+assess_opponent(ctx, subject, opponent, region, *,
+                subject_route=None, opponent_route=None,
+                context_opponents=(), config=EvidenceConfig())
+    -> OpponentAssessment
+summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
+```
+
+種別（A1、A3など）に依存せず、主体・相手・競合領域だけで判定する。
+`region` は `Conflict.region` の多角形配列（または `Polygon`）、`subject_route` /
+`opponent_route` はシーン座標系の経路点列（`CandidatePath` も可）。経路を渡した
+場合は車体幅で広げた経路の重なりを確認し、重ならなければ
+`eligibility_rejection = "no_path_overlap"` として競合にしない。経路が
+ない場合も観測軌跡の車体矩形（中心点ではない）で領域への進入・退出を測る。
+
+- `OpponentAssessment`
+  - `conflict_runs`: 仕様3.2が0.5秒以上続く区間 `(start, end)`（ステップ、両端含む）と `t_start`。
+  - `subject_interval` / `opponent_interval`: 車体矩形が領域内にある区間。
+    `start_basis` / `end_basis` は `"observed"`（観測・短い欠けの補間）または
+    `"inferred"`（経路延長）。`actual` は観測から領域に入ったかどうか。
+  - `passed_before_subject` / `pet`: 実際に観測された通過順と、先に出た側の退出から
+    後に出た側の進入までの秒数（負は0に丸める）。領域に入っていない相手を
+    `True` にしない。
+  - `evidence`: 成り立った `events.Evidence` の一覧、`rejected`: 候補ごとの棄却理由
+    （`red_signal`, `stop_sign`, `leader`, `other_opponent`, `launching`,
+    `opponent_already_cleared`, `outside_conflict`, `no_path_overlap`,
+    `opponent_held_by_signal`, `no_conflict`, `inferred_only`）。
+  - 主体・相手の低速/停止・減速区間、`t_decision_candidates`、`wait_time`、
+    `yield_evidence`、`required_decel`、`min_ttc`、`max_decel`（相手）、
+    `subject_max_decel`。
+- 証拠は3.2の成立区間（反応遅れとして `reaction_grace_s=1.0` 秒まで延長）と
+  重なるステップだけを数える。相手が領域を出た後の停止・低速は、猶予を超えたら
+  その相手の証拠にしない。
+- 発進中の低速は、平滑化した速度が1秒先にかけて上がり続けている区間を
+  `launching` として待ちに数えない。停止したまま（青なのに発進しない）、
+  加速をやめて待つ、相手が抜けてから動く、は待ちとして残る。
+- 赤信号（解除後 `signal_release_grace_s` を含む）、一時停止標識の通常の停止
+  （`stop_sign_normal_wait_s` まで）、同一経路の前車（`behavior.explained_by_leader`、
+  旋回中の前車は主体の経路・車線延長へ投影した前後距離で判定）、別の相手の
+  方がより近い/早い到着である減速・停止は、それぞれの理由で棄却する。
+  標識で通常より長く待った分、前車がいなくなった後の分は残る。
+- 相手（車両）が自分の赤信号で停止し、主体が領域を出るまで動かない場合は競合に
+  しない（`opponent_held_by_signal`）。信号は車両・自転車の車線記録だけを使い、
+  歩行者には車線信号を当てない。短いPETでも、相手の到着が赤信号・停止標識で
+  決まっていた場合や、双方の実際の通過がない場合は `short_pet` を棄却する。
+- `summarize` は証拠のある相手だけを `Opponent` に残し、`outcome`、時刻
+  （`t_start/t_decision/t_conflict/t_end`）、`min_pet`、`min_ttc`、
+  `subject_max_decel`、`required_decel`、`wait_time`、`rejected_gaps`、
+  `accepted_gap`、`num_opponents` を仕様どおりまとめる。`to_event_kwargs()` で
+  `events.Event` にそのまま渡せる。`accepted_gap` は主体の進入を挟む直前の
+  相手の退出から次の相手の進入までの秒数で、次の相手がいなければ `None`。
+- 仕様で決めきれなかった点: 相手の低速・停止を証拠にするかは出力項目に
+  `opponent_stopped` があるため採用した（歩行者・自転車は速度0.5 m/s未満）。
+  反応猶予、標識の通常待ち時間、発進の遅れ許容は初期値であり、第8章の評価で
+  調整する。
+
 ### T5: イベント・実行基盤
 
 - `events.Event` は仕様書 第7章の項目をすべて持つ。計算できない値は `None`。
