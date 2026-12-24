@@ -153,8 +153,9 @@ def test_assess_passes_other_candidates_and_builds_event_fields():
         ),
     )
     far_a, near_a = both.assessments
-    assert Evidence.SUBJECT_STOPPED not in far_a.evidence
-    assert far_a.rejected[Evidence.SUBJECT_STOPPED] is evidence.RejectionReason.OTHER_OPPONENT
+    # Waiting for several opponents is common: every applicable opponent keeps
+    # its evidence (the old most-urgent-only exclusion was removed).
+    assert Evidence.SUBJECT_STOPPED in far_a.evidence
     assert near_a.has_evidence
     event = build_event(ctx, both)
     assert [o.id for o in event.opponents] == [101, 102]
@@ -239,7 +240,7 @@ def test_event_identity_signal_censoring_region_and_d1():
     assert event_cut.right_censored is True
 
     # D1 tag from PET < 1 s (other D1 conditions are covered by evidence tests).
-    scn_d1 = _cross_scene(synth.constant_speed(5.0), synth.constant_speed(8.0), oy=-33.0)
+    scn_d1 = _cross_scene(synth.constant_speed(8.0), synth.constant_speed(8.0), oy=-22.0)
     ctx_d1 = _ctx(scn_d1)
     event_d1 = build_event(ctx_d1, assess(ctx_d1, _cross_encounter(scn_d1)))
     assert event_d1.min_pet is not None and event_d1.min_pet < 1.0
@@ -262,7 +263,7 @@ def test_waiting_until_end_is_unresolved():
 
 def test_evidence_near_misses_conditions_and_exclusions():
     # PET just above 3 s: relaxing short_pet_s by 0.3 s makes it evidence.
-    scn = _cross_scene(synth.constant_speed(8.0), synth.constant_speed(8.0), oy=-42.0)
+    scn = _cross_scene(synth.constant_speed(8.0), synth.constant_speed(8.0), oy=-40.0)
     ctx = _ctx(scn)
     assessed = assess(ctx, _cross_encounter(scn))
     assert not assessed.assessments[0].evidence
@@ -273,19 +274,11 @@ def test_evidence_near_misses_conditions_and_exclusions():
     assert misses[0].values["pet"] == pytest.approx(assessed.assessments[0].pet)
 
     # Far outside the relaxation width: not a near miss.
-    scn_far = _cross_scene(synth.constant_speed(8.0), synth.constant_speed(8.0), oy=-46.0)
+    scn_far = _cross_scene(synth.constant_speed(8.0), synth.constant_speed(8.0), oy=-42.0)
     ctx_far = _ctx(scn_far)
     assert evidence_near_misses(ctx_far, assess(ctx_far, _cross_encounter(scn_far))) == []
 
-    # Braking just under the 1.5 m/s^2 threshold.
-    plan = synth.SpeedPlan(10.0, [synth.Phase(1.0, -1.3)])
-    scn_decel = _cross_scene(plan, synth.constant_speed(8.0), oy=-46.0)
-    ctx_decel = _ctx(scn_decel)
-    misses_decel = evidence_near_misses(ctx_decel, assess(ctx_decel, _cross_encounter(scn_decel)))
-    assert [m.failed_conditions for m in misses_decel] == [["decel_mps2"]]
-    assert misses_decel[0].values["decel_mps2"] == pytest.approx(1.3, abs=0.01)
-
-    # Slow duration 0.8 s: relaxing slow_min_s to 0.8 s makes it evidence.
+    # Waiting 0.9 s just short of the one-second wait bar.
     valid = np.zeros(91, dtype=bool)
     valid[:9] = True
     scn_slow = _cross_scene(
@@ -294,18 +287,10 @@ def test_evidence_near_misses_conditions_and_exclusions():
     ctx_slow = _ctx(scn_slow)
     misses_slow = evidence_near_misses(ctx_slow, assess(ctx_slow, _cross_encounter(scn_slow)))
     assert [m.failed_conditions for m in misses_slow] == [["slow_min_s"]]
-    assert misses_slow[0].values["slow_duration_s"] == pytest.approx(0.8)
-
-    # Needs two thresholds relaxed (speed 2.1 and duration 0.8 s): excluded.
-    two_plan = synth.SpeedPlan(2.1, [synth.Phase(0.8, 0.0), synth.Phase(0.3, 20.0)])
-    scn_two = _cross_scene(two_plan, synth.constant_speed(8.0), oy=-50.0)
-    ctx_two = _ctx(scn_two)
-    two_assessed = assess(ctx_two, _cross_encounter(scn_two))
-    assert not two_assessed.assessments[0].evidence
-    assert evidence_near_misses(ctx_two, two_assessed) == []
+    assert misses_slow[0].values["wait_for_opponent_s"] == pytest.approx(0.9)
 
     # Paths that do not overlap are never near misses.
-    scn_path = _cross_scene(synth.constant_speed(8.0), synth.constant_speed(8.0), oy=-42.0)
+    scn_path = _cross_scene(synth.constant_speed(8.0), synth.constant_speed(8.0), oy=-40.0)
     ctx_path = _ctx(scn_path)
     mismatch_route = np.array([[0.0, 3.5], [55.0, 3.5]], dtype=np.float64)
     path_assessed = assess(ctx_path, _cross_encounter(scn_path, opponent_route=mismatch_route))
@@ -319,14 +304,18 @@ def test_evidence_near_misses_conditions_and_exclusions():
     b = synth.SceneBuilder(synth.build_cross_intersection_map(with_stop_signs=False))
     b.add_agent(synth.route(0, "left"), synth.stop_then_go(6.0, 2.0, 4.0, 2.0, 6.0), 16.0)
     b.add_agent(synth.route(2, "straight"), synth.constant_speed(8.0), 0.0)
-    b.set_signal(synth.cross_lane_ids(0)["incoming"], np.full(91, 4, dtype=np.int8))
+    # The light turns green when the vehicle sets off after four seconds.
+    launch = int(np.flatnonzero(np.linalg.norm(b.build().agents.vel[0], axis=1) < 0.05)[-1])
+    states = np.full(91, 4, dtype=np.int8)
+    states[launch:] = 6
+    b.set_signal(synth.cross_lane_ids(0)["incoming"], states)
     scn_red = b.build()
     ctx_red = _ctx(scn_red)
     red_assessed = assess(ctx_red, _left_encounter(scn_red))
     assert not red_assessed.assessments[0].evidence
     assert (
         red_assessed.assessments[0].rejected[Evidence.SUBJECT_STOPPED]
-        is evidence.RejectionReason.RED_SIGNAL
+        is evidence.RejectionReason.SIGNAL
     )
     assert evidence_near_misses(ctx_red, red_assessed) == []
 
@@ -376,16 +365,11 @@ def test_bystander_pedestrian_only_explains_stop_for_oncoming_car():
     with_bystander = assess(
         ctx, _left_encounter(scn, candidates=(oncoming,), bystanders=(pedestrian,))
     )
-    assert not with_bystander.assessments[0].evidence
-    assert (
-        with_bystander.assessments[0].rejected[Evidence.SUBJECT_STOPPED]
-        is evidence.RejectionReason.OTHER_OPPONENT
-    )
-    assert not with_bystander.has_evidence
-    assert build_event(ctx, with_bystander).opponents == []
-    assert evidence_near_misses(ctx, with_bystander) == []
-
-    # Without the pedestrian the same stop is evidence for the oncoming car.
+    # Another waiting agent does not remove evidence for this opponent when
+    # launching would still conflict with it.
+    assert Evidence.SUBJECT_STOPPED in with_bystander.assessments[0].evidence
+    assert with_bystander.has_evidence
+    assert [o.id for o in build_event(ctx, with_bystander).opponents] == [101]
     alone = assess(ctx, _left_encounter(scn, candidates=(oncoming,)))
     assert Evidence.SUBJECT_STOPPED in alone.assessments[0].evidence
 
@@ -406,9 +390,7 @@ def test_bystander_pedestrian_gone_evidence_for_oncoming_car_remains():
     assessed = assess(ctx, _left_encounter(scn, candidates=(oncoming,), bystanders=(pedestrian,)))
     assessment = assessed.assessments[0]
     assert Evidence.SUBJECT_STOPPED in assessment.evidence
-    assert (
-        assessment.rejected.get(Evidence.SUBJECT_DECEL) is evidence.RejectionReason.OTHER_OPPONENT
-    )
+    assert Evidence.SUBJECT_DECEL not in assessment.evidence
     event = build_event(ctx, assessed)
     assert [o.id for o in event.opponents] == [101]
     assert event.num_opponents == 1
@@ -416,3 +398,14 @@ def test_bystander_pedestrian_gone_evidence_for_oncoming_car_remains():
     assert event.rejected_gaps == without_bystander.rejected_gaps
     misses = evidence_near_misses(ctx, assessed)
     assert all(m.opponent_id != 102 for m in misses)
+
+
+def test_red_does_not_explain_a_stop_that_ends_while_still_red():
+    # Turning on red: free to go after a normal stop, so the rest was for the car.
+    b = synth.SceneBuilder(synth.build_cross_intersection_map(with_stop_signs=False))
+    b.add_agent(synth.route(0, "left"), synth.stop_then_go(6.0, 2.0, 4.0, 2.0, 6.0), 16.0)
+    b.add_agent(synth.route(2, "straight"), synth.constant_speed(8.0), 0.0)
+    b.set_signal(synth.cross_lane_ids(0)["incoming"], np.full(91, 4, dtype=np.int8))
+    scn = b.build()
+    assessed = assess(_ctx(scn), _left_encounter(scn))
+    assert Evidence.SUBJECT_STOPPED in assessed.assessments[0].evidence

@@ -230,21 +230,23 @@ def explained_by_leader(scenario, agent, interval, ...) -> bool  # 同一経路�
 
 | モジュール | 答える問い |
 |---|---|
-| `types.py` | 型、閾値、棄却理由 |
-| `passage.py` | いつ領域に入り、いつ出たか。通過順とPET、中断 |
-| `motion.py` | 1台がどう動き、相手以外の何で説明できるか（赤信号、停止標識、発進の途中、前車）。シーン・車両・経路ごとに1回だけ計算して使い回す |
-| `timing.py` | 2者がいつ領域を使い、3.2がいつ成り立ち、どの順で通ったか |
-| `causes.py` | 相手より急を要する別の相手で説明できる時刻はいつか（`other_opponent_mask`） |
-| `rules.py` | 仕様書3.3の証拠1つにつき1つの関数（`slowed_or_stopped`、`braked`、`short_pet`、`aborted`）。主体と相手の停止・減速は同じ関数を引数違いで使う |
-| `difficulty.py` | 必要減速度、最小TTC、最大減速度 |
-| `assess.py` | `agent_motion`、`pair_timing`、`causes`、`rules` を順に呼び、`OpponentAssessment` にまとめる。判定の規則を持たない |
+| `types.py` | 型、閾値と根拠、棄却理由、`Finding` / `IntervalDetail` |
+| `passage.py` | いつ領域に入り、いつ出たか。実際の通過順、同じ場所のPET、中断。予測は `predicted` と記録する |
+| `motion.py` | `speed_phases` の区間だけで1台の動きを作り、相手以外の説明（記録された赤/黄信号で停止線の手前、進入レーンに対応する停止標識、前車、曲がり、歩行者信号/集団発進）を狭く取る。`free_motion` の参照軌道もここで取得し、シーン・車両・経路ごとに `ctx.memo` で使い回す |
+| `timing.py` | 2者がいつ領域を使い、3.2がいつ成り立ち、どの順で通ったか。`ArrivalModel` で任意の時刻からの発進時到着余裕 `e(t)` と利用区間を返す。相手の退出は観測を優先し、無ければ予測（`exit_basis` に記録） |
+| `rules.py` | 仕様書3.3の証拠ごとの関数（`waited`、`braked`、`short_pet`、`aborted`）。主体と相手は同じ関数を引数違いで使う。待ちは停止・徐行・発進の遅れを `Finding.kind` で区別する |
+| `difficulty.py` | 必要減速度、最小TTC、最大減速度（`speed_phases` の加速度） |
+| `assess.py` | `agent_motion`、`pair_timing`、相手ごとの前車マスク、`rules` を順に呼び、`OpponentAssessment` にまとめる。判定の規則を持たない |
 | `summary.py` | 証拠のある相手だけを残してイベントの値にまとめる |
 
 `assess_opponent` の流れは、主体・相手の `agent_motion` をそれぞれ取得し、領域に対する
-`pair_timing` を作り、`causes.other_opponent_mask` を渡して `rules` の各関数を呼び、
-`Finding` を `OpponentAssessment` に記録して証拠・棄却・難しさの値を組み立てる。
-`rules.Finding.value` は各規則が実際に検査した値（停止・低速の継続時間、減速度、PET）を持ち、
-`encounter.evidence_near_misses` は同じ値を再計算せずに使う。
+`pair_timing` を作り、前車マスクを組んで `rules` の各関数を呼び、`Finding` を
+`OpponentAssessment` に記録して証拠・棄却・難しさの値を組み立てる。別の相手を待って
+いたことを理由に証拠を落とすことはしない（`other_opponent_mask` は削除）。前車が組の
+相手自身のときは、同じ車線の追従だけを前車の説明とし、合流・交差での調整は残す。
+`rules.Finding.value` は各規則が実際に検査した値（待ち時間、速度低下、PET）を持ち、
+`encounter.evidence_near_misses` は同じ値を使う。各 `Finding.details`（`IntervalDetail`）は
+使った区間、`e_before` / `e_after`、退出の根拠、相手以外の説明の有無、種別を持つ。
 
 ```
 assess_opponent(ctx, subject, opponent, region, *,
@@ -255,8 +257,6 @@ summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
 ```
 
 種別（A1、A3など）に依存せず、主体・相手・競合領域だけで判定する。
-`context_opponents` には `OpponentAssessment`、`Conflict`、相手の添字のほか、
-`agent`・`region`・`route` を持つ候補（`encounter.OpponentCandidate` など）も渡せる。
 `region` は `Conflict.region` の多角形配列（または `Polygon`）、`subject_route` /
 `opponent_route` はシーン座標系の経路点列（`CandidatePath` も可）。経路を渡した
 場合は車体幅で広げた経路の重なりを確認し、重ならなければ
@@ -267,46 +267,59 @@ summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
   - `conflict_runs`: 仕様3.2が0.5秒以上続く区間 `(start, end)`（ステップ、両端含む）と `t_start`。
   - `subject_interval` / `opponent_interval`: 車体矩形が領域内にある区間。
     `start_basis` / `end_basis` は `"observed"`（観測・短い欠けの補間）または
-    `"inferred"`（経路延長）。`actual` は観測から領域に入ったかどうか。
-  - `passed_before_subject` / `pet`: 実際に観測された通過順と、先に出た側の退出から
-    後に出た側の進入までの秒数（負は0に丸める）。領域に入っていない相手を
-    `True` にしない。
-  - `evidence`: 成り立った `events.Evidence` の一覧、`rejected`: 候補ごとの棄却理由
-    （`red_signal`, `stop_sign`, `leader`, `other_opponent`, `launching`,
+    `"predicted"`（経路延長）。
+  - `passed_before_subject` / `pet`: 実際に観測された通過順と、領域内の同じ場所で
+    実際に観測された通過時刻差（同じ場所のサンプル上の最小値）。双方が実際に
+    領域を通っていなければ `pet` は `None`。
+  - `evidence`: 成り立った `events.Evidence` の一覧。発進の遅れ・徐行での待ちは
+    `subject_stopped` / `opponent_stopped` に含め、`findings` の `kind` で区別する。
+    `rejected`: 候補ごとの棄却理由（`signal`, `stop_sign`, `leader`, `curve`,
+    `launching`, `pedestrian_signal`, `too_small_decel`, `already_after`,
+    `still_first`, `not_near`, `wait_too_short`, `wait_after_other_cleared`,
     `opponent_already_cleared`, `outside_conflict`, `no_path_overlap`,
-    `opponent_held_by_signal`, `no_conflict`, `inferred_only`）。
-  - 主体・相手の低速/停止・減速区間、`t_decision_candidates`、`wait_time`、
-    `yield_evidence`、`required_decel`、`min_ttc`、`max_decel`（相手）、
-    `subject_max_decel`、`findings`（規則ごとの `Finding`）。
-  - `subject_max_decel` / `max_decel` は3.2の成立中と直後の反応猶予の区間だけの値。
-    D1の減速度条件は別に保持する証拠として採用された減速の最大値だけを使う。
-  - `left_censored` / `right_censored` は仕様書6章のとおり、証拠のある相手との
-    競合の始まり・領域からの退出が見えているかで決める。
+    `opponent_held_by_signal`, `no_conflict`, `inferred_only`, `pet_not_short`）。
+  - 主体・相手の低下区間、`t_decision_candidates`、`wait_time`、`yield_evidence`、
+    `required_decel`、`min_ttc`、`max_decel`（相手）、`subject_max_decel`、`exit_basis`、
+    `findings`（証拠ごとの `Finding`）。
+  - `subject_max_decel` / `max_decel` は3.2の成立中と直後の反応猶予の区間だけの値
+    （`speed_phases` の加速度）。D1の減速度条件は証拠として採用された減速の最大値だけを使う。
+  - 左・右の打ち切りは仕様書6章のとおり、証拠のある相手との競合の始まり・
+    領域からの退出が見えているかで決める。
+- 動きの証拠は `speed_phases` の区間ごとに見て続く減速をまとめない。減速は
+  速度低下が仕様の種別しきい値（車両 1.5 m/s 以上または元の速さの3割以上・0.5 m/s 以上、
+  自転車 1.0 m/s 以上かつ25%以上、歩行者は停止または半分以下）を満たし、
+  `e(t)` が「ぶつかる・自分が先」以下から「相手の後」へ動いたときだけ採る。
+  曲がりのための減速は `free_motion` の速さまでを説明とし、それを下回る分だけを見る。
+  待ちは停止・徐行が1秒以上続き、`free_motion` より明らかに遅く（平均・最大とも
+  0.5 m/s を超える差）、その時刻に発進したら1秒以上相手と重なる・3秒未満で近づく
+  ときに採る。急な発進の途中は待ちに数えず、遅い発進は `launching` と区別する。
 - 証拠は3.2の成立区間（反応遅れとして `reaction_grace_s=1.0` 秒まで延長）と
   重なるステップだけを数える。相手が領域を出た後の停止・低速は、猶予を超えたら
   その相手の証拠にしない。
-- 発進中の低速は、平滑化した速度が1秒先にかけて上がり続けている区間を
-  `launching` として待ちに数えない。停止したまま（青なのに発進しない）、
-  加速をやめて待つ、相手が抜けてから動く、は待ちとして残る。
-- 赤信号（解除後 `signal_release_grace_s` を含む）、一時停止標識の通常の停止
-  （`stop_sign_normal_wait_s` まで）、同一経路の前車（`behavior.explained_by_leader`、
-  旋回中の前車は主体の経路・車線延長へ投影した前後距離で判定）、別の相手の
-  方がより近い/早い到着である減速・停止は、それぞれの理由で棄却する。
-  標識で通常より長く待った分、前車がいなくなった後の分は残る。
-- 相手（車両）が自分の赤信号で停止し、主体が領域を出るまで動かない場合は競合に
-  しない（`opponent_held_by_signal`）。信号は車両・自転車の車線記録だけを使い、
-  歩行者には車線信号を当てない。短いPETでも、相手の到着が赤信号・停止標識で
-  決まっていた場合や、双方の実際の通過がない場合は `short_pet` を棄却する。
+- 赤/黄信号は記録された状態だけを使い、対応する停止線の手前（解除後
+  `signal_release_grace_s` を含む）でのみ説明とする。補正（imputed）信号だけでは
+  外さない。停止線を越えた後や交差点の中の停止は信号で説明しない。一時停止標識は
+  その時点の進入レーンに対応する標識だけを使い、通常の停止
+  （`stop_sign_normal_wait_s` まで）とその手前の減速だけを説明とする。前車は
+  追従している間だけ説明とし、前車がいなくなった後の分・標識で通常より長く
+  待った分は残る。
+- 相手（車両・自転車）が自分の記録された赤信号で停止線の手前で止まり、主体が
+  領域を出るまで動かない場合は競合にしない（`opponent_held_by_signal`）。信号は
+  歩行者に当てない。短いPETでも、双方の実際の通過がない場合、相手の到着が
+  信号・停止標識で決まっていた場合は `short_pet` を棄却する。
+- 歩行者の待ちは `crosswalk_signals.walk_series` が `HELD` の間は
+  `pedestrian_signal` とし、信号が不明な場合は同じ横断歩道の他の歩行者や
+  横断歩道に沿う車列が `pedestrian_sync_s` 以内に同時に動き出したら信号待ちと
+  みなす。歩行者の先の経路・信号は車線信号と混同しない。
 - `summarize` は証拠のある相手だけを `Opponent` に残し、`outcome`、時刻
   （`t_start/t_decision/t_conflict/t_end`）、`min_pet`、`min_ttc`、
   `subject_max_decel`、`required_decel`、`wait_time`、`rejected_gaps`、
   `accepted_gap`、`num_opponents` を仕様どおりまとめる。`to_event_kwargs()` で
   `events.Event` にそのまま渡せる。`accepted_gap` は主体の進入を挟む直前の
   相手の退出から次の相手の進入までの秒数で、次の相手がいなければ `None`。
-- 仕様で決めきれなかった点: 相手の低速・停止を証拠にするかは出力項目に
-  `opponent_stopped` があるため採用した（歩行者・自転車は速度0.5 m/s未満）。
-  反応猶予、標識の通常待ち時間、発進の遅れ許容は初期値であり、第8章の評価で
-  調整する。
+- 仕様で決めきれなかった点: 反応猶予、標識の通常待ち時間、歩行者の同時発進の
+  時間差は初期値であり、第8章の評価で調整する。歩行者の自由歩行速度は
+  `free_motion` に歩行者用の値がないため `speed_phases` の75%点から決める。
 
 ### T5: イベント・実行基盤
 

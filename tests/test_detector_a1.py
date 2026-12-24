@@ -233,10 +233,9 @@ def test_pedestrian_bystander_explains_stop_meant_for_oncoming_car():
             )
         return b.build(sdc_index=0, ttp_indices=[0])
 
-    # Without the pedestrian the stop is evidence for the oncoming car.
-    without = a1.detect(_ctx(build(False)))
-    assert len(without) == 1 and Evidence.SUBJECT_STOPPED in without[0].opponents[0].evidence
-    # With the crossing pedestrian the same stop is explained by the bystander.
+    # The oncoming car is far beyond the near-gap horizon, so stopping for the
+    # pedestrian does not count as waiting for it either (spec 3.3 condition 3).
+    assert a1.detect(_ctx(build(False))) == []
     assert a1.detect(_ctx(build(True))) == []
 
 
@@ -321,7 +320,7 @@ def test_evidence_near_miss_for_pet_just_above_threshold():
     assert len(misses) == 1
     assert misses[0].failed_conditions == ["short_pet_s"]
     assert misses[0].opponent_id == 200
-    assert misses[0].values["pet"] == pytest.approx(3.1, abs=0.1)
+    assert misses[0].values["pet"] == pytest.approx(3.2, abs=0.1)
 
 
 def test_detect_and_near_misses_are_cached_and_stable():
