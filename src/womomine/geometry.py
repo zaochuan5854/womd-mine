@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 import shapely
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Polygon
 
 from womomine import kinematics
 from womomine.types import Agents, AgentType
@@ -39,7 +39,7 @@ def true_runs(mask: Any) -> list[tuple[int, int]]:
 
 def agent_size(agents: Agents, agent: int) -> tuple[float, float]:
     """Recorded (length, width), falling back to a per-type default."""
-    default = DEFAULT_SIZES[int(agents.types[agent])]
+    default = DEFAULT_SIZES.get(int(agents.types[agent]), (4.5, 1.9))
     length, width = (float(v) for v in agents.size[agent])
     return (
         length if np.isfinite(length) and length > 0 else default[0],
@@ -51,6 +51,115 @@ def box_polygon(xy: Any, heading: float, length: float, width: float) -> Polygon
     """Oriented body rectangle at one pose."""
     centre = np.asarray(xy, dtype=np.float64)
     return Polygon(kinematics.oriented_box_vertices(centre, float(heading), length, width))
+
+
+def box_corners(
+    centers: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    half_l: float,
+    half_w: float,
+) -> np.ndarray:
+    """Corners of boxes from centres and forward/left unit axes.
+
+    Same arithmetic as kinematics.oriented_box_vertices, kept in the batch form
+    used by the conflict box cache so both paths share one implementation.
+    """
+    ul = u * half_l
+    vl = v * half_w
+    return np.stack(
+        [centers + ul + vl, centers - ul + vl, centers - ul - vl, centers + ul - vl],
+        axis=1,
+    )
+
+
+def box_at_pose(
+    center: Any,
+    heading: float,
+    half_l: float,
+    half_w: float,
+) -> Polygon:
+    """Oriented body rectangle from centre, heading and half dimensions."""
+    u = np.array([np.cos(heading), np.sin(heading)], dtype=np.float64)
+    v = np.array([-np.sin(heading), np.cos(heading)], dtype=np.float64)
+    corners = box_corners(
+        np.asarray(center, dtype=np.float64).reshape(1, 2),
+        u.reshape(1, 2),
+        v.reshape(1, 2),
+        half_l,
+        half_w,
+    )[0]
+    return Polygon(corners)
+
+
+def extend_path_ends(points: np.ndarray, half_l: float) -> np.ndarray | None:
+    """Extend a polyline by ``half_l`` along its first and last segments.
+
+    The extension puts the body's front/rear at the endpoints when the path
+    is swept with a flat cap.
+    """
+    if points.shape[0] < 2:
+        return None
+    seg = np.diff(points, axis=0)
+    lens = np.linalg.norm(seg, axis=1)
+    keep = lens > 1e-9
+    if not np.any(keep):
+        return None
+    first_k = int(np.flatnonzero(keep)[0])
+    last_k = int(np.flatnonzero(keep)[-1])
+    u0 = seg[first_k] / lens[first_k]
+    u1 = seg[last_k] / lens[last_k]
+    out = points.copy()
+    out[0] = points[0] - u0 * half_l
+    out[-1] = points[-1] + u1 * half_l
+    return out
+
+
+def swept_path(
+    points: Any,
+    half_l: float,
+    half_w: float,
+    quad_segs: int = 4,
+) -> Polygon | None:
+    """Body-width corridor swept along a polyline (flat ends, round joins).
+
+    The path endpoints are extended by ``half_l`` first, so the corridor
+    encloses the full body rectangle at every path position.
+    """
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    extended = extend_path_ends(pts, half_l)
+    if extended is None:
+        return None
+    line = LineString(extended)
+    if line.is_empty:
+        return None
+    geom = line.buffer(
+        half_w,
+        cap_style="flat",
+        join_style="round",
+        quad_segs=quad_segs,
+    )
+    return largest_polygon(geom)
+
+
+def swept_path_bounds(
+    points: Any,
+    half_l: float,
+    half_w: float,
+    margin: float = 1e-3,
+) -> tuple[float, float, float, float] | None:
+    """Axis-aligned bounds of :func:`swept_path` (without constructing it)."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    extended = extend_path_ends(pts, half_l)
+    if extended is None:
+        return None
+    pad = half_w + margin
+    return (
+        float(np.min(extended[:, 0]) - pad),
+        float(np.min(extended[:, 1]) - pad),
+        float(np.max(extended[:, 0]) + pad),
+        float(np.max(extended[:, 1]) + pad),
+    )
 
 
 def largest_polygon(geom: Any) -> Polygon | None:
