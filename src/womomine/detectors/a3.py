@@ -106,16 +106,6 @@ def _polygon(region: np.ndarray) -> Polygon:
     return largest if largest is not None else poly
 
 
-def _cached_routes(
-    ctx: ScenarioContext,
-    agent: int,
-    cache: dict[int, list[regions.AgentRoute]],
-) -> list[regions.AgentRoute]:
-    if agent not in cache:
-        cache[agent] = regions.agent_routes(ctx, agent)
-    return cache[agent]
-
-
 def _lines_could_overlap(
     ctx: ScenarioContext,
     subject: int,
@@ -280,9 +270,8 @@ def _route_near_region(
     ctx: ScenarioContext,
     opponent: int,
     region: Polygon,
-    route_cache: dict[int, list[regions.AgentRoute]],
 ) -> np.ndarray | None:
-    routes = _cached_routes(ctx, opponent, route_cache)
+    routes = regions.agent_routes(ctx, opponent)
     if not routes:
         return None
     best: tuple[float, int] | None = None
@@ -396,7 +385,6 @@ def _crosswalk_places(
     subject: int,
     turn: Turn,
     cfg: A3Config,
-    route_cache: dict[int, list[regions.AgentRoute]],
 ) -> tuple[list[_Place], set[int]]:
     scenario = ctx.scenario
     agents = scenario.agents
@@ -431,7 +419,7 @@ def _crosswalk_places(
                     crosswalk_poly = _polygon(coords)
             if not _targets_region(obs, poly, tangent, cfg, approach_anchor=crosswalk_poly):
                 continue
-            route = _route_near_region(ctx, opponent, poly, route_cache)
+            route = _route_near_region(ctx, opponent, poly)
             candidates.append(
                 OpponentCandidate(
                     agent=opponent,
@@ -481,7 +469,6 @@ def _roadway_places(
     turn: Turn,
     excluded: set[int],
     cfg: A3Config,
-    route_cache: dict[int, list[regions.AgentRoute]],
 ) -> list[_Place]:
     scenario = ctx.scenario
     agents = scenario.agents
@@ -500,7 +487,7 @@ def _roadway_places(
             continue
         if not right_hook and not _is_moving(obs, cfg):
             continue
-        routes = _cached_routes(ctx, opponent, route_cache)
+        routes = regions.agent_routes(ctx, opponent)
         if not routes:
             continue
         chosen: tuple[np.ndarray, Polygon] | None = None
@@ -560,7 +547,6 @@ def _bystanders(
     turn: Turn,
     excluded: set[int],
     cfg: A3Config,
-    route_cache: dict[int, list[regions.AgentRoute]],
 ) -> tuple[OpponentCandidate, ...]:
     scenario = ctx.scenario
     agents = scenario.agents
@@ -570,7 +556,7 @@ def _bystanders(
     for other in range(len(agents.ids)):
         if other == subject or other in excluded:
             continue
-        routes = _cached_routes(ctx, other, route_cache)
+        routes = regions.agent_routes(ctx, other)
         if not routes:
             continue
         best: tuple[float, np.ndarray, np.ndarray] | None = None
@@ -620,50 +606,41 @@ def _turn_places(
     subject: int,
     turn: Turn,
     cfg: A3Config,
-    route_cache: dict[int, list[regions.AgentRoute]],
 ) -> list[_Place]:
-    crosswalk_places, crosswalk_agents = _crosswalk_places(ctx, subject, turn, cfg, route_cache)
-    roadway_places = _roadway_places(ctx, subject, turn, crosswalk_agents, cfg, route_cache)
+    crosswalk_places, crosswalk_agents = _crosswalk_places(ctx, subject, turn, cfg)
+    roadway_places = _roadway_places(ctx, subject, turn, crosswalk_agents, cfg)
     return crosswalk_places + roadway_places
 
 
-def _subject_turns(
-    ctx: ScenarioContext,
-    turns_cache: dict[int, list[Turn]] | None = None,
-) -> dict[int, list[Turn]]:
-    if turns_cache is None:
-        turns_cache = {}
-    scenario = ctx.scenario
-    agents = scenario.agents
-    for subject in ctx.subject_indices():
-        if subject in turns_cache:
-            continue
-        if int(agents.types[subject]) != int(AgentType.VEHICLE):
-            turns_cache[subject] = []
-        else:
-            turns_cache[subject] = find_turns(ctx, subject)
-    return turns_cache
+def _subject_turns(ctx: ScenarioContext) -> dict[int, list[Turn]]:
+    agents = ctx.scenario.agents
+    return {
+        subject: (
+            find_turns(ctx, subject)
+            if int(agents.types[subject]) == int(AgentType.VEHICLE)
+            else []
+        )
+        for subject in ctx.subject_indices()
+    }
 
 
 def _encounters_with_turns(
     ctx: ScenarioContext,
     cfg: A3Config,
-    turns_cache: dict[int, list[Turn]],
-    route_cache: dict[int, list[regions.AgentRoute]],
 ) -> list[tuple[Encounter, Turn]]:
     scenario = ctx.scenario
     agents = scenario.agents
     result: list[tuple[Encounter, Turn]] = []
-    for subject, turns in _subject_turns(ctx, turns_cache).items():
+    for subject, turns in _subject_turns(ctx).items():
         if int(agents.types[subject]) != int(AgentType.VEHICLE):
             continue
         for turn in turns:
             if turn.doubts:
                 continue
-            places = _turn_places(ctx, subject, turn, cfg, route_cache)
+            places = _turn_places(ctx, subject, turn, cfg)
             if not _has_candidates(places):
                 continue
-            all_bystanders = _bystanders(ctx, subject, turn, {subject}, cfg, route_cache)
+            all_bystanders = _bystanders(ctx, subject, turn, {subject}, cfg)
             for place in places:
                 candidates = tuple(sorted(place.candidates, key=lambda c: c.agent))
                 if not candidates:
@@ -686,9 +663,7 @@ def encounters(
     ctx: ScenarioContext, cfg: A3Config = DEFAULT_CONFIG
 ) -> list[tuple[Encounter, Turn]]:
     """Encounters for every clear left/right turn of a subject vehicle."""
-    turns_cache: dict[int, list[Turn]] = {}
-    route_cache: dict[int, list[regions.AgentRoute]] = {}
-    return _encounters_with_turns(ctx, cfg, turns_cache, route_cache)
+    return _encounters_with_turns(ctx, cfg)
 
 
 def _dedupe_near_misses(items: list[NearMiss]) -> list[NearMiss]:
@@ -715,20 +690,18 @@ def _dedupe_near_misses(items: list[NearMiss]) -> list[NearMiss]:
 def _condition_near_misses(
     ctx: ScenarioContext,
     cfg: A3Config,
-    turns_cache: dict[int, list[Turn]],
-    route_cache: dict[int, list[regions.AgentRoute]],
 ) -> list[NearMiss]:
     """Turn doubts (17-degree boundary / unknown intent) with real opponents."""
     scenario = ctx.scenario
     agents = scenario.agents
     out: list[NearMiss] = []
-    for subject, turns in _subject_turns(ctx, turns_cache).items():
+    for subject, turns in _subject_turns(ctx).items():
         if int(agents.types[subject]) != int(AgentType.VEHICLE):
             continue
         for turn in turns:
             if not turn.doubts:
                 continue
-            places = _turn_places(ctx, subject, turn, cfg, route_cache)
+            places = _turn_places(ctx, subject, turn, cfg)
             condition = turn.doubts[0] if len(turn.doubts) == 1 else "+".join(turn.doubts)
             values: dict[str, float | int | None] = {
                 "observed_length_m": float(turn.observed_length),
@@ -758,14 +731,18 @@ def _condition_near_misses(
 def _run(
     ctx: ScenarioContext, cfg: A3Config = DEFAULT_CONFIG
 ) -> tuple[list[Event], list[NearMiss]]:
-    cache = getattr(ctx, "_a3_result", None)
-    if cache is not None and cache[0] is ctx.scenario:
-        return list(cache[1]), list(cache[2])
+    events, near_misses = ctx.memo(
+        ("detectors.a3.analysis", cfg), lambda: _compute_run(ctx, cfg)
+    )
+    return list(events), list(near_misses)
+
+
+def _compute_run(
+    ctx: ScenarioContext, cfg: A3Config
+) -> tuple[list[Event], list[NearMiss]]:
     events: list[Event] = []
     near_misses: list[NearMiss] = []
-    turns_cache: dict[int, list[Turn]] = {}
-    route_cache: dict[int, list[regions.AgentRoute]] = {}
-    for encounter, turn in _encounters_with_turns(ctx, cfg, turns_cache, route_cache):
+    for encounter, turn in _encounters_with_turns(ctx, cfg):
         assessed = assess(ctx, encounter)
         if assessed.has_evidence:
             summary = assessed.summary
@@ -778,10 +755,9 @@ def _run(
             events.append(build_event(ctx, assessed, signal))
         else:
             near_misses.extend(evidence_near_misses(ctx, assessed))
-    near_misses.extend(_condition_near_misses(ctx, cfg, turns_cache, route_cache))
+    near_misses.extend(_condition_near_misses(ctx, cfg))
     near_misses = _dedupe_near_misses(near_misses)
-    ctx._a3_result = (ctx.scenario, events, near_misses)
-    return list(events), list(near_misses)
+    return events, near_misses
 
 
 def detect(ctx: ScenarioContext) -> list[Event]:

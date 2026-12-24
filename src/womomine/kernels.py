@@ -721,3 +721,213 @@ def longitudinal_acceleration(vel, mask, out, window_s, dt):
                 after[i] = sp[i, lo2] * ow + sp[i, hi2] * w
         for i in range(n):
             out[i, t] = (after[i] - before[i]) / inv_w
+
+
+# ---------------------------------------------------------------------------
+# Lane assignment (HMM Viterbi)
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def viterbi_runs(emit, trans, run_starts, run_ends, off_index, floor, out_states):
+    """Decode contiguous valid runs of a lane HMM.
+
+    ``emit`` is (S, T) log-emission, ``trans`` is (S, S) log-transition
+    ``[from, to]``, and ``run_starts`` / ``run_ends`` index columns of
+    ``emit`` (end exclusive).  ``out_states`` (T,) receives the chosen state
+    index per column, or -1 for the off-lane state.  States whose emission is
+    not above ``floor`` are pruned, matching the reference Python loop.
+    """
+    n_states, n_valid = emit.shape
+    for i in range(n_valid):
+        out_states[i] = -1
+    for rr in range(run_starts.shape[0]):
+        r0 = run_starts[rr]
+        r1 = run_ends[rr]
+        run_len = r1 - r0
+        if run_len <= 0:
+            continue
+        states = np.empty((run_len, n_states), dtype=np.int64)
+        counts = np.empty(run_len, dtype=np.int64)
+        for k in range(run_len):
+            t = r0 + k
+            cnt = 0
+            for s in range(off_index):
+                if emit[s, t] > floor:
+                    states[k, cnt] = s
+                    cnt += 1
+            states[k, cnt] = off_index
+            cnt += 1
+            counts[k] = cnt
+        dp_prev = np.empty(n_states, dtype=np.float64)
+        dp_cur = np.empty(n_states, dtype=np.float64)
+        nprev = counts[0]
+        for i in range(nprev):
+            dp_prev[i] = emit[states[0, i], r0]
+        backs = np.empty((run_len, n_states), dtype=np.int64)
+        for k in range(1, run_len):
+            t = r0 + k
+            ncur = counts[k]
+            for ci in range(ncur):
+                cs = states[k, ci]
+                best = -1e300
+                bi = 0
+                for i in range(nprev):
+                    val = dp_prev[i] + trans[states[k - 1, i], cs]
+                    if val > best:
+                        best = val
+                        bi = i
+                dp_cur[ci] = best + emit[cs, t]
+                backs[k, ci] = bi
+            for i in range(ncur):
+                dp_prev[i] = dp_cur[i]
+            nprev = ncur
+        cur_idx = 0
+        best_val = dp_prev[0]
+        for i in range(1, nprev):
+            if dp_prev[i] > best_val:
+                best_val = dp_prev[i]
+                cur_idx = i
+        chosen = np.empty(run_len, dtype=np.int64)
+        chosen[run_len - 1] = cur_idx
+        for k in range(run_len - 2, -1, -1):
+            cur_idx = backs[k + 1, cur_idx]
+            chosen[k] = cur_idx
+        for k in range(run_len):
+            state = states[k, chosen[k]]
+            if state != off_index:
+                out_states[r0 + k] = state
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_candidate_mask(
+    dists,
+    idxs,
+    h_valid,
+    sample_heading,
+    sample_lane_idx,
+    sample_bike,
+    exclude_bike,
+    use_gate,
+    gate_rad,
+    k_query,
+    two_pi,
+    pi,
+    out_mask,
+):
+    """Nearest-sample candidate lane mask for one agent's valid poses.
+
+    ``dists``/``idxs`` are the KD-tree query result (T, k_query); ``out_mask``
+    is (T, n_lanes) bool.  Returns 1 when any row used all ``k_query`` finite
+    neighbours, telling the caller to redo the query without a fixed k.
+    """
+    t_len = dists.shape[0]
+    n_q = dists.shape[1]
+    n_lanes = out_mask.shape[1]
+    dense = 0
+    for t in range(t_len):
+        for j in range(n_lanes):
+            out_mask[t, j] = False
+        count = 0
+        hv = h_valid[t]
+        for q in range(n_q):
+            d = dists[t, q]
+            if not np.isfinite(d):
+                continue
+            idx = idxs[t, q]
+            if not (0 <= idx < sample_heading.shape[0]):
+                continue
+            keep = True
+            if use_gate:
+                sh = sample_heading[idx]
+                if np.isfinite(sh):
+                    diff = hv - sh
+                    wrapped = (diff + pi) % two_pi - pi
+                    if abs(wrapped) > gate_rad:
+                        keep = False
+            if not keep:
+                continue
+            count += 1
+            li = sample_lane_idx[idx]
+            if li >= 0 and not (exclude_bike and sample_bike[idx]):
+                out_mask[t, li] = True
+        if count >= k_query:
+            dense = 1
+    return dense
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def observed_heading_delta(h_valid, valid_times, win_steps, pi, two_pi, out):
+    """Heading change over +/- ``win_steps`` valid steps, unwrapped like NumPy.
+
+    Matches ``np.unwrap(h)[hi] - np.unwrap(h)[lo]`` with sample lookups by
+    time (``side='left'`` for the window start, ``side='right'`` for the end).
+    """
+    n = h_valid.shape[0]
+    hu = np.empty(n, dtype=np.float64)
+    hu[0] = h_valid[0]
+    correction = 0.0
+    for i in range(1, n):
+        d = h_valid[i] - h_valid[i - 1]
+        x = d + pi
+        q = np.floor(x / two_pi)
+        ddmod = x - q * two_pi - pi
+        if ddmod == -pi and d > 0.0:
+            ddmod = pi
+        ph = ddmod - d
+        if abs(d) < pi:
+            ph = 0.0
+        correction += ph
+        hu[i] = h_valid[i] + correction
+    for i in range(n):
+        target = valid_times[i] - win_steps
+        lo = 0
+        hi = n
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if valid_times[mid] < target:
+                lo = mid + 1
+            else:
+                hi = mid
+        idx_lo = lo
+        target = valid_times[i] + win_steps
+        lo = 0
+        hi = n
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if valid_times[mid] <= target:
+                lo = mid + 1
+            else:
+                hi = mid
+        idx_hi = lo - 1
+        if idx_lo > n - 1:
+            idx_lo = n - 1
+        if idx_hi < 0:
+            idx_hi = 0
+        if idx_hi > n - 1:
+            idx_hi = n - 1
+        out[i] = hu[idx_hi] - hu[idx_lo]
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_dedupe_indices(points, tol, out_indices):
+    """Indices kept when consecutive points closer than ``tol`` are dropped.
+
+    Non-finite points after the first are skipped, matching the former Python
+    loop.  Returns the number of kept indices written to ``out_indices``.
+    """
+    n = points.shape[0]
+    if n == 0:
+        return 0
+    out_indices[0] = 0
+    count = 1
+    last = 0
+    for i in range(1, n):
+        if not (np.isfinite(points[i, 0]) and np.isfinite(points[i, 1])):
+            continue
+        dx = points[i, 0] - points[last, 0]
+        dy = points[i, 1] - points[last, 1]
+        if np.sqrt(dx * dx + dy * dy) > tol:
+            out_indices[count] = i
+            count += 1
+            last = i
+    return count

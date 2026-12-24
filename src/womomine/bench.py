@@ -56,6 +56,8 @@ def warmup_kernels() -> float:
     geometry.polyline_arclengths(pts, q)
     geometry.polyline_distances(q, pts)
     geometry.polyline_sample_positions(pts, np.array([0.2, 1.5], dtype=np.float64))
+    if hasattr(geometry, "polyline_dedupe"):
+        geometry.polyline_dedupe(np.vstack([pts, pts[:1], pts[1:]]))
     if hasattr(geometry, "project_polyline_many"):
         geometry.project_polyline_many(pts, q)
     if hasattr(geometry, "prepare_polygon"):
@@ -78,6 +80,13 @@ def warmup_kernels() -> float:
     )
     vel_l = np.ones((1, 91, 2), dtype=np.float32)
     kinematics.longitudinal_acceleration(vel_l, window_s=0.5)
+    # Lane matching kernels (candidate mask, observed heading change, Viterbi).
+    from womomine import lanes, synth
+
+    lane_scn = synth.crossing_two_vehicles()
+    lane_graph = lanes.LaneGraph(lane_scn.map)
+    track = lanes.match_lanes(lane_scn, 0, graph=lane_graph)
+    lanes.future_paths(lane_scn, lane_graph, track, 0, 0, horizon_m=5.0)
     return time.perf_counter() - t0
 
 

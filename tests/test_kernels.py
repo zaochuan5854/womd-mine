@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from shapely.geometry import LineString, Polygon
 
-from womomine import geometry, kinematics
+from womomine import geometry, kernels, kinematics
 from womomine.evidence import passage
 from womomine.evidence.types import EvidenceConfig
 from womomine.geometry import box_polygon
@@ -570,3 +570,195 @@ def test_route_points_cache_does_not_retain_raw_arrays():
     del raw
     gc.collect()
     assert ref() is None
+
+
+# ---------------------------------------------------------------------------
+# Shared optimisation kernels (reference equivalents on random inputs)
+
+
+def test_polyline_dedupe_matches_former_python_loop():
+    from womomine import geometry as geo
+
+    rng = np.random.default_rng(101)
+
+    def ref(points, tol=1e-6):
+        arr = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        if arr.shape[0] == 0:
+            return arr
+        keep = [0]
+        for i in range(1, arr.shape[0]):
+            if not np.isfinite(arr[i]).all():
+                continue
+            if float(np.linalg.norm(arr[i] - arr[keep[-1]])) > tol:
+                keep.append(i)
+        return arr[keep]
+
+    for _ in range(25):
+        pts = np.cumsum(rng.normal(scale=0.4, size=(30, 2)), axis=0)
+        # Exact duplicates, points inside the tolerance, and a non-finite row.
+        pts[5] = pts[4]
+        pts[8] = pts[7] + 2e-7
+        pts[12] = np.nan
+        np.testing.assert_allclose(geo.polyline_dedupe(pts), ref(pts), atol=0, rtol=0)
+    assert geo.polyline_dedupe(np.zeros((0, 2))).shape == (0, 2)
+
+
+def test_observed_heading_delta_matches_numpy_unwrap_reference():
+    rng = np.random.default_rng(103)
+    for _ in range(30):
+        n = int(rng.integers(2, 30))
+        valid_times = np.sort(rng.choice(np.arange(91), size=n, replace=False)).astype(np.int64)
+        h = np.cumsum(rng.normal(scale=0.8, size=n))
+        h += rng.uniform(-4.0, 4.0)
+        win = int(rng.integers(1, 40))
+        out = np.empty(n, dtype=np.float64)
+        kernels.observed_heading_delta(
+            h, valid_times, win, float(np.pi), float(2.0 * np.pi), out
+        )
+        hu = np.unwrap(h)
+        lo = np.clip(np.searchsorted(valid_times, valid_times - win, side="left"), 0, n - 1)
+        hi = np.clip(np.searchsorted(valid_times, valid_times + win, side="right") - 1, 0, n - 1)
+        np.testing.assert_allclose(out, hu[hi] - hu[lo], atol=1e-12, rtol=0)
+
+
+def test_viterbi_runs_matches_python_reference():
+    from womomine import kernels as kern
+
+    rng = np.random.default_rng(107)
+
+    def ref(emit, trans, run_starts, run_ends, off_index, floor):
+        S, T = emit.shape
+        out = np.full(T, -1, dtype=np.int64)
+        for r0, r1 in zip(run_starts, run_ends, strict=True):
+            run_len = r1 - r0
+            if run_len <= 0:
+                continue
+            emit_run = emit[:, r0:r1].T.tolist()
+            state_lists = []
+            for k in range(run_len):
+                em = emit_run[k]
+                cur = [s for s in range(off_index) if em[s] > floor]
+                cur.append(off_index)
+                state_lists.append(cur)
+            dp = [emit_run[0][s] for s in state_lists[0]]
+            prev_states = state_lists[0]
+            backs = []
+            for k in range(1, run_len):
+                cur_states = state_lists[k]
+                em = emit_run[k]
+                new_dp = []
+                bp = []
+                for cs in cur_states:
+                    best = -1e300
+                    bi = 0
+                    for i, ps in enumerate(prev_states):
+                        val = dp[i] + float(trans[ps, cs])
+                        if val > best:
+                            best = val
+                            bi = i
+                    new_dp.append(best + em[cs])
+                    bp.append(bi)
+                dp = new_dp
+                backs.append(bp)
+                prev_states = cur_states
+            cur_idx = max(range(len(dp)), key=dp.__getitem__)
+            chosen = [0] * run_len
+            chosen[-1] = cur_idx
+            for k in range(run_len - 2, -1, -1):
+                cur_idx = backs[k][cur_idx]
+                chosen[k] = cur_idx
+            for k in range(run_len):
+                state = state_lists[k][chosen[k]]
+                if state != off_index:
+                    out[r0 + k] = state
+        return out
+
+    for _ in range(12):
+        U = int(rng.integers(1, 7))
+        S = U + 1
+        T = int(rng.integers(2, 25))
+        emit = rng.normal(size=(S, T))
+        emit[:U] -= rng.uniform(0.0, 3.0, size=(U, 1))
+        trans = rng.normal(scale=0.6, size=(S, S))
+        n_runs = int(rng.integers(1, min(4, T) + 1))
+        cuts = sorted(rng.choice(np.arange(1, T), size=n_runs - 1, replace=False).tolist())
+        starts = np.asarray([0, *cuts], dtype=np.int64)
+        ends = np.asarray([*cuts, T], dtype=np.int64)
+        floor = float(np.quantile(emit, 0.25))
+        out = np.empty(T, dtype=np.int64)
+        kern.viterbi_runs(emit, trans, starts, ends, U, floor, out)
+        expected = ref(emit, trans, starts, ends, U, floor)
+        np.testing.assert_array_equal(out, expected)
+
+
+def test_lane_candidate_mask_matches_tuple_mask_reference():
+    from womomine import kernels as kern
+
+    rng = np.random.default_rng(109)
+
+    def ref(dists, idxs, h_valid, sample_heading, sample_lane_idx, sample_bike,
+            exclude_bike, use_gate, gate_rad, k_query):
+        T, K = dists.shape
+        N = int(sample_lane_idx.max()) + 1 if sample_lane_idx.size else 0
+        n_samples = len(sample_heading)
+        finite = np.isfinite(dists).copy()
+        if use_gate:
+            safe_idx = np.minimum(idxs, n_samples - 1)
+            sample_h = sample_heading[safe_idx]
+            wrapped = (h_valid[:, None] - sample_h + np.pi) % (2 * np.pi) - np.pi
+            finite &= (~np.isfinite(sample_h)) | (np.abs(wrapped) <= gate_rad)
+        dense = bool(np.any(finite.sum(axis=1) >= k_query))
+        mask = np.zeros((T, N), dtype=bool)
+        rows, cols = np.nonzero(finite)
+        for t, q in zip(rows.tolist(), cols.tolist(), strict=True):
+            si = int(idxs[t, q])
+            li = int(sample_lane_idx[si])
+            if li >= 0 and not (exclude_bike and bool(sample_bike[si])):
+                mask[t, li] = True
+        return dense, mask
+
+    T, K, N = 7, 8, 5
+    sample_heading = rng.normal(scale=2.0, size=30)
+    sample_heading[4] = np.nan
+    sample_lane_idx = rng.integers(0, N, size=30).astype(np.int64)
+    sample_bike = rng.random(30) < 0.3
+    h_valid = rng.normal(scale=2.0, size=T)
+    for use_gate in (False, True):
+        for exclude_bike in (False, True):
+            for dense_case in (False, True):
+                dists = rng.uniform(0.0, 5.0, size=(T, K))
+                idxs = rng.integers(0, 30, size=(T, K)).astype(np.int64)
+                dists[rng.random((T, K)) < 0.35] = np.inf
+                idxs[~np.isfinite(dists)] = 30
+                k_query = 3 if dense_case else 8
+                out = np.empty((T, N), dtype=np.bool_)
+                dense_flag = kern.lane_candidate_mask(
+                    dists,
+                    idxs,
+                    h_valid,
+                    sample_heading,
+                    sample_lane_idx,
+                    sample_bike,
+                    exclude_bike,
+                    use_gate,
+                    1.2,
+                    k_query,
+                    float(2.0 * np.pi),
+                    float(np.pi),
+                    out,
+                )
+                exp_dense, exp_mask = ref(
+                    dists,
+                    idxs,
+                    h_valid,
+                    sample_heading,
+                    sample_lane_idx,
+                    sample_bike,
+                    exclude_bike,
+                    use_gate,
+                    1.2,
+                    k_query,
+                )
+                assert bool(dense_flag) == exp_dense
+                if not dense_flag:
+                    np.testing.assert_array_equal(out, exp_mask)

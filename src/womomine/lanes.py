@@ -31,7 +31,7 @@ from typing import Literal
 import numpy as np
 from scipy.spatial import cKDTree
 
-from womomine import kinematics
+from womomine import geometry, kernels, kinematics
 from womomine.types import AgentType, Lane, LaneType, MapData, Scenario
 
 N_STEPS = 91
@@ -159,21 +159,6 @@ def _wrap_angle(a: np.ndarray | float) -> np.ndarray | float:
     return (a + np.pi) % TWO_PI - np.pi
 
 
-def _cumulative_turn(points: np.ndarray) -> float:
-    """Cumulative heading change along a polyline (CCW positive = left)."""
-    if len(points) < 2:
-        return 0.0
-    seg = np.diff(np.asarray(points, dtype=np.float64), axis=0)
-    lengths = np.linalg.norm(seg, axis=1)
-    good = lengths > 1e-9
-    if not np.any(good):
-        return 0.0
-    headings = np.arctan2(seg[good, 1], seg[good, 0])
-    if len(headings) < 2:
-        return 0.0
-    return float(np.sum(_wrap_angle(np.diff(headings))))
-
-
 def _classify_turn(angle: float, config: LaneGraphConfig) -> TurnType:
     if abs(angle) >= config.uturn_min_rad:
         return TurnType.UTURN
@@ -209,6 +194,12 @@ def _build_geom(lane_id: int, lane: Lane) -> _LaneGeom:
         heading[good] = np.arctan2(seg[good, 1], seg[good, 0])
         cumulative = np.concatenate(([0.0], np.cumsum(seg_len)))
         total = float(cumulative[-1])
+        good_heading = heading[good]
+        own_turn = (
+            float(np.sum(_wrap_angle(np.diff(good_heading))))
+            if len(good_heading) >= 2
+            else 0.0
+        )
         return _LaneGeom(
             lane_id=lane_id,
             points=pts,
@@ -219,7 +210,7 @@ def _build_geom(lane_id: int, lane: Lane) -> _LaneGeom:
             seg_heading=heading,
             l2=seg_len * seg_len,
             total_len=total,
-            own_turn=_cumulative_turn(pts),
+            own_turn=own_turn,
             lane_type=int(lane.type),
         )
     n = len(pts)
@@ -276,6 +267,14 @@ class LaneGraph:
         self._lanes: dict[int, Lane] = map_data.lanes
         self._lane_ids = tuple(int(k) for k in self._lanes)
         self._lane_idx = {lid: i for i, lid in enumerate(self._lane_ids)}
+        self._dense_lane_ids = np.asarray(self._lane_ids, dtype=np.int64)
+        self._dense_is_bike = np.asarray(
+            [
+                int(lane.type) == int(LaneType.BIKE_LANE)
+                for lane in self._lanes.values()
+            ],
+            dtype=np.bool_,
+        )
 
         # Compact adjacency (tuples + frozensets for fast membership tests).
         succ: dict[int, tuple[int, ...]] = {}
@@ -325,6 +324,8 @@ class LaneGraph:
         self._lane_own_turn = np.zeros(0, dtype=np.float64)
         self._lane_start = np.zeros((0, 2), dtype=np.float64)
         self._lane_end = np.zeros((0, 2), dtype=np.float64)
+        self._sample_lane_idx = np.zeros(0, dtype=np.int64)
+        self._sample_is_bike = np.zeros(0, dtype=np.bool_)
 
         # Spatial index built eagerly from raw map centerlines.
         self._build_spatial_index()
@@ -474,6 +475,8 @@ class LaneGraph:
         if not s0_parts and not point_xy:
             self._sample_tree = None
             self._sample_lane = np.zeros(0, dtype=np.int64)
+            self._sample_lane_idx = np.zeros(0, dtype=np.int64)
+            self._sample_is_bike = np.zeros(0, dtype=np.bool_)
             self._sample_heading = np.zeros(0, dtype=np.float64)
             self._sample_step = step
             return
@@ -488,17 +491,20 @@ class LaneGraph:
             lengths = np.linalg.norm(vec, axis=1)
             seg_heading = np.arctan2(vec[:, 1], vec[:, 0])
             n = np.maximum(1, np.ceil(lengths / step).astype(np.int64))
-            max_n = int(n.max())
-            for k in range(max_n):
-                mask = n > k
-                if not np.any(mask):
-                    break
-                frac = (k + 0.5) / n[mask]
-                a = s0[mask]
-                b = s1[mask]
+            total_samples = int(n.sum())
+            if total_samples:
+                seg_ids = np.repeat(np.arange(len(n), dtype=np.int64), n)
+                starts = np.repeat(np.cumsum(n) - n, n)
+                ks = np.arange(total_samples, dtype=np.int64) - starts
+                order = np.lexsort((seg_ids, ks))
+                seg_ids = seg_ids[order]
+                ks = ks[order]
+                frac = (ks + 0.5) / n[seg_ids]
+                a = s0[seg_ids]
+                b = s1[seg_ids]
                 pts_list.append(a + frac[:, None] * (b - a))
-                lanes_list.append(lane_arr[mask])
-                headings_list.append(seg_heading[mask])
+                lanes_list.append(lane_arr[seg_ids])
+                headings_list.append(seg_heading[seg_ids])
         if point_xy:
             pts_list.append(np.asarray(point_xy, dtype=np.float64))
             lanes_list.append(np.asarray(point_lanes, dtype=np.int64))
@@ -506,6 +512,8 @@ class LaneGraph:
         if not pts_list:
             self._sample_tree = None
             self._sample_lane = np.zeros(0, dtype=np.int64)
+            self._sample_lane_idx = np.zeros(0, dtype=np.int64)
+            self._sample_is_bike = np.zeros(0, dtype=np.bool_)
             self._sample_heading = np.zeros(0, dtype=np.float64)
             self._sample_step = step
             return
@@ -513,6 +521,11 @@ class LaneGraph:
         sample_lanes = np.concatenate(lanes_list, axis=0)
         self._sample_tree = cKDTree(samples)
         self._sample_lane = sample_lanes
+        dense_order = np.argsort(self._dense_lane_ids)
+        dense_sorted_ids = self._dense_lane_ids[dense_order]
+        pos = np.searchsorted(dense_sorted_ids, sample_lanes)
+        self._sample_lane_idx = dense_order[pos]
+        self._sample_is_bike = self._dense_is_bike[self._sample_lane_idx]
         self._sample_heading = np.concatenate(headings_list, axis=0)
         self._sample_step = step
 
@@ -1195,13 +1208,26 @@ def match_lanes(
     pts_valid = np.asarray(xy[valid_times], dtype=np.float64)
     h_valid = np.asarray(heading[valid_times], dtype=np.float64)
     if cfg.turn_sign_penalty > 0 and T_valid >= 2:
-        h_unwrapped = np.unwrap(h_valid)
         win_steps = max(1, int(round(cfg.turn_sign_window_s / DT)))
-        idx_lo = np.searchsorted(valid_times, valid_times - win_steps, side="left")
-        idx_hi = np.searchsorted(valid_times, valid_times + win_steps, side="right") - 1
-        idx_lo = np.clip(idx_lo, 0, T_valid - 1)
-        idx_hi = np.clip(idx_hi, 0, T_valid - 1)
-        obs_delta = h_unwrapped[idx_hi] - h_unwrapped[idx_lo]
+        obs_delta = np.empty(T_valid, dtype=np.float64)
+        if np.all(np.isfinite(h_valid)):
+            kernels.observed_heading_delta(
+                np.ascontiguousarray(h_valid, dtype=np.float64),
+                np.ascontiguousarray(valid_times, dtype=np.int64),
+                int(win_steps),
+                float(np.pi),
+                float(TWO_PI),
+                obs_delta,
+            )
+        else:
+            h_unwrapped = np.unwrap(h_valid)
+            idx_lo = np.searchsorted(valid_times, valid_times - win_steps, side="left")
+            idx_hi = np.searchsorted(
+                valid_times, valid_times + win_steps, side="right"
+            ) - 1
+            idx_lo = np.clip(idx_lo, 0, T_valid - 1)
+            idx_hi = np.clip(idx_hi, 0, T_valid - 1)
+            obs_delta = h_unwrapped[idx_hi] - h_unwrapped[idx_lo]
     else:
         obs_delta = np.zeros(T_valid, dtype=np.float64)
 
@@ -1215,15 +1241,28 @@ def match_lanes(
         dists, idxs = graph._sample_tree.query(
             pts_valid, k=k_query, distance_upper_bound=query_r
         )
-        finite = np.isfinite(dists)
         n_samples = len(graph._sample_lane)
-        if n_samples and cfg.candidate_heading_gate_rad < np.pi:
-            safe_idx = np.minimum(idxs, n_samples - 1)
-            sample_h = graph._sample_heading[safe_idx]
-            dh = np.abs(_wrap_angle(h_valid[:, None] - sample_h))
-            finite &= (~np.isfinite(sample_h)) | (dh <= cfg.candidate_heading_gate_rad)
+        use_gate = n_samples > 0 and cfg.candidate_heading_gate_rad < np.pi
+        dense_mask = np.empty(
+            (T_valid, len(graph._dense_lane_ids)), dtype=np.bool_
+        )
+        dense_rows = kernels.lane_candidate_mask(
+            np.ascontiguousarray(dists, dtype=np.float64),
+            np.ascontiguousarray(idxs, dtype=np.int64),
+            np.ascontiguousarray(h_valid, dtype=np.float64),
+            graph._sample_heading,
+            graph._sample_lane_idx,
+            graph._sample_is_bike,
+            bool(exclude_bike),
+            bool(use_gate),
+            float(cfg.candidate_heading_gate_rad),
+            int(k_query),
+            float(TWO_PI),
+            float(np.pi),
+            dense_mask,
+        )
         # Rare dense spots can have more than k_query samples within query_r.
-        if np.any(finite.sum(axis=1) >= k_query):
+        if dense_rows:
             hits = graph._sample_tree.query_ball_point(pts_valid, r=query_r)
             counts = np.fromiter((len(h) for h in hits), dtype=np.int64, count=T_valid)
             total_hits = int(counts.sum())
@@ -1268,34 +1307,19 @@ def match_lanes(
                     valid_hit = in_range & (union_arr[ui_clipped] == lanes_flat)
                     cand_mask = np.zeros((T_valid, U_tmp), dtype=bool)
                     cand_mask[time_idx[valid_hit], ui_clipped[valid_hit]] = True
-        elif not np.any(finite):
-            union_lanes_list = []
-            cand_mask = np.zeros((T_valid, 0), dtype=bool)
         else:
-            rows, cols = np.nonzero(finite)
-            lanes_flat = graph._sample_lane[idxs[rows, cols]]
-            union_arr = np.unique(lanes_flat)
-            if exclude_bike:
-                keep_bike = np.fromiter(
-                    (
-                        graph._lane_type[int(lid)] != int(LaneType.BIKE_LANE)
-                        for lid in union_arr
-                    ),
-                    dtype=bool,
-                    count=len(union_arr),
-                )
-                union_arr = union_arr[keep_bike]
-            union_lanes_list = union_arr.tolist()
-            U_tmp = len(union_arr)
-            if U_tmp == 0:
+            active = np.flatnonzero(np.any(dense_mask, axis=0))
+            if active.size == 0:
+                union_lanes_list = []
                 cand_mask = np.zeros((T_valid, 0), dtype=bool)
             else:
-                ui = np.searchsorted(union_arr, lanes_flat)
-                in_range = ui < U_tmp
-                ui_clipped = np.minimum(ui, U_tmp - 1)
-                valid_hit = in_range & (union_arr[ui_clipped] == lanes_flat)
-                cand_mask = np.zeros((T_valid, U_tmp), dtype=bool)
-                cand_mask[rows[valid_hit], ui_clipped[valid_hit]] = True
+                active_ids = graph._dense_lane_ids[active]
+                order = np.argsort(active_ids, kind="stable")
+                active = active[order]
+                union_lanes_list = [
+                    int(v) for v in graph._dense_lane_ids[active].tolist()
+                ]
+                cand_mask = np.ascontiguousarray(dense_mask[:, active])
 
     union_lanes = union_lanes_list
     U = len(union_lanes)
@@ -1420,7 +1444,6 @@ def match_lanes(
 
     log_t = _transition_matrix(union_lanes, graph, cfg, off_index)
     emit_all = np.vstack([lane_emit, np.full((1, T_valid), cfg.off_lane_loglike)])
-    trans_cols = log_t.T.tolist()
     all_states = np.full(N_STEPS, -1, dtype=np.int64)
     all_s = np.full(N_STEPS, np.nan, dtype=np.float64)
     all_d = np.full(N_STEPS, np.nan, dtype=np.float64)
@@ -1428,59 +1451,29 @@ def match_lanes(
 
     # Split into contiguous valid runs (long gaps reset the HMM).
     run_breaks = np.flatnonzero(np.diff(valid_times) != 1) + 1
-    starts = np.r_[0, run_breaks].tolist()
-    ends = np.r_[run_breaks, T_valid].tolist()
-    for r0, r1 in zip(starts, ends, strict=True):
-        run_len = r1 - r0
-        if run_len <= 0:
-            continue
-        emit_run = emit_all[:, r0:r1].T.tolist()
-        floor = cfg.off_lane_loglike - cfg.viterbi_prune_margin
-        state_lists: list[list[int]] = []
-        for k in range(run_len):
-            em = emit_run[k]
-            cur_states = [s for s in range(U) if em[s] > floor]
-            cur_states.append(off_index)
-            state_lists.append(cur_states)
-        dp = [emit_run[0][s] for s in state_lists[0]]
-        prev_states = state_lists[0]
-        backs: list[list[int]] = []
-        for k in range(1, run_len):
-            cur_states = state_lists[k]
-            em = emit_run[k]
-            new_dp: list[float] = []
-            bp: list[int] = []
-            n_prev = len(prev_states)
-            for cs in cur_states:
-                col = trans_cols[cs]
-                best = -1e300
-                bi = 0
-                for i in range(n_prev):
-                    val = dp[i] + col[prev_states[i]]
-                    if val > best:
-                        best = val
-                        bi = i
-                new_dp.append(best + em[cs])
-                bp.append(bi)
-            dp = new_dp
-            backs.append(bp)
-            prev_states = cur_states
-        cur_idx = max(range(len(dp)), key=dp.__getitem__)
-        chosen = [0] * run_len
-        chosen[-1] = cur_idx
-        for k in range(run_len - 2, -1, -1):
-            cur_idx = backs[k][cur_idx]
-            chosen[k] = cur_idx
-        for k in range(run_len):
-            t_global = int(valid_times[r0 + k])
-            state = state_lists[k][chosen[k]]
-            if state == off_index:
-                continue
-            lid = union_lanes[state]
-            all_states[t_global] = lid
-            all_s[t_global] = S_all[state, r0 + k]
-            all_d[t_global] = D_all[state, r0 + k]
-            all_herr[t_global] = HErr_all[state, r0 + k]
+    run_starts = np.asarray(np.r_[0, run_breaks], dtype=np.int64)
+    run_ends = np.asarray(np.r_[run_breaks, T_valid], dtype=np.int64)
+    chosen_states = np.empty(T_valid, dtype=np.int64)
+    floor = cfg.off_lane_loglike - cfg.viterbi_prune_margin
+    kernels.viterbi_runs(
+        np.ascontiguousarray(emit_all, dtype=np.float64),
+        np.ascontiguousarray(log_t, dtype=np.float64),
+        run_starts,
+        run_ends,
+        off_index,
+        float(floor),
+        chosen_states,
+    )
+    chosen_mask = chosen_states >= 0
+    if np.any(chosen_mask):
+        ks = np.flatnonzero(chosen_mask)
+        chosen_idx = chosen_states[ks]
+        global_steps = valid_times[ks]
+        union_arr = np.asarray(union_lanes, dtype=np.int64)
+        all_states[global_steps] = union_arr[chosen_idx]
+        all_s[global_steps] = S_all[chosen_idx, ks]
+        all_d[global_steps] = D_all[chosen_idx, ks]
+        all_herr[global_steps] = HErr_all[chosen_idx, ks]
 
     track.lane_id = all_states
     track.s = all_s.astype(np.float32)
@@ -1492,12 +1485,6 @@ def match_lanes(
 
 # ---------------------------------------------------------------------------
 # Future path candidates
-
-
-def _polyline_length(points: np.ndarray) -> float:
-    if len(points) < 2:
-        return 0.0
-    return float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
 
 
 def _trim_to_length(points: np.ndarray, length: float) -> np.ndarray:
@@ -1579,7 +1566,7 @@ def future_paths(
         if not np.isfinite(agents.xy[idx, t0]).all():
             return []
         obs = np.asarray([agents.xy[idx, t0]], dtype=np.float64)
-    obs_len = _polyline_length(obs)
+    obs_len = geometry.polyline_length(obs)
     if obs_len >= horizon - 1e-9:
         pts = _trim_to_length(obs, horizon).astype(np.float32)
         count = max(1, int(np.ceil(horizon / max(1e-6, obs_len) * (len(obs) - 1))))
@@ -1649,9 +1636,10 @@ def future_paths(
                     step = cfg.future_sample_step_m
                     n = max(1, int(np.ceil(take / step)))
                     ss = s_cur + np.linspace(0.0, take, n + 1)
-                    seg_pts = np.asarray(
-                        [graph.point_at(lid, float(sv))[0] for sv in ss], dtype=np.float64
-                    )
+                    seg_i = np.searchsorted(g.cum, ss, side="right") - 1
+                    seg_i = np.clip(seg_i, 0, len(g.seg_vec) - 1)
+                    local = ss - g.cum[seg_i]
+                    seg_pts = g.points[seg_i] + local[:, None] * g.seg_unit[seg_i]
                     pts_parts.append(seg_pts)
                     dist_done += take
                 if dist_done >= remaining - 1e-9:

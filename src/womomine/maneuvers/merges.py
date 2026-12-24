@@ -26,6 +26,7 @@ from typing import Literal
 
 import numpy as np
 
+from womomine import geometry
 from womomine.context import ScenarioContext
 from womomine.lanes import LaneGraph, TurnType
 from womomine.types import AgentType, LaneType
@@ -130,21 +131,6 @@ def _end_heading(points: np.ndarray) -> float | None:
         return None
     k = int(good[-1])
     return float(math.atan2(seg[k, 1], seg[k, 0]))
-
-
-def _point_polyline_distance(point: np.ndarray, points: np.ndarray) -> float:
-    if len(points) == 0:
-        return math.inf
-    if len(points) == 1:
-        return float(np.linalg.norm(point - points[0]))
-    a = points[:-1]
-    b = points[1:]
-    seg = b - a
-    l2 = np.sum(seg * seg, axis=1)
-    t = np.sum((point[None, :] - a) * seg, axis=1) / np.maximum(l2, 1e-18)
-    t = np.clip(t, 0.0, 1.0)
-    closest = a + t[:, None] * seg
-    return float(np.min(np.linalg.norm(closest - point[None, :], axis=1)))
 
 
 def _append_polyline(pts: list[np.ndarray], new_pts: np.ndarray) -> None:
@@ -312,13 +298,12 @@ def _compute_sites(ctx: ScenarioContext) -> list[MergeSite]:
 def find_merge_sites(ctx: ScenarioContext) -> list[MergeSite]:
     """All merge sites of the scene."""
     graph: LaneGraph = ctx.lane_graph
-    key = id(graph)
-    cached = getattr(ctx, "_womomine_merge_sites_cache", None)
-    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
-        return list(cached[1])
-    sites = _compute_sites(ctx)
-    ctx._womomine_merge_sites_cache = (key, sites)  # type: ignore[attr-defined]
-    return list(sites)
+    return list(
+        ctx.memo(
+            ("merges.sites", id(graph)),
+            lambda: _compute_sites(ctx),
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -334,17 +319,27 @@ def _approach_geometric_steps(
     before_t: int | None = None,
 ) -> list[int]:
     pts = _lane_polyline(graph, approach)
+    candidate_steps = [
+        int(t)
+        for t in np.flatnonzero(valid)
+        if before_t is None or int(t) < before_t
+    ]
+    if not candidate_steps:
+        return []
+    step_arr = np.asarray(candidate_steps, dtype=np.int64)
+    step_xy = np.asarray(xy[step_arr], dtype=np.float64).reshape(-1, 2)
+    finite_xy = np.isfinite(step_xy).all(axis=1)
+    if not np.any(finite_xy):
+        return []
+    step_arr = step_arr[finite_xy]
+    step_xy = step_xy[finite_xy]
+    distances = geometry.polyline_distances(step_xy, pts)
+    close = distances <= CONFIG.approach_geom_tolerance_m + 1e-9
+    step_arr = step_arr[close]
+    step_xy = step_xy[close]
     steps: list[int] = []
-    for t in np.flatnonzero(valid):
-        ti = int(t)
-        if before_t is not None and ti >= before_t:
-            continue
-        p = xy[ti]
-        if not np.isfinite(p).all():
-            continue
-        dist = _point_polyline_distance(np.asarray(p, dtype=np.float64), pts)
-        if dist > CONFIG.approach_geom_tolerance_m + 1e-9:
-            continue
+    for k, ti in enumerate(step_arr.tolist()):
+        p = step_xy[k]
         # A crossing trajectory briefly near the lane is not on the lane.
         h_obs = float(headings[ti])
         if not np.isfinite(h_obs):
@@ -354,7 +349,7 @@ def _approach_geometric_steps(
         if not math.isfinite(h_lane):
             continue
         if abs(_wrap_angle(h_obs - float(h_lane))) <= math.radians(45.0):
-            steps.append(ti)
+            steps.append(int(ti))
     return steps
 
 
@@ -507,8 +502,8 @@ def _entered_by_lane_change(
         return False
     p = np.asarray(interp_xy[run_start], dtype=np.float64)
     if np.isfinite(p).all() and (
-        _point_polyline_distance(p, _lane_polyline(graph, prev_lane)) > 5.0
-        or _point_polyline_distance(p, _lane_polyline(graph, use.lane)) > 5.0
+        geometry.point_polyline_distance(p, _lane_polyline(graph, prev_lane)) > 5.0
+        or geometry.point_polyline_distance(p, _lane_polyline(graph, use.lane)) > 5.0
     ):
         return False
     s_arr = np.asarray(track.s, dtype=np.float64)
@@ -553,7 +548,7 @@ def _find_downstream_entry(
         p = interp_xy[t]
         if not np.isfinite(p).all():
             continue
-        dist = _point_polyline_distance(np.asarray(p, dtype=np.float64), down_pts)
+        dist = geometry.point_polyline_distance(np.asarray(p, dtype=np.float64), down_pts)
         if dist <= CONFIG.approach_geom_tolerance_m + 1e-9:
             doubt = "merge_entry_gap" if gap > CONFIG.off_lane_bridge_steps else None
             return int(t), doubt
@@ -688,11 +683,21 @@ def find_merges(ctx: ScenarioContext, agent: int) -> list[Merge]:
     Agents whose approach lane was never observed are left out: without it a
     merge cannot be told apart from following.
     """
+    idx = int(agent)
+    n = len(ctx.scenario.agents.ids)
+    if idx < 0 or idx >= n:
+        raise IndexError(f"agent index {idx} out of range")
+    return list(
+        ctx.memo(
+            ("merges.find_merges", idx, CONFIG),
+            lambda: _find_merges(ctx, idx),
+        )
+    )
+
+
+def _find_merges(ctx: ScenarioContext, idx: int) -> list[Merge]:
     scenario = ctx.scenario
     agents = scenario.agents
-    idx = int(agent)
-    if idx < 0 or idx >= len(agents.ids):
-        raise IndexError(f"agent index {idx} out of range")
     if int(agents.types[idx]) != int(AgentType.VEHICLE):
         return []
     sites = find_merge_sites(ctx)
