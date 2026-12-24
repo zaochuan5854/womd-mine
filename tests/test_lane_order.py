@@ -234,3 +234,50 @@ def test_non_vehicle_invalid_step_and_empty_lane():
     assert neighbours_in_lane(ctx, 0, 1, 5).ahead is None  # agent 1 not yet valid at 5
     assert neighbours_in_lane(ctx, 5, 1, 0).ahead is None
     assert neighbours_in_lane(ctx, 0, 1, 100).ahead is None
+
+
+def test_vehicle_on_other_fork_branch_does_not_hide_real_leader():
+    # Parent lane 1 forks into curving lane 2 (route) and straight lane 3.
+    def lane(lid, pts, entry=(), exit_=()):
+        return Lane(
+            lid,
+            LaneType.SURFACE_STREET,
+            11.0,
+            False,
+            np.asarray(pts, dtype=np.float32),
+            list(entry),
+            list(exit_),
+            [],
+            [],
+        )
+
+    t = np.linspace(0.0, 1.0, 41)
+    branch_route = np.stack([20.0 * t, 3.5 * synth._smoothstep(t)], axis=1)
+    parent = np.array([[-20.0, 0.0], [0.0, 0.0]])
+    branch_straight = np.array([[0.0, 0.0], [45.0, 0.0]])
+    m = MapData(
+        lanes={
+            1: lane(1, parent, exit_=(2, 3)),
+            2: lane(2, branch_route, entry=(1,)),
+            3: lane(3, branch_straight, entry=(1,)),
+        },
+        stop_signs=[],
+        crosswalks={},
+        driveways={},
+        road_edges=[],
+        road_lines=[],
+    )
+    b = synth.SceneBuilder(m, scenario_id="fork_order")
+    # Subject follows the curving branch 2; at t=10 (1 s) it is just past fork.
+    b.add_agent(branch_route, 2.0, 0.0)
+    # Real leader on branch 2, about 14 m along it.
+    leader_xy = synth.Path(branch_route).sample(14.0)[0]
+    b.add_agent(np.array([leader_xy, [40.0, 10.0]]), 2.0, 0.0)
+    # Closer vehicle on the other branch 3; must not hide the branch-2 leader.
+    b.add_agent(np.array([[6.0, 0.0], [50.0, 0.0]]), 2.0, 0.0)
+    scn = b.build()
+    ctx = _ctx(scn)
+    res = neighbours_in_lane(ctx, 0, 1, 10, route=branch_route)
+    assert res.ahead is not None
+    assert res.ahead.agent == 1
+    assert res.ahead.gap_m > 0.0
