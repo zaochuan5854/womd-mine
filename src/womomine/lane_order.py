@@ -333,12 +333,19 @@ def neighbours_in_lane(
     lane_id: int,
     t: int,
     config: LaneOrderConfig = DEFAULT_CONFIG,
+    *,
+    route: np.ndarray | None = None,
 ) -> LaneNeighbours:
     """Nearest vehicle on each side of ``agent``'s projection onto ``lane_id``.
 
     The lane is continued through its predecessors and successors. ``agent``
     itself need not be in the lane, so this also answers "who would be next to
     me if I moved over now". Vehicles in other lanes are never returned.
+
+    ``route`` is where ``agent`` goes. Where the lane forks ahead, only vehicles
+    on the branch it takes are ahead of it; otherwise a car on the other branch
+    would hide the real one. (Accepted but not applied yet.) Behind, vehicles
+    from every joining lane count, because any of them can be the next one.
 
     Gap measurement and lane-straddling rules are documented in the module
     docstring: vehicles assigned to a lane outside the chain are excluded, and

@@ -88,13 +88,19 @@ class LaneChangeStage(StrEnum):
 
 @dataclass(frozen=True)
 class LaneChange:
-    """One lane change of one agent. Steps are 0..90."""
+    """One lane change of one agent. Steps are 0..90.
+
+    The body follows path A, then moves away from A and towards the separate
+    path B beside it by the same movement. All positions are measured against
+    ``lane_paths.LanePath``. A centreline that bends, a lane that widens, and
+    lanes that fork from or join each other are not movements of the vehicle.
+    """
 
     agent: int
     stage: LaneChangeStage
     side: str  # "left" or "right"
     from_lane: int
-    to_lane: int  # target lane at the moment the boundary is (or would be) crossed
+    to_lane: int  # lane of path B at the moment the boundary is (or would be) crossed
     t_start: int  # lateral movement begins
     t_cross: int | None  # body centre crosses the lane boundary
     t_end: int  # settled, returned, or last observed step
@@ -102,7 +108,9 @@ class LaneChange:
     lane_width_m: float
     route: np.ndarray  # observed path, extended along the target lane
     left_censored: bool  # movement was already under way when first observed
-    # Names of checks that fell slightly short; empty for a clear case.
+    # Why this might not be a lane change; empty for a clear case. Possible
+    # reasons for a real movement (obstacle ahead, driveway, just after a turn,
+    # inside an intersection) are reported here too, never used to drop it.
     doubts: tuple[str, ...]
 
 

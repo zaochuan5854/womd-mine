@@ -15,6 +15,7 @@ JUDGEMENTS = {"evidence", "encounter", "right_of_way", "detectors"}
 # Module (or package) -> womomine modules it must not import.
 FORBIDDEN: dict[str, set[str]] = {
     "geometry": FACTS | JUDGEMENTS | {"lanes", "signals", "context", "behavior", "events"},
+    "lane_paths": FACTS | JUDGEMENTS | {"behavior", "events"},
     "maneuvers": JUDGEMENTS | {"behavior"},
     "lane_order": JUDGEMENTS | {"maneuvers", "behavior"},
     "regions": JUDGEMENTS | {"maneuvers", "behavior"},
