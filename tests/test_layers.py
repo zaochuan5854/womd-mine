@@ -15,6 +15,9 @@ JUDGEMENTS = {"evidence", "encounter", "right_of_way", "detectors"}
 # Module (or package) -> womomine modules it must not import.
 FORBIDDEN: dict[str, set[str]] = {
     "geometry": FACTS | JUDGEMENTS | {"lanes", "signals", "context", "behavior", "events"},
+    "kernels": FACTS
+    | JUDGEMENTS
+    | {"geometry", "kinematics", "lanes", "signals", "context", "behavior", "events", "types"},
     "crosswalk_signals": FACTS | JUDGEMENTS | {"behavior", "events"},
     "lane_paths": FACTS | JUDGEMENTS | {"behavior", "events"},
     "maneuvers": JUDGEMENTS | {"behavior"},
@@ -50,6 +53,13 @@ def _imports(path: Path) -> set[str]:
 def test_module_only_uses_lower_layers(module: str) -> None:
     for path in _files(module):
         assert not _imports(path) & FORBIDDEN[module], path
+
+
+def test_compiled_loops_stay_behind_geometry() -> None:
+    allowed = {"kernels", "geometry", "kinematics", "lanes", "conflict"}
+    for path in SRC.rglob("*.py"):
+        if path.relative_to(SRC).parts[0].removesuffix(".py") not in allowed:
+            assert "kernels" not in _imports(path), path
 
 
 def test_detectors_do_not_import_each_other() -> None:

@@ -146,7 +146,7 @@ class Conflict:
 | 並び | `lane_order` | その道筋で、すぐ前とすぐ後ろにいるのは誰か | 相手として数えるか |
 | 動作 | `maneuvers.turns`、`.lane_changes`、`.merges` | その車両は何をしたか | 相手の有無、影響、理由 |
 | 道筋 | `lane_paths` | 途切れない1本の中心線はどれか。隣は別のレーンか、分岐・合流か | 車両が何をしたか |
-| 基礎 | `lanes`、`signals`、`crosswalk_signals`、`behavior`、`kinematics`、`geometry`、`context` | 位置、速度、レーン、信号、形 | 上のすべて |
+| 基礎 | `kernels`、`lanes`、`signals`、`crosswalk_signals`、`behavior`、`kinematics`、`geometry`、`context` | 位置、速度、レーン、信号、形 | 上のすべて |
 
 - 型と関数の取り決めは、各モジュールのコードと説明文を正とする。
 - WOMDのレーンは短い区間に切れている。横位置や前後関係は、レーン番号や1区間の直線延長ではなく `LanePath` に対して測る。区間の端や中心線の揺れを、車両の横移動と取り違えないためである。
@@ -155,6 +155,7 @@ class Conflict:
 - 下の層は、情報を黙って捨てない。わずかに条件を満たさなかった動作は `doubts` に理由を付けて返し、進路が決まらない相手は経路を複数返す。使うかどうかは上の層が決める。
 - 種別の相手ではないが、主体が動きを変えた本当の理由かもしれないエージェント（A1の判定中の横断歩行者など）は、`Encounter.bystanders` で渡す。
 - 必要な判断がどの層にもない場合は、検出器の中に書き足さず、どの層の責務かを添えて報告する。取り決めを直すのは上流の担当者の仕事とする。
+- 速度最適化の対象と守ることは [performance.md](performance.md) に従う。
 - 依存の向きは `tests/test_layers.py` で確かめる。
 
 検出器の中身は、次の流れを読める形にする。
