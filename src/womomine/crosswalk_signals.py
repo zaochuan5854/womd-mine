@@ -62,11 +62,6 @@ class CrosswalkSignalConfig:
     # along lanes 20-30 m from a crosswalk; neighbouring intersections are
     # usually farther, and the intersection-group check is never used alone.
     along_max_distance_m: float = 45.0
-    # Imputed colours are used only when they do not contradict another lane of
-    # the same group; protected turning arrows always require recorded data.
-    # The real-data check of pedestrian crossings showed that an imputed green
-    # on one crossing lane while another crossing lane is red frequently holds
-    # pedestrians during an all-red/pedestrian phase.
 
 
 DEFAULT_CONFIG = CrosswalkSignalConfig()
@@ -625,41 +620,17 @@ def _walk_series_with_options(
     along_series = [data.signal_series(lid, allow_imputed=allow_imputed) for lid in along]
 
     for t in range(N_STEPS):
-        # A recorded green always holds.  An imputed green on crossing traffic
-        # holds only when no lane of that movement shows red: one noisy imputed
-        # green among red lanes was a frequent false hold in the real-data
-        # check.  Protected arrows need a recorded arrow green (an imputed
-        # green cannot tell an arrow from a round green).
-        straight_recorded_green = any(s["green_recorded"][t] for s in straight_series)
-        straight_imputed_green = any(s["green_imputed"][t] for s in straight_series)
-        straight_any_red = any(s["red"][t] for s in straight_series)
-        straight_green = straight_recorded_green or (
-            straight_imputed_green and not straight_any_red
-        )
-        ignored_straight_imputed = (
-            straight_imputed_green and straight_any_red and not straight_recorded_green
-        )
-        turn_arrow = any(s["protected_arrow"][t] for s in turn_series)
-        if straight_green or turn_arrow:
+        if any(s["green_recorded"][t] for s in straight_series) or any(
+            s["protected_arrow"][t] for s in turn_series
+        ):
             out[t] = int(WalkState.HELD)
-            continue
-
-        along_recorded_green = any(s["green_recorded"][t] for s in along_series)
-        along_imputed_green = any(s["green_imputed"][t] for s in along_series)
-        along_green = along_recorded_green or (along_imputed_green and not ignored_straight_imputed)
-        if along_green:
+        elif any(s["green_recorded"][t] for s in along_series):
             out[t] = int(WalkState.FREE)
+        elif any(s["green_imputed"][t] for s in straight_series):
+            # Too unreliable to hold people, but enough not to call them free.
             continue
-
-        # Both groups known red: another phase or all-red, which the contract
-        # treats as HELD.  If only one group is known red (or the other has
-        # unknown/flashing/missing signals), nothing can be concluded.
-        cross_red = bool(straight_series) and all(s["red"][t] for s in straight_series)
-        along_red = bool(along_series) and all(s["red"][t] for s in along_series)
-        if cross_red and along_red:
-            out[t] = int(WalkState.HELD)
-        else:
-            out[t] = int(WalkState.UNKNOWN)
+        elif any(s["green"][t] for s in along_series):
+            out[t] = int(WalkState.FREE)
     return out
 
 
@@ -667,8 +638,10 @@ def walk_series(ctx: ScenarioContext, crosswalk_id: int) -> np.ndarray:
     """(91,) ``WalkState`` of one crosswalk.
 
     HELD while traffic going straight across it, or turning across it on a
-    protected arrow, has the green. Also HELD while both that traffic and the
-    traffic running along the crosswalk have red (another phase or all-red).
-    A turn that crosses it on a round green says nothing.
+    protected arrow, has a recorded green; an imputed green is not enough.
+    FREE while traffic running along the crosswalk has the green.
+    Everything else is UNKNOWN, also when all vehicles have red: that is an
+    all-red pause or a phase for people only, and the signals do not tell which.
+    A turn that crosses it on a round green says nothing: it must give way.
     """
     return _walk_series_with_options(ctx, crosswalk_id, allow_imputed=True)

@@ -106,7 +106,7 @@ def test_right_round_green_turn_does_not_hold_crosswalk_103():
     assert _unique(walk_series(ctx2, 103)) == {int(WalkState.FREE)}
 
 
-def test_both_crossing_and_along_red_holds():
+def test_all_red_says_nothing():
     ctx, _ = _build_scene(
         {
             5: SignalState.STOP,
@@ -115,7 +115,7 @@ def test_both_crossing_and_along_red_holds():
             8: SignalState.STOP,
         }
     )
-    assert _unique(walk_series(ctx, 100)) == {int(WalkState.HELD)}
+    assert _unique(walk_series(ctx, 100)) == {int(WalkState.UNKNOWN)}
 
 
 def test_one_group_red_and_other_unknown_is_unknown():
@@ -156,16 +156,15 @@ def test_mid_record_change_and_yellow_resolution():
     # After the crossing turns red and along turns green, people are free.
     assert np.all(states[35:] == int(WalkState.FREE))
 
-    # Before the change: crossing red + along red => HELD.
+    # All red: a pause or a phase for people only, the signals do not tell.
     along2 = np.full(N_STEPS, int(SignalState.STOP), dtype=np.int8)
     ctx2, _ = _build_scene({5: SignalState.STOP, 6: along2})
-    assert _unique(walk_series(ctx2, 100)) == {int(WalkState.HELD)}
+    assert _unique(walk_series(ctx2, 100)) == {int(WalkState.UNKNOWN)}
 
 
-def test_imputed_color_used_but_imputed_arrow_is_not_protected():
-    # Imputed green on a straight crossing lane identifies the colour.
+def test_imputed_green_never_holds():
     ctx, _ = _build_scene({}, imputed={5: SignalState.GO})
-    assert _unique(walk_series(ctx, 100)) == {int(WalkState.HELD)}
+    assert _unique(walk_series(ctx, 100)) == {int(WalkState.UNKNOWN)}
 
     # Imputed green on a turning lane cannot distinguish arrow from round.
     ctx2, _ = _build_scene({}, imputed={9: SignalState.ARROW_GO})
@@ -205,7 +204,7 @@ def test_imputed_green_conflicting_with_red_crossing_lane_is_not_held():
     assert _unique(walk_series(ctx3, 100)) == {int(WalkState.UNKNOWN)}
 
 
-def test_imputed_red_in_both_groups_holds():
+def test_imputed_all_red_says_nothing():
     # No recorded signals; imputed says both crossing and along are red.
     ctx, _ = _build_scene(
         {},
@@ -216,7 +215,7 @@ def test_imputed_red_in_both_groups_holds():
             8: SignalState.STOP,
         },
     )
-    assert _unique(walk_series(ctx, 100)) == {int(WalkState.HELD)}
+    assert _unique(walk_series(ctx, 100)) == {int(WalkState.UNKNOWN)}
 
 
 def test_non_intersection_crosswalk_without_signals_is_unknown():
