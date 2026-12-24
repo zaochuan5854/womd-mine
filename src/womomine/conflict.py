@@ -37,8 +37,8 @@ import shapely
 from scipy import ndimage
 from shapely.geometry import LineString, Point, Polygon
 
-from womomine import kinematics
-from womomine.types import AgentType, Scenario
+from womomine import geometry, kinematics
+from womomine.types import Scenario
 
 if TYPE_CHECKING:
     from womomine.lanes import CandidatePath
@@ -132,14 +132,6 @@ class ConflictConfig:
 
 DEFAULT_CONFIG = ConflictConfig()
 
-_AGENT_DEFAULT_SIZE = {
-    int(AgentType.VEHICLE): (4.5, 1.9),
-    int(AgentType.PEDESTRIAN): (0.6, 0.6),
-    int(AgentType.CYCLIST): (1.8, 0.6),
-    int(AgentType.OTHER): (1.0, 1.0),
-    int(AgentType.UNSET): (1.0, 1.0),
-}
-
 
 @dataclass
 class _Boxes:
@@ -153,35 +145,6 @@ class _Boxes:
     corners: np.ndarray  # (T, 4, 2) float64
 
 
-def _agent_size(agents: Any, agent: int) -> tuple[float, float]:
-    size = np.asarray(agents.size[agent], dtype=np.float64).reshape(2)
-    fallback = _AGENT_DEFAULT_SIZE.get(int(agents.types[agent]), (4.5, 1.9))
-    length = float(size[0]) if np.isfinite(size[0]) and size[0] > 0 else fallback[0]
-    width = float(size[1]) if np.isfinite(size[1]) and size[1] > 0 else fallback[1]
-    return length, width
-
-
-def _box_corners(
-    centers: np.ndarray,
-    u: np.ndarray,
-    v: np.ndarray,
-    half_l: float,
-    half_w: float,
-) -> np.ndarray:
-    c = centers
-    ul = u * half_l
-    vl = v * half_w
-    return np.stack(
-        [
-            c + ul + vl,
-            c - ul + vl,
-            c - ul - vl,
-            c + ul - vl,
-        ],
-        axis=1,
-    )
-
-
 def _make_boxes(
     interp: kinematics.InterpolationResult,
     agent: int,
@@ -190,7 +153,7 @@ def _make_boxes(
 ) -> _Boxes:
     valid = np.asarray(interp.valid[agent], dtype=bool)
     steps = np.flatnonzero(valid)
-    length, width = _agent_size(agents, agent)
+    length, width = geometry.agent_size(agents, agent)
     half_l = 0.5 * length
     half_w = 0.5 * width
     if steps.size == 0:
@@ -209,7 +172,7 @@ def _make_boxes(
     heading = np.asarray(interp.heading[agent, steps], dtype=np.float64)
     u = np.stack([np.cos(heading), np.sin(heading)], axis=1)
     v = np.stack([-np.sin(heading), np.cos(heading)], axis=1)
-    corners = _box_corners(xy, u, v, half_l, half_w)
+    corners = geometry.box_corners(xy, u, v, half_l, half_w)
     return _Boxes(
         steps=steps,
         centers=xy,
@@ -263,17 +226,11 @@ def _overlap_pairs(
 
     def depth_axis(axis: np.ndarray) -> np.ndarray:
         proj_d = np.abs(np.sum(d * axis, axis=1))
-        proj_s = np.abs(np.sum(axis * us, axis=1)) * hs_l + np.abs(
-            np.sum(axis * vs, axis=1)
-        ) * hs_w
-        proj_o = np.abs(np.sum(axis * uo, axis=1)) * ho_l + np.abs(
-            np.sum(axis * vo, axis=1)
-        ) * ho_w
+        proj_s = np.abs(np.sum(axis * us, axis=1)) * hs_l + np.abs(np.sum(axis * vs, axis=1)) * hs_w
+        proj_o = np.abs(np.sum(axis * uo, axis=1)) * ho_l + np.abs(np.sum(axis * vo, axis=1)) * ho_w
         return proj_s + proj_o - proj_d
 
-    depth = np.minimum.reduce(
-        [depth_axis(us), depth_axis(vs), depth_axis(uo), depth_axis(vo)]
-    )
+    depth = np.minimum.reduce([depth_axis(us), depth_axis(vs), depth_axis(uo), depth_axis(vo)])
     keep = depth > config.overlap_eps_m
     if not np.any(keep):
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
@@ -309,19 +266,6 @@ def _select_first_cluster(
     return subj_steps[keep], opp_steps[keep]
 
 
-def _largest_polygon(geom: Any) -> Polygon | None:
-    if geom is None or geom.is_empty:
-        return None
-    if isinstance(geom, Polygon):
-        if geom.area > 0:
-            return geom
-        return None
-    parts = [p for p in shapely.get_parts(geom) if isinstance(p, Polygon) and p.area > 0]
-    if not parts:
-        return None
-    return max(parts, key=lambda p: p.area)
-
-
 def _region_from_cluster(
     sb: _Boxes,
     ob: _Boxes,
@@ -347,47 +291,27 @@ def _region_from_cluster(
         centers = boxes.centers[sel]
         headings = boxes.headings[sel]
         if centers.shape[0] == 1:
-            return _box_at_pose(
-                centers[0], float(headings[0]), boxes.half_l, boxes.half_w
-            )
+            return geometry.box_at_pose(centers[0], float(headings[0]), boxes.half_l, boxes.half_w)
         # If all selected centers coincide, fall back to the oriented box.
         if float(np.max(np.linalg.norm(centers - centers[0], axis=1))) < 1e-6:
-            return _box_at_pose(
-                centers[0], float(headings[0]), boxes.half_l, boxes.half_w
-            )
-        poly = _path_sweep(centers, boxes.half_l, boxes.half_w, config)
+            return geometry.box_at_pose(centers[0], float(headings[0]), boxes.half_l, boxes.half_w)
+        poly = geometry.swept_path(
+            centers, boxes.half_l, boxes.half_w, config.path_buffer_quad_segs
+        )
         if poly is not None:
             return poly
-        return _box_at_pose(centers[0], float(headings[0]), boxes.half_l, boxes.half_w)
+        return geometry.box_at_pose(centers[0], float(headings[0]), boxes.half_l, boxes.half_w)
 
     s_sweep = sweep_boxes(sb, subj_steps)
     o_sweep = sweep_boxes(ob, opp_steps)
     if s_sweep is None or o_sweep is None:
         return None
     region = s_sweep.intersection(o_sweep)
-    return _largest_polygon(shapely.make_valid(region))
+    return geometry.largest_polygon(shapely.make_valid(region))
 
 
 def _polygon_to_array(poly: Polygon) -> np.ndarray:
     return np.asarray(poly.exterior.coords, dtype=np.float64)
-
-
-def _box_at_pose(
-    center: np.ndarray,
-    heading: float,
-    half_l: float,
-    half_w: float,
-) -> Polygon:
-    u = np.array([np.cos(heading), np.sin(heading)], dtype=np.float64)
-    v = np.array([-np.sin(heading), np.cos(heading)], dtype=np.float64)
-    corners = _box_corners(
-        np.asarray(center, dtype=np.float64).reshape(1, 2),
-        u.reshape(1, 2),
-        v.reshape(1, 2),
-        half_l,
-        half_w,
-    )[0]
-    return Polygon(corners)
 
 
 def _interp_pose(
@@ -413,7 +337,7 @@ def _overlap_area_at(
     tau: float,
 ) -> float:
     center, heading = _interp_pose(boxes, pos_a, pos_b, tau)
-    box = _box_at_pose(center, heading, boxes.half_l, boxes.half_w)
+    box = geometry.box_at_pose(center, heading, boxes.half_l, boxes.half_w)
     return float(box.intersection(region_poly).area)
 
 
@@ -464,7 +388,10 @@ def _region_interval(
             lo, hi = 0.0, 1.0
             for _ in range(6):
                 mid = 0.5 * (lo + hi)
-                if _overlap_area_at(boxes, region_poly, prev_pos, first_pos, mid) > config.area_eps_m2:
+                if (
+                    _overlap_area_at(boxes, region_poly, prev_pos, first_pos, mid)
+                    > config.area_eps_m2
+                ):
                     hi = mid
                 else:
                     lo = mid
@@ -482,7 +409,10 @@ def _region_interval(
             lo, hi = 0.0, 1.0
             for _ in range(6):
                 mid = 0.5 * (lo + hi)
-                if _overlap_area_at(boxes, region_poly, last_pos, next_pos, mid) > config.area_eps_m2:
+                if (
+                    _overlap_area_at(boxes, region_poly, last_pos, next_pos, mid)
+                    > config.area_eps_m2
+                ):
                     lo = mid
                 else:
                     hi = mid
@@ -841,9 +771,7 @@ def _first_valid_step(interp: kinematics.InterpolationResult, agent: int) -> int
     return int(valid[0]) if valid.size else None
 
 
-def _last_valid_step_for(
-    interp: kinematics.InterpolationResult, agent: int
-) -> int | None:
+def _last_valid_step_for(interp: kinematics.InterpolationResult, agent: int) -> int | None:
     valid = np.flatnonzero(np.asarray(interp.valid[agent], dtype=bool))
     return int(valid[-1]) if valid.size else None
 
@@ -953,9 +881,7 @@ def _approach_info(
             pos, _ = _polyline_sample(pts, max(0.0, s0 - config.fallback_pre_distance_m))
             pre_position = pos
 
-    return _ApproachInfo(
-        pre_heading, post_heading, pre_position, pre_observed, post_observed
-    )
+    return _ApproachInfo(pre_heading, post_heading, pre_position, pre_observed, post_observed)
 
 
 def _unit_xy(xy: np.ndarray) -> np.ndarray | None:
@@ -1073,13 +999,7 @@ def _lane_pred_count(lane_map: dict[int, Any], lane_id: int) -> int:
     lane = lane_map.get(int(lane_id))
     if lane is None:
         return 0
-    return len(
-        {
-            int(v)
-            for v in lane.entry_lanes
-            if int(v) in lane_map and int(v) != int(lane_id)
-        }
-    )
+    return len({int(v) for v in lane.entry_lanes if int(v) in lane_map and int(v) != int(lane_id)})
 
 
 def _chain_back(
@@ -1102,9 +1022,7 @@ def _chain_back(
         if p == c:
             j -= 1
             continue
-        if (accept_previous and not accepted) or _lane_continuous(
-            lane_map, p, c, config
-        ):
+        if (accept_previous and not accepted) or _lane_continuous(lane_map, p, c, config):
             chain.insert(0, p)
             accepted = False
             j -= 1
@@ -1148,9 +1066,9 @@ def _classify_same_direction_lanes(
             if lane is None:
                 lane_points_cache[lid] = None
             else:
-                lane_points_cache[lid] = np.asarray(
-                    lane.centerline, dtype=np.float64
-                ).reshape(-1, 2)
+                lane_points_cache[lid] = np.asarray(lane.centerline, dtype=np.float64).reshape(
+                    -1, 2
+                )
         pts = lane_points_cache[lid]
         if pts is None or pts.shape[0] == 0:
             return 1e9
@@ -1185,22 +1103,14 @@ def _classify_same_direction_lanes(
     if best is None:
         return None
     _, i_best, j_best = best
-    chain_s, incoming_s, changed_s = _chain_back(
-        lane_map, runs_s, i_best, config
-    )
-    chain_o, incoming_o, changed_o = _chain_back(
-        lane_map, runs_o, j_best, config
-    )
+    chain_s, incoming_s, changed_s = _chain_back(lane_map, runs_s, i_best, config)
+    chain_o, incoming_o, changed_o = _chain_back(lane_map, runs_o, j_best, config)
 
     if changed_s and changed_o and incoming_s == incoming_o:
         # Both changed into the shared lane from the same previous lane: they
         # were on the same path before as well (e.g. successive lane changes).
-        chain_s, _, _ = _chain_back(
-            lane_map, runs_s, i_best, config, accept_previous=True
-        )
-        chain_o, _, _ = _chain_back(
-            lane_map, runs_o, j_best, config, accept_previous=True
-        )
+        chain_s, _, _ = _chain_back(lane_map, runs_s, i_best, config, accept_previous=True)
+        chain_o, _, _ = _chain_back(lane_map, runs_o, j_best, config, accept_previous=True)
         changed_s = changed_o = False
     if changed_s or changed_o:
         # At least one agent came from a different lane/approach into the
@@ -1209,11 +1119,7 @@ def _classify_same_direction_lanes(
 
     # Compare continuous upstream chains ending at the shared lane.
     k = 0
-    while (
-        k < len(chain_s)
-        and k < len(chain_o)
-        and chain_s[-1 - k] == chain_o[-1 - k]
-    ):
+    while k < len(chain_s) and k < len(chain_o) and chain_s[-1 - k] == chain_o[-1 - k]:
         k += 1
     if k == min(len(chain_s), len(chain_o)):
         # One chain is a suffix of the other (or they are equal).  This is the
@@ -1245,12 +1151,7 @@ def _fallback_same_direction_kind(
     if info_s.pre_position is not None and info_o.pre_position is not None:
         rel = info_o.pre_position - info_s.pre_position
         if info_s.pre_heading is not None:
-            lateral = float(
-                abs(
-                    info_s.pre_heading[0] * rel[1]
-                    - info_s.pre_heading[1] * rel[0]
-                )
-            )
+            lateral = float(abs(info_s.pre_heading[0] * rel[1] - info_s.pre_heading[1] * rel[0]))
     if lateral is not None and lateral < config.fallback_lateral_m:
         confident = bool(info_s.pre_observed and info_o.pre_observed)
         return ConflictKind.FOLLOWING, confident
@@ -1286,9 +1187,7 @@ def _fallback_same_direction_kind(
     if lateral is not None:
         return ConflictKind.MERGING, bool(info_s.pre_observed and info_o.pre_observed)
     # No usable positions/directions: cannot separate the two cases.
-    return ConflictKind.MERGING, bool(
-        info_s.pre_observed and info_o.pre_observed
-    )
+    return ConflictKind.MERGING, bool(info_s.pre_observed and info_o.pre_observed)
 
 
 def _classify_kind(
@@ -1308,12 +1207,8 @@ def _classify_kind(
     lane_track_o: Any | None = None,
     lane_map: dict[int, Any] | None = None,
 ) -> tuple[ConflictKind, bool]:
-    info_s = _approach_info(
-        interp, subject, enter_s, exit_s, region_poly, fallback_s, config
-    )
-    info_o = _approach_info(
-        interp, opponent, enter_o, exit_o, region_poly, fallback_o, config
-    )
+    info_s = _approach_info(interp, subject, enter_s, exit_s, region_poly, fallback_s, config)
+    info_o = _approach_info(interp, opponent, enter_o, exit_o, region_poly, fallback_o, config)
     pre_s, post_s = info_s.pre_heading, info_s.post_heading
     pre_o, post_o = info_o.pre_heading, info_o.post_heading
     if pre_s is None or pre_o is None or post_s is None or post_o is None:
@@ -1327,18 +1222,14 @@ def _classify_kind(
     after_same_heading = after_angle < config.heading_same_rad
 
     if before_opposite and after_opposite:
-        return ConflictKind.ONCOMING, bool(
-            info_s.pre_observed and info_o.pre_observed
-        )
+        return ConflictKind.ONCOMING, bool(info_s.pre_observed and info_o.pre_observed)
     lateral = None
     if info_s.pre_position is not None and info_o.pre_position is not None:
         rel = info_o.pre_position - info_s.pre_position
         lateral = float(abs(pre_s[0] * rel[1] - pre_s[1] * rel[0]))
     before_same_heading = before_angle < config.heading_same_rad
     before_same_column = (
-        before_same_heading
-        and lateral is not None
-        and lateral < config.same_column_lateral_m
+        before_same_heading and lateral is not None and lateral < config.same_column_lateral_m
     )
 
     if after_same_heading:
@@ -1357,28 +1248,18 @@ def _classify_kind(
             if lane_result is not None:
                 return lane_result
         if before_same_column:
-            return ConflictKind.FOLLOWING, bool(
-                info_s.pre_observed and info_o.pre_observed
-            )
-        return _fallback_same_direction_kind(
-            interp, subject, opponent, info_s, info_o, config
-        )
+            return ConflictKind.FOLLOWING, bool(info_s.pre_observed and info_o.pre_observed)
+        return _fallback_same_direction_kind(interp, subject, opponent, info_s, info_o, config)
     if before_same_column:
-        return ConflictKind.FOLLOWING, bool(
-            info_s.pre_observed and info_o.pre_observed
-        )
+        return ConflictKind.FOLLOWING, bool(info_s.pre_observed and info_o.pre_observed)
     if before_opposite:
         # e.g. oncoming straight vehicle versus a turning vehicle
-        return ConflictKind.CROSSING, bool(
-            info_s.pre_observed and info_o.pre_observed
-        )
+        return ConflictKind.CROSSING, bool(info_s.pre_observed and info_o.pre_observed)
     if (
         config.heading_same_rad <= before_angle <= config.heading_opposite_rad
         or config.heading_same_rad <= after_angle <= config.heading_opposite_rad
     ):
-        return ConflictKind.CROSSING, bool(
-            info_s.pre_observed and info_o.pre_observed
-        )
+        return ConflictKind.CROSSING, bool(info_s.pre_observed and info_o.pre_observed)
     return ConflictKind.OTHER, bool(info_s.pre_observed and info_o.pre_observed)
 
 
@@ -1547,7 +1428,7 @@ def _restrict_same_path_region(
             dtype=np.float64,
         )
         clipped = poly.intersection(Polygon(corners))
-        candidate = _largest_polygon(shapely.make_valid(clipped))
+        candidate = geometry.largest_polygon(shapely.make_valid(clipped))
         if candidate is None or candidate.area <= config.area_eps_m2:
             continue
         best = candidate
@@ -1560,45 +1441,6 @@ def _restrict_same_path_region(
 
 # ---------------------------------------------------------------------------
 # Potential conflicts from CandidatePath sweeps
-
-
-def _sweep_endpoint_extension(points: np.ndarray, half_l: float) -> np.ndarray | None:
-    if points.shape[0] < 2:
-        return None
-    seg = np.diff(points, axis=0)
-    lens = np.linalg.norm(seg, axis=1)
-    keep = lens > 1e-9
-    if not np.any(keep):
-        return None
-    first_k = int(np.flatnonzero(keep)[0])
-    last_k = int(np.flatnonzero(keep)[-1])
-    u0 = seg[first_k] / lens[first_k]
-    u1 = seg[last_k] / lens[last_k]
-    out = points.copy()
-    out[0] = points[0] - u0 * half_l
-    out[-1] = points[-1] + u1 * half_l
-    return out
-
-
-def _path_sweep(
-    points: np.ndarray,
-    half_l: float,
-    half_w: float,
-    config: ConflictConfig,
-) -> Polygon | None:
-    extended = _sweep_endpoint_extension(points, half_l)
-    if extended is None:
-        return None
-    line = LineString(extended)
-    if line.is_empty:
-        return None
-    geom = line.buffer(
-        half_w,
-        cap_style="flat",
-        join_style="round",
-        quad_segs=config.path_buffer_quad_segs,
-    )
-    return _largest_polygon(geom)
 
 
 def _observed_sweep(
@@ -1621,10 +1463,10 @@ def _observed_sweep(
                 t = int(run[0])
                 xy = np.asarray(interp.xy[agent, t], dtype=np.float64)
                 h = float(interp.heading[agent, t])
-                polys.append(_box_at_pose(xy, h, half_l, half_w))
+                polys.append(geometry.box_at_pose(xy, h, half_l, half_w))
             else:
                 pts = np.asarray(interp.xy[agent, run], dtype=np.float64)
-                poly = _path_sweep(pts, half_l, half_w, config)
+                poly = geometry.swept_path(pts, half_l, half_w, config.path_buffer_quad_segs)
                 if poly is not None:
                     polys.append(poly)
             run_start = k
@@ -1655,9 +1497,7 @@ class _AgentRouteEntry:
     options: list[_PathOption]
     obs_bbox: tuple[float, float, float, float] | None
     supplied: Any = None
-    option_bboxes: list[tuple[float, float, float, float] | None] = field(
-        default_factory=list
-    )
+    option_bboxes: list[tuple[float, float, float, float] | None] = field(default_factory=list)
     routes: list[_RouteSweep] | None = None
 
 
@@ -1709,14 +1549,10 @@ def _last_valid_step(interp: kinematics.InterpolationResult, agent: int) -> int 
     return int(valid[-1])
 
 
-_ROUTE_CACHE: dict[
-    int, tuple[weakref.ReferenceType[Any], float, dict[Any, _AgentRouteEntry]]
-] = {}
+_ROUTE_CACHE: dict[int, tuple[weakref.ReferenceType[Any], float, dict[Any, _AgentRouteEntry]]] = {}
 
 
-def _route_cache_for(
-    scenario: Scenario, config: ConflictConfig
-) -> dict[Any, _AgentRouteEntry]:
+def _route_cache_for(scenario: Scenario, config: ConflictConfig) -> dict[Any, _AgentRouteEntry]:
     key = id(scenario)
     cached = _ROUTE_CACHE.get(key)
     if cached is not None and cached[0]() is scenario and cached[1] == config.max_gap_s:
@@ -1772,16 +1608,7 @@ def _points_sweep_bbox(
     half_l: float,
     half_w: float,
 ) -> tuple[float, float, float, float] | None:
-    extended = _sweep_endpoint_extension(points, half_l)
-    if extended is None:
-        return None
-    margin = half_w + 1e-3
-    return (
-        float(np.min(extended[:, 0]) - margin),
-        float(np.min(extended[:, 1]) - margin),
-        float(np.max(extended[:, 0]) + margin),
-        float(np.max(extended[:, 1]) + margin),
-    )
+    return geometry.swept_path_bounds(points, half_l, half_w, margin=1e-3)
 
 
 def _observed_end_direction(
@@ -1881,10 +1708,7 @@ def _get_agent_route_entry(
         options=options,
         obs_bbox=_observed_bbox(interp, agent, half_l, half_w),
         supplied=supplied,
-        option_bboxes=[
-            _points_sweep_bbox(option.points, half_l, half_w)
-            for option in options
-        ],
+        option_bboxes=[_points_sweep_bbox(option.points, half_l, half_w) for option in options],
     )
     cache[key] = entry
     return entry
@@ -1915,7 +1739,9 @@ def _ensure_entry_routes(
             )
     else:
         for option in entry.options:
-            p_sweep = _path_sweep(option.points, half_l, half_w, config)
+            p_sweep = geometry.swept_path(
+                option.points, half_l, half_w, config.path_buffer_quad_segs
+            )
             if p_sweep is None:
                 continue
             geom = p_sweep if obs is None else shapely.union_all([obs, p_sweep])
@@ -1944,9 +1770,7 @@ def _entry_overlaps_bounds(
     bboxes.extend(bb for bb in entry.option_bboxes if bb is not None)
     if not bboxes:
         return False
-    return any(
-        _bounds_overlap(bb, bounds) for bb in bboxes for bounds in bounds_list
-    )
+    return any(_bounds_overlap(bb, bounds) for bb in bboxes for bounds in bounds_list)
 
 
 def _subject_route_sweeps(
@@ -1962,9 +1786,7 @@ def _subject_route_sweeps(
     half_l, half_w = boxes_s.half_l, boxes_s.half_w
     if route_cache is None:
         route_cache = {}
-    entry = _get_agent_route_entry(
-        interp, subject, paths, config, route_cache, half_l, half_w
-    )
+    entry = _get_agent_route_entry(interp, subject, paths, config, route_cache, half_l, half_w)
     if entry is None:
         return []
     return _ensure_entry_routes(entry, interp, subject, config, half_l, half_w)
@@ -1981,17 +1803,13 @@ def _largest_polygon_if_needed(geom: Any) -> Any | None:
     return shapely.union_all(parts)
 
 
-def _bbox_distance_to_points(
-    bounds: tuple[float, float, float, float], xy: np.ndarray
-) -> float:
+def _bbox_distance_to_points(bounds: tuple[float, float, float, float], xy: np.ndarray) -> float:
     dx = np.maximum(np.maximum(bounds[0] - xy[:, 0], 0.0), xy[:, 0] - bounds[2])
     dy = np.maximum(np.maximum(bounds[1] - xy[:, 1], 0.0), xy[:, 1] - bounds[3])
     return float(np.min(np.hypot(dx, dy)))
 
 
-def _track_for(
-    lane_tracks: Callable[[int], Any] | None, agent: int
-) -> Any | None:
+def _track_for(lane_tracks: Callable[[int], Any] | None, agent: int) -> Any | None:
     if lane_tracks is None:
         return None
     try:
@@ -2022,17 +1840,13 @@ def _find_potential(
     half_l_o, half_w_o = boxes_o.half_l, boxes_o.half_w
     if route_cache is None:
         route_cache = {}
-    entry = _get_agent_route_entry(
-        interp, opponent, paths, config, route_cache, half_l_o, half_w_o
-    )
+    entry = _get_agent_route_entry(interp, opponent, paths, config, route_cache, half_l_o, half_w_o)
     if entry is None:
         return None
     subject_bounds = [r.bounds for r in subject_routes]
     if not _entry_overlaps_bounds(entry, subject_bounds):
         return None
-    all_opp_routes = _ensure_entry_routes(
-        entry, interp, opponent, config, half_l_o, half_w_o
-    )
+    all_opp_routes = _ensure_entry_routes(entry, interp, opponent, config, half_l_o, half_w_o)
     opp_routes = [
         route
         for route in all_opp_routes
@@ -2051,8 +1865,7 @@ def _find_potential(
         return keys
 
     path_ambiguous = (
-        len(_distinct_lane_keys(subject_routes)) > 1
-        or len(_distinct_lane_keys(opp_routes)) > 1
+        len(_distinct_lane_keys(subject_routes)) > 1 or len(_distinct_lane_keys(opp_routes)) > 1
     )
 
     last_valid_s = _last_valid_step(interp, subject)
@@ -2097,7 +1910,7 @@ def _find_potential(
             if _bbox_distance_to_points(overlap_bounds, xy_o) > reach_o:
                 continue
             region = sr.geom.intersection(opp_route.geom)
-            poly = _largest_polygon(shapely.make_valid(region))
+            poly = geometry.largest_polygon(shapely.make_valid(region))
             if poly is None or poly.area < config.potential_region_min_area_m2:
                 continue
             pb = poly.bounds
@@ -2138,20 +1951,14 @@ def _find_potential(
             lane_map=lane_map,
         )
         if kind in (ConflictKind.MERGING, ConflictKind.FOLLOWING):
-            direction_agent = (
-                subject if first in (None, "subject") else opponent
-            )
+            direction_agent = subject if first in (None, "subject") else opponent
             ref_step = (
                 enter_s
                 if direction_agent == subject and enter_s is not None
                 else (
                     exit_s
                     if direction_agent == subject and exit_s is not None
-                    else (
-                        enter_o
-                        if enter_o is not None
-                        else exit_o
-                    )
+                    else (enter_o if enter_o is not None else exit_o)
                 )
             )
             direction = _motion_direction(
@@ -2161,7 +1968,7 @@ def _find_potential(
                 config,
                 sr.points if direction_agent == subject else opp_route.points,
             )
-            lead_len = _agent_size(scenario.agents, direction_agent)[0]
+            lead_len = geometry.agent_size(scenario.agents, direction_agent)[0]
             restricted = _restrict_same_path_region(
                 poly,
                 direction,
@@ -2173,9 +1980,7 @@ def _find_potential(
                 poly = restricted
                 enter_s, exit_s = _region_interval(boxes_s, s_geoms, poly, config)
                 enter_o, exit_o = _region_interval(boxes_o, o_geoms, poly, config)
-                first, pet = _first_and_pet(
-                    enter_s, exit_s, enter_o, exit_o, config.dt
-                )
+                first, pet = _first_and_pet(enter_s, exit_s, enter_o, exit_o, config.dt)
         return Conflict(
             subject=subject,
             opponent=opponent,
@@ -2209,7 +2014,9 @@ def _find_potential(
 
 _INTERP_CACHE: dict[
     int,
-    tuple[weakref.ReferenceType[Any], float, Any, kinematics.InterpolationResult, dict[int, _Boxes]],
+    tuple[
+        weakref.ReferenceType[Any], float, Any, kinematics.InterpolationResult, dict[int, _Boxes]
+    ],
 ] = {}
 
 
@@ -2293,9 +2100,7 @@ def find_conflicts(
     subject_routes: list[_RouteSweep] | None = None
     conflicts: list[Conflict] = []
     lane_map = (
-        _lane_map_for(scenario, graph)
-        if lane_tracks is not None or graph is not None
-        else None
+        _lane_map_for(scenario, graph) if lane_tracks is not None or graph is not None else None
     )
     track_cache: dict[int, Any] = {}
 
@@ -2316,9 +2121,7 @@ def find_conflicts(
         realized_conflict: Conflict | None = None
         if pairs_i.size:
             first_i, first_j = _select_first_cluster(pairs_i, pairs_j, config)
-            poly = _region_from_cluster(
-                boxes_s, boxes_o, first_i, first_j, config
-            )
+            poly = _region_from_cluster(boxes_s, boxes_o, first_i, first_j, config)
             if poly is not None and poly.area >= config.min_realized_region_area_m2:
                 o_geoms = _box_geoms(boxes_o)
                 enter_s, exit_s = _region_interval(boxes_s, s_geoms, poly, config)
@@ -2353,21 +2156,13 @@ def find_conflicts(
                     )
                     valid_region = True
                     if kind in (ConflictKind.MERGING, ConflictKind.FOLLOWING):
-                        direction_agent = (
-                            subject if first in (None, "subject") else opponent
-                        )
+                        direction_agent = subject if first in (None, "subject") else opponent
                         if direction_agent == subject:
-                            ref_step = (
-                                enter_s if enter_s is not None else exit_s
-                            )
+                            ref_step = enter_s if enter_s is not None else exit_s
                         else:
-                            ref_step = (
-                                enter_o if enter_o is not None else exit_o
-                            )
-                        direction = _motion_direction(
-                            interp, direction_agent, ref_step, config
-                        )
-                        lead_len = _agent_size(agents, direction_agent)[0]
+                            ref_step = enter_o if enter_o is not None else exit_o
+                        direction = _motion_direction(interp, direction_agent, ref_step, config)
+                        lead_len = geometry.agent_size(agents, direction_agent)[0]
                         join_point = None
                         if direction is not None:
                             join_point = _trajectory_join_point(
@@ -2387,18 +2182,12 @@ def find_conflicts(
                             join_point=join_point,
                             join_shift_min_m=0.75 * lead_len,
                         )
-                        if (
-                            restricted.area < config.min_realized_region_area_m2
-                        ):
+                        if restricted.area < config.min_realized_region_area_m2:
                             valid_region = False
                         else:
                             poly = restricted
-                            enter_s, exit_s = _region_interval(
-                                boxes_s, s_geoms, poly, config
-                            )
-                            enter_o, exit_o = _region_interval(
-                                boxes_o, o_geoms, poly, config
-                            )
+                            enter_s, exit_s = _region_interval(boxes_s, s_geoms, poly, config)
+                            enter_o, exit_o = _region_interval(boxes_o, o_geoms, poly, config)
                             first, pet = _first_and_pet(
                                 enter_s,
                                 exit_s,
