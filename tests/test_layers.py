@@ -19,7 +19,10 @@ FORBIDDEN: dict[str, set[str]] = {
     | JUDGEMENTS
     | {"geometry", "kinematics", "lanes", "signals", "context", "behavior", "events", "types"},
     "crosswalk_signals": FACTS | JUDGEMENTS | {"behavior", "events"},
-    "lane_paths": FACTS | JUDGEMENTS | {"behavior", "events"},
+    "lane_paths": FACTS | JUDGEMENTS | {"behavior", "events", "heading_swings"},
+    "heading_swings": FACTS | JUDGEMENTS | {"behavior", "events"},
+    "speed_phases": FACTS | JUDGEMENTS | {"behavior", "events", "lane_paths"},
+    "free_motion": FACTS | JUDGEMENTS | {"behavior", "events", "signals", "crosswalk_signals"},
     "maneuvers": JUDGEMENTS | {"behavior"},
     "lane_order": JUDGEMENTS | {"maneuvers", "behavior"},
     "regions": JUDGEMENTS | {"maneuvers", "behavior"},

@@ -146,6 +146,9 @@ class Conflict:
 | 並び | `lane_order` | その道筋で、すぐ前とすぐ後ろにいるのは誰か | 相手として数えるか |
 | 動作 | `maneuvers.turns`、`.lane_changes`、`.merges` | その車両は何をしたか | 相手の有無、影響、理由 |
 | 道筋 | `lane_paths` | 途切れない1本の中心線はどれか。隣は別のレーンか、分岐・合流か | 車両が何をしたか |
+| 動き | `heading_swings` | 道筋に対して向きがいつ振れ、いつ平行に戻ったか | それが車線変更か |
+| 動き | `speed_phases` | いつ減速し、待ち、発進したか | なぜ速度が変わったか |
+| 動き | `free_motion` | 誰もいなければどう進んだか | 実際に反応したか |
 | 基礎 | `kernels`、`lanes`、`signals`、`crosswalk_signals`、`behavior`、`kinematics`、`geometry`、`context` | 位置、速度、レーン、信号、形 | 上のすべて |
 
 - 型と関数の取り決めは、各モジュールのコードと説明文を正とする。
