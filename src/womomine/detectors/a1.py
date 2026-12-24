@@ -277,7 +277,10 @@ def _region_for_option(
     option: _RouteOption,
 ) -> np.ndarray | None:
     if option.kind == "right" and _same_exit_lane(ctx, subject_turn, option):
-        return regions.joining_region(ctx, subject, subject_route, opponent, option.points)
+        # Opposite approaches into one exit lane: a join by construction.
+        return regions.joining_region(
+            ctx, subject, subject_route, opponent, option.points, known_join=True
+        )
     return regions.crossing_region(ctx, subject, subject_route, opponent, option.points)
 
 
