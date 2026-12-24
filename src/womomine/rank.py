@@ -40,6 +40,7 @@ EVENT_COLUMNS = (
     "opponents",
     "evidence",
     "outcome",
+    "track_jump",
 )
 SCENE_COLUMNS = (
     "rank",
@@ -267,6 +268,7 @@ def rank_events(
                 ],
                 "evidence": _evidence_list(row),
                 "outcome": str(row.get("outcome", "")),
+                "track_jump": bool(row.get("track_jump", False)),
                 "event": row,
             }
         )
@@ -342,6 +344,7 @@ def _event_table_row(row: Mapping[str, Any]) -> dict[str, str]:
         "opponents": opponents,
         "evidence": ",".join(row["evidence"]),
         "outcome": str(row["outcome"]),
+        "track_jump": "yes" if row["track_jump"] else "",
     }
 
 

@@ -60,6 +60,7 @@ CHAPTER7_FIELDS = {
     "d1_tag",
     "left_censored",
     "right_censored",
+    "track_jump",
 }
 
 

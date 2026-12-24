@@ -348,6 +348,7 @@ _EVENT_PUBLIC_FIELDS: tuple[str, ...] = (
     "d1_tag",
     "left_censored",
     "right_censored",
+    "track_jump",
 )
 
 
@@ -426,6 +427,7 @@ class Event:
     # Quality
     left_censored: bool = False
     right_censored: bool = False
+    track_jump: bool = False
     # Transient conflict region used for deduplication (not serialized).
     region: Any = field(default=None, repr=False, compare=False)
 
@@ -510,6 +512,7 @@ class Event:
             self.d1_tag = True
         self.left_censored = _check_bool(self.left_censored, "left_censored")
         self.right_censored = _check_bool(self.right_censored, "right_censored")
+        self.track_jump = _check_bool(self.track_jump, "track_jump")
 
         if self.event_id is None:
             self.event_id = ""
@@ -554,9 +557,9 @@ class Event:
     def _content_dict(self) -> dict[str, Any]:
         data = self.to_dict()
         data.pop("event_id", None)
-        # Scores are not part of identity: the same event before/after score
-        # introduction keeps its event_id.
+        # How much an event can be trusted is not part of its identity.
         data.pop("score", None)
+        data.pop("track_jump", None)
         for opponent in data.get("opponents", ()):
             if isinstance(opponent, dict):
                 opponent.pop("score", None)
@@ -604,6 +607,7 @@ class Event:
             "d1_tag": bool(self.d1_tag),
             "left_censored": bool(self.left_censored),
             "right_censored": bool(self.right_censored),
+            "track_jump": bool(self.track_jump),
         }
 
     def to_json(self) -> str:
@@ -934,6 +938,7 @@ def _merge_event_group(events: list[Event], region: Any) -> Event:
         d1_tag=any(ev.d1_tag for ev in events),
         left_censored=any(ev.left_censored for ev in events),
         right_censored=any(ev.right_censored for ev in events),
+        track_jump=any(ev.track_jump for ev in events),
         region=region if region is not None else first.region,
         interaction_id=interaction_id or "",
     )
@@ -1209,6 +1214,7 @@ def _deduplicate_labelled(events: Iterable[Event]) -> list[Event]:
             d1_tag=d1_tag,
             left_censored=source_event.left_censored,
             right_censored=source_event.right_censored,
+            track_jump=source_event.track_jump,
             region=region if region is not None else source_event.region,
             interaction_id=interaction_id,
         )

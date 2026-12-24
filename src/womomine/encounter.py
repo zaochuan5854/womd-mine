@@ -30,9 +30,10 @@ from womomine.evidence import (
     assess_opponent,
     summarize,
 )
-from womomine.evidence.score import score_opponent
+from womomine.evidence.score import DEFAULT_SCORE_CONFIG, score_opponent
 from womomine.evidence.types import CAUSE_REJECTIONS as _CAUSE_REJECTIONS
 from womomine.signals import SignalClassification
+from womomine.track_quality import track_jumps
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,33 @@ def _evidence_region(assessments: list[OpponentAssessment]) -> np.ndarray | None
     return regions[0]
 
 
+# One second before the conflict is enough to show the reaction to it.
+_TRACK_LEAD_STEPS = 10
+
+
+def _track_jumps_in_conflict(ctx: ScenarioContext, assessment: OpponentAssessment) -> bool:
+    """Whether either track leaps between just before the conflict and its last passage."""
+    if not assessment.conflict_runs:
+        return False
+    first = int(assessment.conflict_runs[0][0]) - _TRACK_LEAD_STEPS
+    last = float(assessment.conflict_runs[-1][1])
+    for interval in (assessment.subject_interval, assessment.opponent_interval):
+        end = None if interval is None else interval.end
+        last = max(last, np.inf if end is None else end)
+    for agent in (assessment.subject, assessment.opponent):
+        jumps = track_jumps(ctx, agent)
+        if bool(np.any((jumps >= first) & (jumps <= last + 1))):
+            return True
+    return False
+
+
+def _score(ctx: ScenarioContext, encounter: Encounter, assessment: OpponentAssessment) -> float:
+    score = score_opponent(assessment, encounter.evidence_config, encounter.intent_source)
+    if _track_jumps_in_conflict(ctx, assessment):
+        score *= DEFAULT_SCORE_CONFIG.track_jump_factor
+    return score
+
+
 def _d1_tag(summary: EventSummary, config: EvidenceConfig) -> bool:
     if not summary.opponents:
         return False
@@ -164,9 +192,7 @@ def build_event(
         candidate = candidate_by_id.get(int(opponent.id))
         location = candidate.location if candidate is not None else None
         assessment = assessment_by_id[int(opponent.id)]
-        score = score_opponent(
-            assessment, encounter.evidence_config, encounter.intent_source
-        )
+        score = _score(ctx, encounter, assessment)
         opponents.append(replace(opponent, location=location, score=score))
 
     signal_state: int | None = None
@@ -199,6 +225,9 @@ def build_event(
         d1_tag=d1_tag,
         left_censored=left_censored,
         right_censored=right_censored,
+        track_jump=any(
+            _track_jumps_in_conflict(ctx, assessment_by_id[int(o.id)]) for o in summary.opponents
+        ),
         region=_evidence_region(summary.assessments),
     )
 
@@ -352,7 +381,7 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
             continue
         hits.sort(key=lambda item: (item[0], item[1]))
         _slack, condition, actual, relaxed_assessment = hits[0]
-        score = score_opponent(relaxed_assessment, cfg, encounter.intent_source)
+        score = _score(ctx, encounter, relaxed_assessment)
         misses.append(
             NearMiss(
                 split=str(scenario.split),

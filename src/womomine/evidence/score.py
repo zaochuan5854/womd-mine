@@ -46,6 +46,9 @@ class ScoreConfig:
     # M: route certainty when the subject's region entry is not observed.
     observed_intent_factor: float = 0.9  # observed or dedicated_lane route
     inferred_intent_factor: float = 0.7  # inferred route
+    # Q: a leaping track measures two objects as one, so its reactions mean
+    # little; low enough to rank behind every sound pair of similar evidence.
+    track_jump_factor: float = 0.3
 
 
 DEFAULT_SCORE_CONFIG = ScoreConfig()
