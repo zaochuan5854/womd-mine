@@ -14,6 +14,620 @@ from numba import njit
 
 
 @njit(cache=True, parallel=False, fastmath=False)
+def polyline_prepare_core(points, seg, seg_len, cum):
+    """Fill segment vectors, lengths and cumulative arclength in one pass."""
+    n = points.shape[0]
+    cum[0] = 0.0
+    for k in range(n - 1):
+        sx = points[k + 1, 0] - points[k, 0]
+        sy = points[k + 1, 1] - points[k, 1]
+        seg[k, 0] = sx
+        seg[k, 1] = sy
+        length = np.sqrt(sx * sx + sy * sy)
+        seg_len[k] = length
+        cum[k + 1] = cum[k] + length
+
+
+@njit(cache=True, parallel=False, fastmath=False, inline="always")
+def _polyline_locate_one(points, seg, seg_len, cum, next_good, first_idx, last_idx, total, qx, qy):
+    """Closest arclength/lateral offset and pose, matching ``LanePath.locate``."""
+    n = points.shape[0]
+    n_seg = seg.shape[0]
+    best_d2 = np.inf
+    best_k = 0
+    best_t = 0.0
+    best_len = 0.0
+    for k in range(n - 1):
+        px = points[k, 0]
+        py = points[k, 1]
+        sx = points[k + 1, 0] - px
+        sy = points[k + 1, 1] - py
+        l2 = sx * sx + sy * sy
+        seg_len_k = np.sqrt(l2)
+        t = ((qx - px) * sx + (qy - py) * sy) / max(l2, 1e-18)
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        dx = qx - (px + t * sx)
+        dy = qy - (py + t * sy)
+        d2 = dx * dx + dy * dy
+        if d2 < best_d2:
+            best_d2 = d2
+            best_k = k
+            best_t = t
+            best_len = seg_len_k
+    s_val = cum[best_k] + best_t * best_len
+
+    # Closest point at s_val (same piecewise-linear sampling as
+    # geometry.polyline_sample_positions).
+    s_clip = s_val
+    if s_clip < 0.0:
+        s_clip = 0.0
+    elif s_clip > total:
+        s_clip = total
+    k = np.searchsorted(cum, s_clip, side="right") - 1
+    if k < 0:
+        k = 0
+    elif k > n_seg - 1:
+        k = n_seg - 1
+    sx = points[k + 1, 0] - points[k, 0]
+    sy = points[k + 1, 1] - points[k, 1]
+    cum_len = cum[k + 1] - cum[k]
+    local = s_clip - cum[k]
+    scale = local / cum_len if cum_len > 1e-12 else 0.0
+    px = points[k, 0] + scale * sx
+    py = points[k, 1] + scale * sy
+
+    # Tangent of the closest non-degenerate segment (matching locate()).
+    seg_ids = np.searchsorted(cum, s_clip, side="right") - 1
+    if seg_ids < 0:
+        seg_ids = 0
+    elif seg_ids > n_seg - 1:
+        seg_ids = n_seg - 1
+    chosen = next_good[seg_ids]
+    tx = seg[chosen, 0] / seg_len[chosen]
+    ty = seg[chosen, 1] / seg_len[chosen]
+
+    if (
+        not (np.isfinite(qx) and np.isfinite(qy))
+        or not np.isfinite(s_val)
+    ):
+        return np.nan, np.nan, px, py, tx, ty
+    first_tx = seg[first_idx, 0] / seg_len[first_idx]
+    first_ty = seg[first_idx, 1] / seg_len[first_idx]
+    first_px = points[first_idx, 0]
+    first_py = points[first_idx, 1]
+    last_tx = seg[last_idx, 0] / seg_len[last_idx]
+    last_ty = seg[last_idx, 1] / seg_len[last_idx]
+    last_px = points[last_idx + 1, 0]
+    last_py = points[last_idx + 1, 1]
+    ahead_start = (qx - first_px) * first_tx + (qy - first_py) * first_ty
+    ahead_end = (qx - last_px) * last_tx + (qy - last_py) * last_ty
+    if s_val <= 1e-9 and ahead_start < -1e-7:
+        return np.nan, np.nan, px, py, tx, ty
+    if s_val >= total - 1e-9 and ahead_end > 1e-7:
+        return np.nan, np.nan, px, py, tx, ty
+    delta_x = qx - px
+    delta_y = qy - py
+    d_val = tx * delta_y - ty * delta_x
+    if not np.isfinite(d_val):
+        return np.nan, np.nan, px, py, tx, ty
+    return s_val, d_val, px, py, tx, ty
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_locate_single(points, seg, seg_len, cum, next_good, first_idx, last_idx, total, qx, qy):
+    """Prepared single-point locate: ``(s, d, px, py, tx, ty)``."""
+    return _polyline_locate_one(
+        points, seg, seg_len, cum, next_good, first_idx, last_idx, total, qx, qy
+    )
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_locate_many_sd(
+    points, seg, seg_len, cum, next_good, first_idx, last_idx, total, queries, out_s, out_d
+):
+    """Prepared batch locate writing only ``(s, d)``."""
+    for j in range(queries.shape[0]):
+        s, d, _px, _py, _tx, _ty = _polyline_locate_one(
+            points,
+            seg,
+            seg_len,
+            cum,
+            next_good,
+            first_idx,
+            last_idx,
+            total,
+            queries[j, 0],
+            queries[j, 1],
+        )
+        out_s[j] = s
+        out_d[j] = d
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_locate_many_full(
+    points,
+    seg,
+    seg_len,
+    cum,
+    next_good,
+    first_idx,
+    last_idx,
+    total,
+    queries,
+    out_s,
+    out_d,
+    out_px,
+    out_py,
+    out_tx,
+    out_ty,
+):
+    """Prepared batch locate writing arclength, offset, closest point and tangent."""
+    for j in range(queries.shape[0]):
+        s, d, px, py, tx, ty = _polyline_locate_one(
+            points,
+            seg,
+            seg_len,
+            cum,
+            next_good,
+            first_idx,
+            last_idx,
+            total,
+            queries[j, 0],
+            queries[j, 1],
+        )
+        out_s[j] = s
+        out_d[j] = d
+        out_px[j] = px
+        out_py[j] = py
+        out_tx[j] = tx
+        out_ty[j] = ty
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_sample_prepared(pts, seg, seg_len, cum, s):
+    """Sample position and unit tangent on a filtered prepared polyline."""
+    m = seg.shape[0]
+    if m < 1:
+        return np.nan, np.nan, np.nan, np.nan, False
+    total = cum[m]
+    if s <= 0.0:
+        k = 0
+        local = s
+    elif s >= total:
+        k = m - 1
+        local = s - cum[k]
+    else:
+        k = np.searchsorted(cum, s, side="right") - 1
+        if k < 0:
+            k = 0
+        elif k > m - 1:
+            k = m - 1
+        local = s - cum[k]
+    sx = seg[k, 0]
+    sy = seg[k, 1]
+    norm = np.sqrt(sx * sx + sy * sy)
+    if not np.isfinite(norm) or norm <= 1e-9:
+        return np.nan, np.nan, np.nan, np.nan, False
+    tx = sx / norm
+    ty = sy / norm
+    scale = local / seg_len[k]
+    px = pts[k, 0] + seg[k, 0] * scale
+    py = pts[k, 1] + seg[k, 1] * scale
+    return px, py, tx, ty, True
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_sample_position_prepared(points, cum, total, s):
+    """Single position at arclength ``s``, matching polyline_sample_positions."""
+    n_seg = points.shape[0] - 1
+    if total <= 1e-9:
+        return points[0, 0], points[0, 1]
+    sc = s
+    if sc < 0.0:
+        sc = 0.0
+    elif sc > total:
+        sc = total
+    k = np.searchsorted(cum, sc, side="right") - 1
+    if k < 0:
+        k = 0
+    elif k > n_seg - 1:
+        k = n_seg - 1
+    sx = points[k + 1, 0] - points[k, 0]
+    sy = points[k + 1, 1] - points[k, 1]
+    seg_len = cum[k + 1] - cum[k]
+    local = sc - cum[k]
+    scale = local / seg_len if seg_len > 1e-12 else 0.0
+    return points[k, 0] + scale * sx, points[k, 1] + scale * sy
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_sample_positions_prepared(points, cum, total, s_values, out):
+    """Batch positions at arclengths on a polyline with precomputed ``cum``."""
+    n_seg = points.shape[0] - 1
+    m = s_values.shape[0]
+    if total <= 1e-9:
+        for j in range(m):
+            out[j, 0] = points[0, 0]
+            out[j, 1] = points[0, 1]
+        return
+    for j in range(m):
+        s = s_values[j]
+        if s < 0.0:
+            s = 0.0
+        elif s > total:
+            s = total
+        k = np.searchsorted(cum, s, side="right") - 1
+        if k < 0:
+            k = 0
+        elif k > n_seg - 1:
+            k = n_seg - 1
+        sx = points[k + 1, 0] - points[k, 0]
+        sy = points[k + 1, 1] - points[k, 1]
+        seg_len = cum[k + 1] - cum[k]
+        local = s - cum[k]
+        scale = local / seg_len if seg_len > 1e-12 else 0.0
+        out[j, 0] = points[k, 0] + scale * sx
+        out[j, 1] = points[k, 1] + scale * sy
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def beside_relation_values(
+    base_pts,
+    base_seg,
+    base_len,
+    base_cum,
+    base_s,
+    other_pts,
+    other_seg,
+    other_seg_len,
+    other_cum,
+    other_next_good,
+    other_first_idx,
+    other_last_idx,
+    other_total,
+    other_s_pts,
+    other_s_seg,
+    other_s_len,
+    other_s_cum,
+):
+    """Poses needed by a same-direction beside check at ``base_s``.
+
+    Returns ``(base_xy, base_tan, other_s, other_d, other_tan, other_xy,
+    valid)`` where all values are NaNs when the base sample is invalid.
+    """
+    bx, by, btx, bty, bvalid = polyline_sample_prepared(
+        base_pts, base_seg, base_len, base_cum, base_s
+    )
+    if not bvalid:
+        nan = np.nan
+        return nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, 0
+    s_o, d_o, _opx, _opy, _otx_l, _oty_l = _polyline_locate_one(
+        other_pts,
+        other_seg,
+        other_seg_len,
+        other_cum,
+        other_next_good,
+        other_first_idx,
+        other_last_idx,
+        other_total,
+        bx,
+        by,
+    )
+    if not np.isfinite(s_o) or not np.isfinite(d_o):
+        return bx, by, btx, bty, s_o, d_o, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, 0
+    ox, oy, otx, oty, ovalid = polyline_sample_prepared(
+        other_s_pts, other_s_seg, other_s_len, other_s_cum, s_o
+    )
+    if not ovalid:
+        return bx, by, btx, bty, s_o, d_o, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, 0
+    sx, sy = polyline_sample_position_prepared(other_pts, other_cum, other_total, s_o)
+    return bx, by, btx, bty, s_o, d_o, ox, oy, otx, oty, sx, sy, 1
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def beside_relation_check(
+    base_pts,
+    base_seg,
+    base_len,
+    base_cum,
+    base_s,
+    other_pts,
+    other_seg,
+    other_seg_len,
+    other_cum,
+    other_next_good,
+    other_first_idx,
+    other_last_idx,
+    other_total,
+    other_s_pts,
+    other_s_seg,
+    other_s_len,
+    other_s_cum,
+    side_sign,
+    same_dir_rad,
+    min_sep,
+    max_sep,
+):
+    """Whether ``other`` is beside ``base`` at ``base_s`` on ``side_sign``."""
+    bx, by, btx, bty, bvalid = polyline_sample_prepared(
+        base_pts, base_seg, base_len, base_cum, base_s
+    )
+    if not bvalid:
+        return 0, 0.0
+    s_o, d_o, _opx, _opy, _otx_l, _oty_l = _polyline_locate_one(
+        other_pts,
+        other_seg,
+        other_seg_len,
+        other_cum,
+        other_next_good,
+        other_first_idx,
+        other_last_idx,
+        other_total,
+        bx,
+        by,
+    )
+    if not np.isfinite(s_o) or not np.isfinite(d_o):
+        return 0, 0.0
+    ox, oy, otx, oty, ovalid = polyline_sample_prepared(
+        other_s_pts, other_s_seg, other_s_len, other_s_cum, s_o
+    )
+    if not ovalid:
+        return 0, 0.0
+    if not (
+        np.isfinite(ox)
+        and np.isfinite(oy)
+        and np.isfinite(otx)
+        and np.isfinite(oty)
+    ):
+        return 0, 0.0
+    dot = btx * otx + bty * oty
+    if dot <= 0.0:
+        return 0, 0.0
+    cos_angle = dot
+    if cos_angle < -1.0:
+        cos_angle = -1.0
+    elif cos_angle > 1.0:
+        cos_angle = 1.0
+    if np.arccos(cos_angle) > same_dir_rad:
+        return 0, 0.0
+    sx, sy = polyline_sample_position_prepared(other_pts, other_cum, other_total, s_o)
+    lateral = (sx - bx) * (-bty) + (sy - by) * btx
+    if side_sign * lateral <= 0.0:
+        return 0, 0.0
+    separation = abs(lateral)
+    if separation < min_sep or separation > max_sep:
+        return 0, 0.0
+    return 1, separation
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def beside_relation_check_many(
+    base_pts,
+    base_seg,
+    base_len,
+    base_cum,
+    s_values,
+    other_pts,
+    other_seg,
+    other_seg_len,
+    other_cum,
+    other_next_good,
+    other_first_idx,
+    other_last_idx,
+    other_total,
+    other_s_pts,
+    other_s_seg,
+    other_s_len,
+    other_s_cum,
+    side_sign,
+    same_dir_rad,
+    min_sep,
+    max_sep,
+    out_ok,
+):
+    """Batch form of :func:`beside_relation_check` writing 0/1 flags."""
+    for j in range(s_values.shape[0]):
+        ok, _sep = beside_relation_check(
+            base_pts,
+            base_seg,
+            base_len,
+            base_cum,
+            s_values[j],
+            other_pts,
+            other_seg,
+            other_seg_len,
+            other_cum,
+            other_next_good,
+            other_first_idx,
+            other_last_idx,
+            other_total,
+            other_s_pts,
+            other_s_seg,
+            other_s_len,
+            other_s_cum,
+            side_sign,
+            same_dir_rad,
+            min_sep,
+            max_sep,
+        )
+        out_ok[j] = ok
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def beside_candidate_check(
+    points,
+    seg,
+    seg_len,
+    cum,
+    next_good,
+    first_idx,
+    last_idx,
+    total,
+    bx,
+    by,
+    btx,
+    bty,
+    side_sign,
+    same_dir_rad,
+    min_sep,
+    max_sep,
+):
+    """Separation of a candidate lane at the base pose, or -1 when rejected."""
+    s_c, d_c, px_c, py_c, _tx_l, _ty_l = _polyline_locate_one(
+        points, seg, seg_len, cum, next_good, first_idx, last_idx, total, bx, by
+    )
+    if not (np.isfinite(s_c) and np.isfinite(d_c)):
+        return -1.0
+    tcx, tcy, tan_valid = polyline_tangent_prepared(seg, seg_len, cum, total, s_c)
+    if not tan_valid:
+        return -1.0
+    dot = btx * tcx + bty * tcy
+    if dot <= 0.0:
+        return -1.0
+    cos_angle = dot
+    if cos_angle < -1.0:
+        cos_angle = -1.0
+    elif cos_angle > 1.0:
+        cos_angle = 1.0
+    if np.arccos(cos_angle) > same_dir_rad:
+        return -1.0
+    lateral = (px_c - bx) * (-bty) + (py_c - by) * btx
+    if side_sign * lateral <= 0.0:
+        return -1.0
+    separation = abs(lateral)
+    if separation < min_sep or separation > max_sep:
+        return -1.0
+    return separation
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def extended_locate_prepared(
+    points,
+    seg,
+    seg_len,
+    cum,
+    next_good,
+    first_idx,
+    last_idx,
+    total,
+    qx,
+    qy,
+):
+    """Locate with end extension: ``(s, d, heading, valid)``."""
+    s, d, _px, _py, tx, ty = _polyline_locate_one(
+        points, seg, seg_len, cum, next_good, first_idx, last_idx, total, qx, qy
+    )
+    if np.isfinite(s) and np.isfinite(d):
+        if not (np.isfinite(tx) and np.isfinite(ty)):
+            return np.nan, np.nan, np.nan, 0
+        return s, d, np.arctan2(ty, tx), 1
+    if not (np.isfinite(qx) and np.isfinite(qy)):
+        return np.nan, np.nan, np.nan, 0
+    # Raw closest arclength (matching geometry.polyline_project).
+    n = points.shape[0]
+    best_d = np.inf
+    best_s = 0.0
+    cum_s = 0.0
+    for k in range(n - 1):
+        px = points[k, 0]
+        py = points[k, 1]
+        sx = seg[k, 0]
+        sy = seg[k, 1]
+        l2 = sx * sx + sy * sy
+        seg_len_k = seg_len[k]
+        if l2 <= 1e-18:
+            t = 0.0
+        else:
+            t = ((qx - px) * sx + (qy - py) * sy) / l2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+        proj_x = px + t * sx
+        proj_y = py + t * sy
+        dx = qx - proj_x
+        dy = qy - proj_y
+        dist = np.sqrt(dx * dx + dy * dy)
+        if dist < best_d:
+            best_d = dist
+            best_s = cum_s + t * seg_len_k
+        cum_s += seg_len_k
+    if not np.isfinite(best_s):
+        return np.nan, np.nan, np.nan, 0
+    si = best_s
+    if si < 0.0:
+        si = 0.0
+    elif si > total:
+        si = total
+    tx, ty, tan_valid = polyline_tangent_prepared(seg, seg_len, cum, total, si)
+    if not tan_valid:
+        return np.nan, np.nan, np.nan, 0
+    heading = np.arctan2(ty, tx)
+    px, py = polyline_sample_position_prepared(points, cum, total, si)
+    dx = qx - px
+    dy = qy - py
+    along = dx * tx + dy * ty
+    lateral = tx * dy - ty * dx
+    if si <= 1e-9 and along < 0.0:
+        return along, lateral, heading, 1
+    if si >= total - 1e-9 and along > 0.0:
+        return total + along, lateral, heading, 1
+    return si, lateral, heading, 1
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_tangent_prepared(seg, seg_len, cum, total, s):
+    """Unit tangent at ``s`` matching geometry.polyline_tangent."""
+    m = seg.shape[0]
+    if m < 1 or total <= 1e-9:
+        return 0.0, 0.0, False
+    sc = s
+    if sc < 0.0:
+        sc = 0.0
+    elif sc > total:
+        sc = total
+    k = np.searchsorted(cum, sc, side="right") - 1
+    if k < 0:
+        k = 0
+    elif k > m - 1:
+        k = m - 1
+    while k < m - 1 and seg_len[k] <= 1e-9:
+        k += 1
+    sx = seg[k, 0]
+    sy = seg[k, 1]
+    norm = np.sqrt(sx * sx + sy * sy)
+    if not np.isfinite(norm) or norm <= 1e-9:
+        return 0.0, 0.0, False
+    return sx / norm, sy / norm, True
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_headings_prepared(seg, seg_len, cum, next_good, total, s_values, out):
+    """Tangent heading at each finite arclength (NaN where non-finite)."""
+    m = s_values.shape[0]
+    n_seg = seg.shape[0]
+    for j in range(m):
+        s = s_values[j]
+        if not np.isfinite(s):
+            out[j] = np.nan
+            continue
+        if s < 0.0:
+            s = 0.0
+        elif s > total:
+            s = total
+        seg_id = np.searchsorted(cum, s, side="right") - 1
+        if seg_id < 0:
+            seg_id = 0
+        elif seg_id > n_seg - 1:
+            seg_id = n_seg - 1
+        chosen = next_good[seg_id]
+        out[j] = np.arctan2(seg[chosen, 1] / seg_len[chosen], seg[chosen, 0] / seg_len[chosen])
+
+
+@njit(cache=True, parallel=False, fastmath=False)
 def polyline_project(points, target):
     """Closest arclength and distance from ``target`` to ``points`` (P,2)."""
     n = points.shape[0]
@@ -112,6 +726,80 @@ def polyline_arclengths(points, targets, out_s, out_d):
                 best_len = seg_len
         out_s[j] = cum[best_k] + best_t * best_len
         out_d[j] = np.sqrt(best_d2)
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_distance_prepared(points, seg, qx, qy):
+    """Distance from one point to a polyline with precomputed segment vectors."""
+    n = points.shape[0]
+    if n == 0:
+        return np.inf
+    if n == 1:
+        dx = qx - points[0, 0]
+        dy = qy - points[0, 1]
+        return np.sqrt(dx * dx + dy * dy)
+    best_d2 = np.inf
+    for k in range(n - 1):
+        px = points[k, 0]
+        py = points[k, 1]
+        sx = seg[k, 0]
+        sy = seg[k, 1]
+        l2 = sx * sx + sy * sy
+        t = ((qx - px) * sx + (qy - py) * sy) / max(l2, 1e-18)
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        gx = px + t * sx
+        gy = py + t * sy
+        dx = qx - gx
+        dy = qy - gy
+        d2 = dx * dx + dy * dy
+        if d2 < best_d2:
+            best_d2 = d2
+    return np.sqrt(best_d2)
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_distances_prepared(points, seg, targets, out):
+    """Distance from each target point to a polyline with precomputed segments."""
+    m = targets.shape[0]
+    n = points.shape[0]
+    if m == 0:
+        return
+    if n == 0:
+        for j in range(m):
+            out[j] = np.inf
+        return
+    if n == 1:
+        for j in range(m):
+            dx = targets[j, 0] - points[0, 0]
+            dy = targets[j, 1] - points[0, 1]
+            out[j] = np.sqrt(dx * dx + dy * dy)
+        return
+    for j in range(m):
+        gx = targets[j, 0]
+        gy = targets[j, 1]
+        best_d2 = np.inf
+        for k in range(n - 1):
+            px = points[k, 0]
+            py = points[k, 1]
+            sx = seg[k, 0]
+            sy = seg[k, 1]
+            l2 = sx * sx + sy * sy
+            t = ((gx - px) * sx + (gy - py) * sy) / max(l2, 1e-18)
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            qx = px + t * sx
+            qy = py + t * sy
+            dx = gx - qx
+            dy = gy - qy
+            d2 = dx * dx + dy * dy
+            if d2 < best_d2:
+                best_d2 = d2
+        out[j] = np.sqrt(best_d2)
 
 
 @njit(cache=True, parallel=False, fastmath=False)
@@ -906,6 +1594,400 @@ def observed_heading_delta(h_valid, valid_times, win_steps, pi, two_pi, out):
         if idx_hi > n - 1:
             idx_hi = n - 1
         out[i] = hu[idx_hi] - hu[idx_lo]
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def heading_swings_extract(
+    angle,
+    tol,
+    parallel_rad,
+    first_obs,
+    side_out,
+    t_start_out,
+    t_peak_out,
+    t_end_out,
+    start_rad_out,
+    peak_rad_out,
+    end_rad_out,
+    grew_out,
+    start_obs_out,
+    end_obs_out,
+):
+    """Extract heading swings from a relative-angle series (steps 0..T-1)."""
+    n = angle.shape[0]
+    count = 0
+    if n < 2:
+        return count
+    ext_t = np.empty(n, dtype=np.int64)
+    ext_v = np.empty(n, dtype=np.float64)
+    ext_kind = np.empty(n, dtype=np.int64)
+    ext_pos = np.empty(n, dtype=np.int64)
+    i = 0
+    while i < n:
+        if not np.isfinite(angle[i]):
+            i += 1
+            continue
+        j = i
+        while j < n and np.isfinite(angle[j]):
+            j += 1
+        run_len = j - i
+        if run_len < 2:
+            i = j
+            continue
+        # Alternating turning points (min/max) with amplitude at least tol.
+        ext_count = 0
+        lo_i = 0
+        hi_i = 0
+        lo_v = angle[i]
+        hi_v = angle[i]
+        k = 1
+        direction = 0
+        cur_i = 0
+        cur_v = angle[i]
+        while k < run_len:
+            v = angle[i + k]
+            if v <= lo_v:
+                lo_v = v
+                lo_i = k
+            if v >= hi_v:
+                hi_v = v
+                hi_i = k
+            if hi_v - lo_v >= tol:
+                if hi_i > lo_i:
+                    direction = 1
+                    ext_pos[ext_count] = lo_i
+                    ext_t[ext_count] = i + lo_i
+                    ext_v[ext_count] = lo_v
+                    ext_kind[ext_count] = -1
+                    ext_count += 1
+                    cur_i = hi_i
+                    cur_v = hi_v
+                else:
+                    direction = -1
+                    ext_pos[ext_count] = hi_i
+                    ext_t[ext_count] = i + hi_i
+                    ext_v[ext_count] = hi_v
+                    ext_kind[ext_count] = 1
+                    ext_count += 1
+                    cur_i = lo_i
+                    cur_v = lo_v
+                break
+            k += 1
+        if direction != 0:
+            for kk in range(k + 1, run_len):
+                v = angle[i + kk]
+                if direction == 1:
+                    if v >= cur_v:
+                        cur_v = v
+                        cur_i = kk
+                    elif cur_v - v >= tol:
+                        ext_pos[ext_count] = cur_i
+                        ext_t[ext_count] = i + cur_i
+                        ext_v[ext_count] = cur_v
+                        ext_kind[ext_count] = 1
+                        ext_count += 1
+                        direction = -1
+                        cur_i = kk
+                        cur_v = v
+                else:
+                    if v <= cur_v:
+                        cur_v = v
+                        cur_i = kk
+                    elif v - cur_v >= tol:
+                        ext_pos[ext_count] = cur_i
+                        ext_t[ext_count] = i + cur_i
+                        ext_v[ext_count] = cur_v
+                        ext_kind[ext_count] = -1
+                        ext_count += 1
+                        direction = 1
+                        cur_i = kk
+                        cur_v = v
+            last_t = ext_t[ext_count - 1]
+            last_v = ext_v[ext_count - 1]
+            last_kind = ext_kind[ext_count - 1]
+            if direction == 1 and last_kind == -1:
+                if cur_v - last_v >= tol or (
+                    cur_i != i + ext_pos[ext_count - 1] and cur_v > last_v
+                ):
+                    ext_pos[ext_count] = cur_i
+                    ext_t[ext_count] = i + cur_i
+                    ext_v[ext_count] = cur_v
+                    ext_kind[ext_count] = 1
+                    ext_count += 1
+            elif direction == -1 and last_kind == 1 and (
+                last_v - cur_v >= tol
+                or (cur_i != i + ext_pos[ext_count - 1] and cur_v < last_v)
+            ):
+                ext_pos[ext_count] = cur_i
+                ext_t[ext_count] = i + cur_i
+                ext_v[ext_count] = cur_v
+                ext_kind[ext_count] = -1
+                ext_count += 1
+            _ = last_t
+
+        run_first = i
+        run_last = j - 1
+        for idx_e in range(ext_count):
+            t_peak = ext_t[idx_e]
+            v_peak = ext_v[idx_e]
+            kind = ext_kind[idx_e]
+            if kind == 1:
+                if v_peak <= 0.0:
+                    continue
+                side = 1
+                peak_rad = abs(v_peak)
+            else:
+                if v_peak >= 0.0:
+                    continue
+                side = -1
+                peak_rad = abs(v_peak)
+            p_idx = ext_pos[idx_e]
+            if abs(peak_rad) < tol - 1e-12:
+                continue
+            # --- start ---------------------------------------------------
+            if idx_e == 0:
+                t_start = t_peak
+                start_rad = peak_rad
+                grew = False
+            else:
+                t_prev = ext_t[idx_e - 1]
+                prev_idx = ext_pos[idx_e - 1]
+                v_prev = ext_v[idx_e - 1]
+                if side * v_prev >= 0.0:
+                    t_start = t_prev
+                    start_rad = abs(v_prev)
+                    grew = p_idx > prev_idx and peak_rad > start_rad + 1e-9
+                else:
+                    t_start = i + p_idx
+                    start_rad = 0.0
+                    for kk in range(prev_idx, p_idx + 1):
+                        val = angle[i + kk]
+                        if side == 1:
+                            if val > 0.0:
+                                t_start = i + kk
+                                start_rad = 0.0 if kk == prev_idx else 0.0
+                                break
+                        else:
+                            if val < 0.0:
+                                t_start = i + kk
+                                start_rad = 0.0
+                                break
+                    grew = p_idx > prev_idx and peak_rad > start_rad + 1e-9
+            # --- end -----------------------------------------------------
+            if idx_e + 1 >= ext_count:
+                min_val = side * angle[i + p_idx]
+                for kk in range(p_idx + 1, run_len):
+                    val = side * angle[i + kk]
+                    if val < min_val:
+                        min_val = val
+                if min_val <= parallel_rad + 1e-9:
+                    t_end = t_peak
+                    for kk in range(p_idx, run_len):
+                        if side * angle[i + kk] <= parallel_rad + 1e-9:
+                            t_end = i + kk
+                            break
+                    v_end = angle[t_end]
+                    end_rad = 0.0 if side * v_end < 0.0 else abs(v_end)
+                    end_observed = True
+                else:
+                    t_end = run_last
+                    v_end = angle[run_last]
+                    end_rad = 0.0 if side * v_end < 0.0 else abs(v_end)
+                    end_observed = end_rad <= parallel_rad + 1e-9
+            else:
+                t_next = ext_t[idx_e + 1]
+                next_idx = ext_pos[idx_e + 1]
+                v_next = ext_v[idx_e + 1]
+                if side * v_next >= 0.0:
+                    end_rad = abs(v_next)
+                    if end_rad <= parallel_rad + 1e-9:
+                        t_end = t_next
+                        for kk in range(p_idx, next_idx + 1):
+                            if side * angle[i + kk] <= parallel_rad + 1e-9:
+                                t_end = i + kk
+                                break
+                        v_end = angle[t_end]
+                        end_rad = 0.0 if side * v_end < 0.0 else abs(v_end)
+                    else:
+                        t_end = t_next
+                    end_observed = not (
+                        t_next == run_last and end_rad > parallel_rad + 1e-9
+                    )
+                else:
+                    t_end = i + next_idx
+                    end_rad = 0.0
+                    for kk in range(p_idx, next_idx + 1):
+                        val = angle[i + kk]
+                        if side == -1:
+                            if val > 0.0:
+                                t_end = i + kk
+                                end_rad = 0.0 if kk == p_idx else 0.0
+                                break
+                        else:
+                            if val < 0.0:
+                                t_end = i + kk
+                                end_rad = 0.0
+                                break
+                    end_observed = True
+            start_observed = not (
+                t_start == run_first and start_rad > parallel_rad + 1e-9
+            )
+            if not grew:
+                first_proj = side * angle[run_first]
+                if first_proj > parallel_rad + 1e-9:
+                    start_observed = False
+            if t_start < first_obs:
+                start_observed = False
+            side_out[count] = side
+            t_start_out[count] = t_start
+            t_peak_out[count] = t_peak
+            t_end_out[count] = t_end
+            start_rad_out[count] = start_rad
+            peak_rad_out[count] = peak_rad
+            end_rad_out[count] = end_rad
+            grew_out[count] = grew
+            start_obs_out[count] = start_observed
+            end_obs_out[count] = end_observed
+            count += 1
+        i = j
+    return count
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def heading_turn_delta(valid, heading, lo, hi, side_sign):
+    """Unwrapped heading change over valid finite steps in ``[lo, hi]``."""
+    if hi <= lo:
+        return 0.0
+    started = False
+    first = 0.0
+    prev_raw = 0.0
+    prev_unwrapped = 0.0
+    correction = 0.0
+    count = 0
+    for t in range(lo, hi + 1):
+        if not valid[t] or not np.isfinite(heading[t]):
+            continue
+        raw = heading[t]
+        if not started:
+            started = True
+            first = raw
+            prev_raw = raw
+            prev_unwrapped = raw
+            count = 1
+            continue
+        d = raw - prev_raw
+        ddmod = ((d + np.pi) % (2.0 * np.pi)) - np.pi
+        if ddmod == -np.pi and d > 0.0:
+            ddmod = np.pi
+        ph = ddmod - d
+        if abs(d) < np.pi:
+            ph = 0.0
+        correction += ph
+        prev_raw = raw
+        prev_unwrapped = raw + correction
+        count += 1
+    if count < 2:
+        return 0.0
+    return side_sign * (prev_unwrapped - first)
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def relative_heading_prepared(
+    points,
+    seg,
+    seg_len,
+    cum,
+    next_good,
+    first_idx,
+    last_idx,
+    total,
+    xy,
+    heading,
+    finite,
+    max_lateral,
+    window,
+    out,
+):
+    """Smoothed heading minus path direction for every finite step."""
+    n = heading.shape[0]
+    nan = np.nan
+    for j in range(n):
+        out[j] = nan
+    two_pi = 2.0 * np.pi
+    pi = np.pi
+    if points.shape[0] < 2 or seg.shape[0] < 1:
+        return
+    for t in range(n):
+        if not finite[t]:
+            continue
+        qx = xy[t, 0]
+        qy = xy[t, 1]
+        s, d, _px, _py, _tx_l, _ty_l = _polyline_locate_one(
+            points, seg, seg_len, cum, next_good, first_idx, last_idx, total, qx, qy
+        )
+        if not (np.isfinite(s) and np.isfinite(d)):
+            continue
+        if abs(d) > max_lateral + 1e-9:
+            continue
+        sc = s
+        if sc < 0.0:
+            sc = 0.0
+        elif sc > total:
+            sc = total
+        seg_id = np.searchsorted(cum, sc, side="right") - 1
+        if seg_id < 0:
+            seg_id = 0
+        elif seg_id > seg.shape[0] - 1:
+            seg_id = seg.shape[0] - 1
+        chosen = next_good[seg_id]
+        path_h = np.arctan2(seg[chosen, 1] / seg_len[chosen], seg[chosen, 0] / seg_len[chosen])
+        if not np.isfinite(path_h):
+            continue
+        rel = heading[t] - path_h
+        out[t] = pi - ((pi - rel) % two_pi)
+    if window > 1:
+        half = window // 2
+        i = 0
+        while i < n:
+            if not np.isfinite(out[i]):
+                i += 1
+                continue
+            j = i
+            while j < n and np.isfinite(out[j]):
+                j += 1
+            m = j - i
+            if m >= 2:
+                seg_vals = np.empty(m, dtype=np.float64)
+                seg_vals[0] = out[i]
+                correction = 0.0
+                for k in range(1, m):
+                    raw = out[i + k]
+                    d = raw - out[i + k - 1]
+                    ddmod = ((d + pi) % two_pi) - pi
+                    if ddmod == -pi and d > 0.0:
+                        ddmod = pi
+                    ph = ddmod - d
+                    if abs(d) < pi:
+                        ph = 0.0
+                    correction += ph
+                    seg_vals[k] = raw + correction
+                csum = np.empty(m + 1, dtype=np.float64)
+                csum[0] = 0.0
+                for k in range(m):
+                    csum[k + 1] = csum[k] + seg_vals[k]
+                for pos in range(m):
+                    lo = pos - half
+                    if lo < 0:
+                        lo = 0
+                    hi = pos + half + 1
+                    if hi > m:
+                        hi = m
+                    out[i + pos] = (csum[hi] - csum[lo]) / (hi - lo)
+            i = j
+    for t in range(n):
+        v = out[t]
+        if np.isfinite(v):
+            out[t] = pi - ((pi - v) % two_pi)
 
 
 @njit(cache=True, parallel=False, fastmath=False)
