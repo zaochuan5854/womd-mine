@@ -148,24 +148,27 @@ def test_beside_range_starts_at_fork_and_ends_at_join():
 
 
 def test_beside_range_is_horizon_when_path_is_cut_while_still_separate():
+    # Five lanes in a row, 20 m each.  The path takes whole lanes until the
+    # requested 10 m is covered, so lanes 1 and 5 stay outside.
     lanes: dict[int, Lane] = {}
-    for i, (x0, x1) in enumerate([(-10.0, 10.0), (10.0, 30.0), (30.0, 50.0)], start=1):
-        entry = [] if i == 1 else [i - 1]
-        exit_ = [] if i == 3 else [i + 1]
-        lanes[i] = _lane(i, [[x0, 0.0], [x1, 0.0]], entry=entry, exit_=exit_)
-        lanes[10 + i] = _lane(
-            10 + i,
-            [[x0, 3.5], [x1, 3.5]],
-            entry=[] if i == 1 else [10 + i - 1],
-            exit_=[] if i == 3 else [10 + i + 1],
-        )
+    n = 5
+    for i in range(1, n + 1):
+        x0 = -50.0 + 20.0 * (i - 1)
+        x1 = x0 + 20.0
+        for offset, y in ((0, 0.0), (10, 3.5)):
+            lanes[offset + i] = _lane(
+                offset + i,
+                [[x0, y], [x1, y]],
+                entry=[] if i == 1 else [offset + i - 1],
+                exit_=[] if i == n else [offset + i + 1],
+            )
     ctx = _ctx(_map(lanes))
-    base = lane_path(ctx, 2, back_m=10.0, ahead_m=10.0)
-    assert base.lane_ids == (2,)  # neighbors exceed the 10 m budget
-    beside = path_beside(ctx, base, 10.0, "left")
+    base = lane_path(ctx, 3, back_m=10.0, ahead_m=10.0)
+    assert base.lane_ids == (2, 3, 4)
+    beside = path_beside(ctx, base, 30.0, "left")
     assert beside is not None
     assert beside.s_from == pytest.approx(0.0, abs=1e-4)
-    assert beside.s_to == pytest.approx(20.0, abs=1e-4)
+    assert beside.s_to == pytest.approx(60.0, abs=1e-4)
     assert beside.from_reason == "horizon"
     assert beside.to_reason == "horizon"
 

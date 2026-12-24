@@ -776,9 +776,6 @@ class _LaneChangeDetector:
         cfg = self.config
         onset_t = int(run[onset_idx])
         peak_candidate_t = int(run[peak_idx_candidate])
-        cfg = self.config
-        onset_t = int(run[onset_idx])
-        peak_candidate_t = int(run[peak_idx_candidate])
         probe_times: list[int] = []
         middle = int(round(0.5 * (onset_t + peak_candidate_t)))
         for t in [peak_candidate_t, onset_t, middle]:
@@ -835,7 +832,6 @@ class _LaneChangeDetector:
         width = float(beside0.separation_m)
         if abs(baseline) > 0.5 * width + 1e-9:
             return None
-        bpath = beside0.path
         bpath = beside0.path
 
         def q_b_map_for(path_b: LanePath, times: list[int]) -> dict[int, float | None]:

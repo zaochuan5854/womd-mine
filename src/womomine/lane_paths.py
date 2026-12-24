@@ -185,6 +185,13 @@ def _heading_at_start(points: np.ndarray) -> float | None:
     return float(np.arctan2(tan[1], tan[0]))
 
 
+def _heading_at_end(points: np.ndarray) -> float | None:
+    tan = geometry.polyline_tangent(points, geometry.polyline_length(points))
+    if tan is None:
+        return None
+    return float(np.arctan2(tan[1], tan[0]))
+
+
 def _choose_branch(
     ctx: ScenarioContext,
     candidates: list[int],
@@ -225,7 +232,7 @@ def _choose_branch(
     cur_pts = _oriented_lane(ctx, current_lane, direction)
     if cur_pts is None:
         return min(int(c) for c in candidates)
-    incoming = _heading_at_start(cur_pts)
+    incoming = _heading_at_end(cur_pts)  # at the junction
     if incoming is None:
         return min(int(c) for c in candidates)
     best: tuple[float, int] | None = None
@@ -317,9 +324,7 @@ def lane_path(
         nxt = _choose_branch(ctx, succ, lane_end, +1, cur, follow_pts)
         if nxt is None:
             break
-        nlen = _lane_length(ctx, nxt)
-        if nlen > remaining + 1e-6:
-            break
+        nlen = _lane_length(ctx, nxt)  # a long lane is taken whole, then we stop
         fwd.append(nxt)
         visited.add(nxt)
         remaining -= nlen
@@ -346,9 +351,7 @@ def lane_path(
         nxt = _choose_branch(ctx, pred, lane_start, -1, cur, follow_pts)
         if nxt is None:
             break
-        nlen = _lane_length(ctx, nxt)
-        if nlen > remaining + 1e-6:
-            break
+        nlen = _lane_length(ctx, nxt)  # a long lane is taken whole, then we stop
         back.append(nxt)
         back_visited.add(nxt)
         remaining -= nlen
