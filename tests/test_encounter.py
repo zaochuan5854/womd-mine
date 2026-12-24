@@ -216,15 +216,21 @@ def test_event_identity_signal_censoring_region_and_d1():
     assert event3.subject_id == 100
     assert event3.is_sdc is False and event3.is_ttp is True
 
-    # Censoring follows the observation masks of the event participants.
+    # Censoring marks a conflict whose start or region exit was not observed.
     scn_left = copy.deepcopy(scn)
     scn_left.agents.valid[1, :5] = False
     event_left = build_event(_ctx(scn_left), assess(_ctx(scn_left), _left_encounter(scn_left)))
     assert event_left.left_censored is True and event_left.right_censored is False
+    # Disappearing after the opponent has already cleared the region is not right-censored.
     scn_right = copy.deepcopy(scn)
     scn_right.agents.valid[1, 60:] = False
     event_right = build_event(_ctx(scn_right), assess(_ctx(scn_right), _left_encounter(scn_right)))
-    assert event_right.left_censored is False and event_right.right_censored is True
+    assert event_right.left_censored is False and event_right.right_censored is False
+    # Disappearing before the opponent leaves the region is right-censored.
+    scn_cut = copy.deepcopy(scn)
+    scn_cut.agents.valid[1, 40:] = False
+    event_cut = build_event(_ctx(scn_cut), assess(_ctx(scn_cut), _left_encounter(scn_cut)))
+    assert event_cut.left_censored is False and event_cut.right_censored is True
 
     # D1 tag from PET < 1 s (other D1 conditions are covered by evidence tests).
     scn_d1 = _cross_scene(synth.constant_speed(5.0), synth.constant_speed(8.0), oy=-33.0)

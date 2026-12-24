@@ -133,20 +133,44 @@ def _d1_tag(summary: EventSummary, config: EvidenceConfig) -> bool:
 def _censoring(
     ctx: ScenarioContext, encounter: Encounter, summary: EventSummary
 ) -> tuple[bool, bool]:
-    participants = [encounter.subject]
-    participants.extend(a.opponent for a in summary.assessments)
+    """Whether the conflict's start or end was not visible (spec chapter 6)."""
+    subject = int(encounter.subject)
+    retained = list(summary.assessments)
+    valid_cache: dict[int, np.ndarray] = {}
+
+    def valid_steps(agent: int) -> np.ndarray:
+        if agent not in valid_cache:
+            valid_cache[agent] = np.flatnonzero(np.asarray(ctx.interp.valid[agent], dtype=bool))
+        return valid_cache[agent]
+
+    if not retained:
+        steps = valid_steps(subject)
+        if steps.size == 0:
+            return True, True
+        return (int(steps[0]) > 0, int(steps[-1]) < N_STEPS - 1)
+
     left = False
     right = False
-    for agent in participants:
-        valid = np.asarray(ctx.interp.valid[agent], dtype=bool)
-        steps = np.flatnonzero(valid)
-        if steps.size == 0:
-            left = True
-            right = True
+    for assessment in retained:
+        opponent = int(assessment.opponent)
+        runs = assessment.conflict_runs
+        if not runs:
             continue
-        if int(steps[0]) > 0:
-            left = True
-        if int(steps[-1]) < N_STEPS - 1:
+        run_start = int(runs[0][0])
+        for agent in (subject, opponent):
+            steps = valid_steps(agent)
+            if steps.size == 0:
+                left = True
+                right = True
+                continue
+            first = int(steps[0])
+            if first > 0 and run_start <= first + 1e-09:
+                left = True
+        subject_interval = assessment.subject_interval
+        opponent_interval = assessment.opponent_interval
+        if subject_interval is None or subject_interval.actual_exit is None:
+            right = True
+        if opponent_interval is None or opponent_interval.actual_exit is None:
             right = True
     return left, right
 
