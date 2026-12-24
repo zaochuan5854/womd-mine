@@ -31,7 +31,7 @@ from typing import Literal
 import numpy as np
 from scipy.spatial import cKDTree
 
-from womomine import kinematics
+from womomine import kinematics, route_extension
 from womomine.types import AgentType, Lane, LaneType, MapData, Scenario
 
 N_STEPS = 91
@@ -1594,7 +1594,11 @@ def future_paths(
             break
         obs_end_t = step
     head_heading: float | None = None
-    if len(obs) >= 2:
+    if 0 <= obs_end_t < N_STEPS:
+        h_end = float(interp.heading[idx, obs_end_t])
+        if np.isfinite(h_end):
+            head_heading = h_end
+    if head_heading is None and len(obs) >= 2:
         delta = obs[-1] - obs[-2]
         if np.linalg.norm(delta) > 1e-9:
             head_heading = float(np.arctan2(delta[1], delta[0]))
@@ -1701,10 +1705,10 @@ def future_paths(
 
     for pts_parts, lids, was_truncated in leaves:
         if pts_parts:
-            ext_pts = np.concatenate(pts_parts, axis=0)
-            if len(ext_pts) and np.linalg.norm(ext_pts[0] - obs[-1]) <= 1e-6:
-                ext_pts = ext_pts[1:]
-            full = np.concatenate([obs, ext_pts], axis=0) if len(ext_pts) else obs
+            centre = np.concatenate(pts_parts, axis=0)
+            full = route_extension.extend_along(
+                obs, head_heading, centre, max(remaining, 0.0)
+            )
             source: Literal["observed", "lane", "straight"] = "lane"
             lane_ids = _lane_ids_in_span(track, t0, obs_end_t - t0 + 1)
             for lid in lids:

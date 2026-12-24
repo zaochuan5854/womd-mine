@@ -36,7 +36,7 @@ from enum import StrEnum
 import numpy as np
 from shapely.geometry import Point, Polygon
 
-from womomine import geometry, kinematics
+from womomine import geometry, kinematics, route_extension
 from womomine.context import ScenarioContext
 from womomine.events import IntentSource
 from womomine.lanes import TurnType
@@ -512,9 +512,11 @@ def _capture_route(
     valid = np.asarray(interp.valid[agent], dtype=bool)
     finite = np.isfinite(interp.xy[agent]).all(axis=1)
     obs_pts: list[np.ndarray] = []
+    last_obs_t: int | None = None
     for t in range(int(t_first), int(run_end) + 1):
         if bool(valid[t]) and bool(finite[t]):
             obs_pts.append(np.asarray(interp.xy[agent, t], dtype=np.float64))
+            last_obs_t = t
     if obs_pts:
         observed = _dedupe_points(np.asarray(obs_pts, dtype=np.float64))
         # Keep track's last observed lane if the points collapse to one point.
@@ -664,19 +666,17 @@ def _capture_route(
     if target_s <= s_now + 1e-6:
         return observed, observed_length
 
-    ext_pts: list[np.ndarray] = []
-    # Pull out lane vertices strictly ahead of the current projection and up to
-    # the target arclength.
-    for idx_vertex in range(1, len(lane_poly)):
-        c = float(lane_cum[idx_vertex])
-        if c <= s_now + 1e-6:
-            continue
-        if c >= target_s - 1e-6:
-            break
-        ext_pts.append(lane_poly[idx_vertex].copy())
-    ext_pts.append(_point_along_polyline(lane_poly, target_s))
-    route = _dedupe_points(np.vstack([observed, np.asarray(ext_pts, dtype=np.float64)]))
-    return route, observed_length
+    heading = float("nan")
+    if last_obs_t is not None:
+        heading = float(interp.heading[agent, last_obs_t])
+    if not np.isfinite(heading) and observed.shape[0] >= 2:
+        delta = observed[-1] - observed[-2]
+        if float(np.linalg.norm(delta)) > 1e-9:
+            heading = float(np.arctan2(delta[1], delta[0]))
+    route = route_extension.extend_along(
+        observed, heading, lane_poly, max(target_s - s_now, 0.0)
+    )
+    return _dedupe_points(route), observed_length
 
 
 # ---------------------------------------------------------------------------
