@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import html
 import math
+import shutil
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -2479,6 +2480,7 @@ def render_case(
     panel_times: Sequence[int] | None = None,
     frame: str = "fixed",
     signal_view: Any | None = None,
+    lane_track: Any | None = None,
 ) -> Path:
     """Render one case to a PNG and return its path.
 
@@ -2492,7 +2494,10 @@ def render_case(
         panel_times: Optional explicit panel step indices (up to 6).
         frame: ``"fixed"`` (default) or legacy ``"subject"``.
         signal_view: Optional source-aware :class:`womomine.signals.SignalView`.
+        lane_track: Optional duck-typed LaneTrack (accepted for API symmetry
+            with :func:`describe_case`; the drawing itself does not use it).
     """
+    del lane_track  # kept in the signature so review sheets can pass both objects
     style = style or VizStyle()
     fig, _ = build_render_figure(
         scenario,
@@ -3179,6 +3184,9 @@ class ReviewCase:
     subject: int
     opponents: tuple[int, ...] = ()
     label: str = ""  # optional caller label; never written into the sheet
+    lane_track: Any | None = None
+    signal_view: Any | None = None
+    render_key: str = ""  # optional cache identity; never written into the sheet
 
 
 def _as_review_case(item: Any) -> ReviewCase:
@@ -3189,7 +3197,15 @@ def _as_review_case(item: Any) -> ReviewCase:
         subject = int(item["subject"])
         opponents = tuple(int(v) for v in item.get("opponents", ()))
         label = str(item.get("label", item.get("case_id", "")))
-        return ReviewCase(scenario=scenario, subject=subject, opponents=opponents, label=label)
+        return ReviewCase(
+            scenario=scenario,
+            subject=subject,
+            opponents=opponents,
+            label=label,
+            lane_track=item.get("lane_track"),
+            signal_view=item.get("signal_view"),
+            render_key=str(item.get("render_key", "")),
+        )
     if isinstance(item, (tuple, list)):
         if len(item) == 2:
             scenario, subject = item
@@ -3218,22 +3234,44 @@ def review_sheet(
     config: DescribeConfig | None = None,
     id_salt: str = "womomine-review",
     t_range: Sequence[int] | None = None,
+    frame: str = "fixed",
+    id_mode: str = "hash",
+    id_prefix: str | None = None,
+    shuffle: bool = True,
+    sequential_start: int = 1,
+    render_cache_dir: str | Path | None = None,
 ) -> Path:
-    """Write ``case_<id>.png/.txt`` for each case plus an offline ``index.html``.
+    """Write case figures/descriptions plus an offline ``index.html``.
 
-    Output IDs are opaque hashes of the scenario identity and a salt, so file
-    names and the index never reveal detector event types or outcomes.  Case
-    order is shuffled deterministically with the same salt so input ordering
-    (e.g. positives first) is not leaked.  No external resources are used.
-    Returns the path to ``index.html``.
+    Default output IDs are opaque hashes of the scenario identity and a salt
+    (``case_<10hex>.png/.txt``), and case order is shuffled deterministically
+    so input ordering (e.g. positives first) is not leaked.  ``id_mode=
+    "sequential"`` writes consecutive IDs instead (``001.png/.txt`` when
+    ``id_prefix=""``), preserving the supplied order when ``shuffle=False``;
+    callers are responsible for shuffling in that mode.  Per-case
+    ``signal_view`` and ``lane_track`` are passed to the text description and
+    ``signal_view`` to the figure; ``frame`` follows :func:`render_case`.
+    ``render_cache_dir`` optionally reuses rendered case files across two
+    review sheets (for example two raters seeing the same cases in different
+    order/numbering).  No external resources are used.  Returns the path to
+    ``index.html``.
     """
+    if id_mode not in ("hash", "sequential"):
+        raise ValueError(f"id_mode must be 'hash' or 'sequential', got {id_mode!r}")
+    if frame not in ("fixed", "subject"):
+        raise ValueError(f"frame must be 'fixed' or 'subject', got {frame!r}")
+    if id_prefix is None:
+        id_prefix = "case_" if id_mode == "hash" else ""
     style = style or VizStyle()
     config = config or DescribeConfig()
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    cache_dir = None if render_cache_dir is None else Path(render_cache_dir)
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
     resolved = [_as_review_case(item) for item in cases]
 
-    def make_id(case: ReviewCase, position: int) -> str:
+    def make_hash_id(case: ReviewCase, position: int) -> str:
         scn = case.scenario
         key = (
             f"{id_salt}|{scn.split}|{scn.shard}|{scn.index}|{scn.scenario_id}|"
@@ -3241,34 +3279,96 @@ def review_sheet(
         )
         return sha256(key.encode("utf-8")).hexdigest()[:10]
 
-    entries: list[tuple[str, ReviewCase]] = []
-    for pos, case in enumerate(resolved):
-        entries.append((make_id(case, pos), case))
-
     order_key = sha256(f"{id_salt}|shuffle".encode()).hexdigest()
-    entries.sort(key=lambda item: (sha256((order_key + item[0]).encode()).hexdigest(), item[0]))
+    if id_mode == "hash":
+        entries: list[tuple[str, str, ReviewCase]] = [
+            (
+                raw := make_hash_id(case, pos),
+                f"{id_prefix}{raw}",
+                case,
+            )
+            for pos, case in enumerate(resolved)
+        ]
+        if shuffle:
+            entries.sort(
+                key=lambda item: (sha256((order_key + item[0]).encode()).hexdigest(), item[0])
+            )
+    else:
+        ordered = list(resolved)
+        if shuffle:
+            def _seq_order_key(pair: tuple[int, ReviewCase]) -> tuple[str, int]:
+                pos, case = pair
+                scn = case.scenario
+                raw_key = (
+                    f"{id_salt}|{scn.split}|{scn.shard}|{scn.index}|{scn.scenario_id}|"
+                    f"{case.subject}|{','.join(str(v) for v in case.opponents)}|{pos}"
+                )
+                return (sha256((order_key + raw_key).encode()).hexdigest(), pos)
+
+            indexed = sorted(enumerate(ordered), key=_seq_order_key)
+            ordered = [case for _, case in indexed]
+        width = max(3, len(str(int(sequential_start) + len(ordered) - 1)))
+        entries = []
+        for pos, case in enumerate(ordered):
+            raw = f"{int(sequential_start) + pos:0{width}d}"
+            entries.append((raw, f"{id_prefix}{raw}", case))
 
     cards: list[str] = []
-    for opaque_id, case in entries:
-        png_path = out / f"case_{opaque_id}.png"
-        txt_path = out / f"case_{opaque_id}.txt"
-        render_case(
-            case.scenario,
-            case.subject,
-            case.opponents,
-            t_range=t_range,
-            out_path=png_path,
-            style=style,
-        )
-        text = describe_case(case.scenario, case.subject, case.opponents, t_range=t_range, config=config)
-        txt_path.write_text(text, encoding="utf-8")
+    for raw_id, full_id, case in entries:
+        png_path = out / f"{full_id}.png"
+        txt_path = out / f"{full_id}.txt"
+        cache_key = sha256(
+            (
+                f"{case.scenario.split}|{case.scenario.shard}|{case.scenario.index}|"
+                f"{case.scenario.scenario_id}|{case.subject}|"
+                f"{','.join(str(v) for v in case.opponents)}|{t_range}|{frame}|"
+                f"{style!r}|{config!r}|"
+                f"{tuple(getattr(case.lane_track, 'sequence', ()))}|"
+                f"{id(case.signal_view) if case.signal_view is not None else 0}|"
+                f"{case.render_key}"
+            ).encode()
+        ).hexdigest()[:24]
+        cached_png = None if cache_dir is None else cache_dir / f"render_{cache_key}.png"
+        cached_txt = None if cache_dir is None else cache_dir / f"render_{cache_key}.txt"
+        if cached_png is not None and cached_png.exists() and cached_txt.exists():
+            shutil.copyfile(cached_png, png_path)
+            shutil.copyfile(cached_txt, txt_path)
+            text = cached_txt.read_text(encoding="utf-8")
+        else:
+            render_target = png_path if cached_png is None else cached_png
+            render_case(
+                case.scenario,
+                case.subject,
+                case.opponents,
+                t_range=t_range,
+                out_path=render_target,
+                style=style,
+                frame=frame,
+                signal_view=case.signal_view,
+                lane_track=case.lane_track,
+            )
+            text = describe_case(
+                case.scenario,
+                case.subject,
+                case.opponents,
+                t_range=t_range,
+                config=config,
+                lane_track=case.lane_track,
+                signal_view=case.signal_view,
+            )
+            if cached_txt is not None:
+                cached_txt.write_text(text, encoding="utf-8")
+                shutil.copyfile(render_target, png_path)
+                shutil.copyfile(cached_txt, txt_path)
+            else:
+                txt_path.write_text(text, encoding="utf-8")
         png_name = html.escape(png_path.name)
         txt_name = html.escape(txt_path.name)
         cards.append(
-            f'<section class="case" id="case-{opaque_id}">\n'
-            f"  <h2>Case {opaque_id}</h2>\n"
+            f'<section class="case" id="case-{html.escape(raw_id)}">\n'
+            f"  <h2>Case {html.escape(raw_id)}</h2>\n"
             '  <div class="grid">\n'
-            f'    <figure><img src="{png_name}" alt="Case {opaque_id} figure">'
+            f'    <figure><img src="{png_name}" alt="Case {html.escape(raw_id)} figure">'
             f"<figcaption>{png_name}</figcaption></figure>\n"
             f'    <article><pre>{html.escape(text)}</pre>'
             f"<p class=\"file\">{txt_name}</p></article>\n"
@@ -3277,7 +3377,8 @@ def review_sheet(
         )
 
     nav = "\n".join(
-        f'<a href="#case-{opaque_id}">Case {opaque_id}</a>' for opaque_id, _ in entries
+        f'<a href="#case-{html.escape(raw_id)}">Case {html.escape(raw_id)}</a>'
+        for raw_id, _, _ in entries
     )
     document = (
         "<!doctype html>\n"
