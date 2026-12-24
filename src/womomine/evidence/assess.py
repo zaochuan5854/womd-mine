@@ -136,6 +136,7 @@ def assess_opponent(
     zeros = np.zeros(N_STEPS, dtype=bool)
 
     finding = slowed_or_stopped(motion_s, timing, other_s, cfg)
+    result.findings[Evidence.SUBJECT_STOPPED] = finding
     if finding.accepted:
         result.evidence.append(Evidence.SUBJECT_STOPPED)
         wait_steps = sum((b - a + 1 for a, b in finding.runs))
@@ -150,6 +151,7 @@ def assess_opponent(
         result.rejected[Evidence.SUBJECT_STOPPED] = finding.rejection
 
     finding = braked(motion_s, timing, other_s, cfg)
+    result.findings[Evidence.SUBJECT_DECEL] = finding
     if finding.accepted:
         result.evidence.append(Evidence.SUBJECT_DECEL)
         if finding.value is not None:
@@ -160,12 +162,14 @@ def assess_opponent(
         result.rejected[Evidence.SUBJECT_DECEL] = finding.rejection
 
     finding = slowed_or_stopped(motion_o, timing, zeros, cfg)
+    result.findings[Evidence.OPPONENT_STOPPED] = finding
     if finding.accepted:
         result.evidence.append(Evidence.OPPONENT_STOPPED)
     elif finding.rejection is not None:
         result.rejected[Evidence.OPPONENT_STOPPED] = finding.rejection
 
     finding = braked(motion_o, timing, zeros, cfg)
+    result.findings[Evidence.OPPONENT_DECEL] = finding
     if finding.accepted:
         result.evidence.append(Evidence.OPPONENT_DECEL)
         if finding.value is not None:
@@ -174,6 +178,7 @@ def assess_opponent(
         result.rejected[Evidence.OPPONENT_DECEL] = finding.rejection
 
     finding = short_pet(motion_s, motion_o, timing, cfg)
+    result.findings[Evidence.SHORT_PET] = finding
     if finding.accepted:
         result.evidence.append(Evidence.SHORT_PET)
     elif finding.rejection is not None:
@@ -181,6 +186,7 @@ def assess_opponent(
 
     result.aborted = timing.gave_up_step is not None
     finding = aborted(motion_s, timing, cfg)
+    result.findings[Evidence.ABORTED] = finding
     if finding.accepted:
         result.evidence.append(Evidence.ABORTED)
     elif finding.rejection is not None:

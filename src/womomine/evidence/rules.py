@@ -171,12 +171,13 @@ def braked(
         config,
         outside,
     )
-    remaining, _ = _unexplained(motion, timing, others, base, launching=False)
     value: float | None = None
-    if np.any(remaining):
-        finite = motion.accel[remaining & np.isfinite(motion.accel)]
-        if finite.size:
-            value = float(-np.min(finite))
+    unexplained = base & timing.window
+    for _reason, mask in masks:
+        unexplained &= ~mask
+    finite = motion.accel[unexplained & np.isfinite(motion.accel)]
+    if finite.size:
+        value = max(0.0, float(-np.min(finite)))
     if res is None:
         return Finding(False, (), None, value)
     ok, accepted_runs, reason = res
