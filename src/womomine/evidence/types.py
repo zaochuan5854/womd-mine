@@ -218,12 +218,16 @@ class EvidenceConfig:
     ttc_horizon_s: float = 10.0
     path_overlap_min_area_m2: float = 1e-3
     # D1 safety tag (spec chapter 4): PET < 1 s, TTC < 1.5 s or decel >= 4 m/s^2.
-    d1_pet_s: float = 1.0
+    # ``None`` leaves PET out: between vehicles moving the same way it is just the
+    # headway, and headways under 1 s are ordinary driving.
+    d1_pet_s: float | None = 1.0
     d1_ttc_s: float = 1.5
     d1_decel_mps2: float = 4.0
 
 
 DEFAULT_CONFIG = EvidenceConfig()
+# Lane changes, merges and cut-ins (B1-B3): spec 3.3 short PET and spec 4 D1.
+SAME_DIRECTION_CONFIG = EvidenceConfig(short_pet_s=2.0, d1_pet_s=None)
 
 
 @dataclass

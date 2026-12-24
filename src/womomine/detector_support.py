@@ -1,4 +1,4 @@
-"""Shared building blocks for the lane-change detectors (B1 and B3).
+"""Shared building blocks for the lane detectors (B1, B2 and B3).
 
 The shared layers answer whether a vehicle changed lanes, where two routes
 meet, who is immediately ahead in a lane and whether motion changed.  B1 and
@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-from womomine import regions
+from womomine import geometry, regions
 from womomine.context import ScenarioContext
 from womomine.encounter import Encounter, OpponentCandidate
 from womomine.events import Event, EventType, IntentSource, NearMiss
@@ -243,6 +243,26 @@ def agent_route_points(
     preferred_lane: int | None = None,
 ) -> list[np.ndarray]:
     return [option.points for option in agent_route_options(ctx, agent, preferred_lane)]
+
+
+def ever_laterally_apart(
+    paths: Iterable[tuple[np.ndarray, np.ndarray]], min_offset_m: float
+) -> bool:
+    """Whether positions were ever ``min_offset_m`` beside the other's route.
+
+    ``paths`` holds (positions, other vehicle's route) pairs.  Two vehicles
+    that never were are one column: they followed each other all along,
+    whatever lane numbers the matcher gave them.  Points beyond a route end are
+    ignored, and a pair that cannot be measured counts as apart.
+    """
+    offsets = [
+        geometry.polyline_lateral_offsets(points, route)
+        for points, route in paths
+        if len(points) and len(route) >= 2
+    ]
+    values = np.concatenate(offsets) if offsets else np.zeros(0, dtype=np.float64)
+    values = values[np.isfinite(values)]
+    return values.size == 0 or bool(np.any(values >= min_offset_m - 1e-9))
 
 
 def candidate_for_opponent(

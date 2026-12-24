@@ -48,7 +48,7 @@ from womomine.encounter import (
     evidence_near_misses,
 )
 from womomine.events import Event, EventType, NearMiss
-from womomine.evidence import EvidenceConfig
+from womomine.evidence import SAME_DIRECTION_CONFIG, EvidenceConfig
 from womomine.maneuvers.lane_changes import LaneChange
 from womomine.maneuvers.turns import TurnStage
 from womomine.types import AgentType
@@ -71,6 +71,10 @@ class B3Config:
     the after-turn movements were post-turn positioning or following and the
     one event they would add had no subject reaction; see
     ``docs/detectors/b3.md``.
+
+    ``min_lateral_offset_m=1.0`` is B2's limit for one column: a vehicle never
+    that far beside the subject's path did not come from another lane.  Lane
+    numbers alone switch between the two lanes of a double turn.
 
     Screening margins only widen the set of vehicles sent to the lane-change
     detector; they never decide an event.  ``screen_ahead_margin_m=1.0``
@@ -96,6 +100,7 @@ class B3Config:
 
     max_headway_s: float = 3.0
     max_distance_m: float = 15.0
+    min_lateral_offset_m: float = 1.0
     post_cross_s: float = 1.0
     screen_ahead_margin_m: float = 1.0
     screen_outside_lateral_m: float = 2.0
@@ -106,7 +111,7 @@ class B3Config:
     subject_maneuver_lateral_m: float = 0.5
     in_intersection_max_turn_deg: float = 35.0
     exclude_after_turn: bool = True
-    evidence: EvidenceConfig = field(default_factory=lambda: EvidenceConfig(short_pet_s=2.0))
+    evidence: EvidenceConfig = SAME_DIRECTION_CONFIG
 
 
 CONFIG = B3Config()
@@ -476,20 +481,6 @@ def _screen_subject_opponents(
     return kept
 
 
-def _screen_opponent(
-    ctx: ScenarioContext,
-    info: _SubjectInfo,
-    opponent: int,
-    config: B3Config,
-) -> bool:
-    """Single-pair convenience wrapper around the batched screen."""
-    data = _build_screen_data(ctx)
-    if int(opponent) not in data.index_by_agent:
-        return False
-    kept = _screen_subject_opponents(ctx, info, data, config)
-    return int(opponent) in kept
-
-
 def _order_matches(
     ctx: ScenarioContext,
     subject: int,
@@ -546,6 +537,22 @@ def _order_matches(
         if target_ahead is None or float(target_ahead.gap_m) >= float(ahead.gap_m) - 1e-9:
             return True
     return False
+
+
+def _came_from_beside(
+    ctx: ScenarioContext,
+    opponent: int,
+    change: LaneChange,
+    subject_route: np.ndarray,
+    config: B3Config,
+) -> bool:
+    """Whether the vehicle was beside the subject's path before the change ended."""
+    until = int(change.t_end if change.t_cross is None else change.t_cross)
+    xy = np.asarray(ctx.interp.xy[opponent, : until + 1], dtype=np.float64)
+    seen = np.asarray(ctx.interp.valid[opponent, : until + 1], dtype=bool)
+    return detector_support.ever_laterally_apart(
+        [(xy[seen], subject_route)], config.min_lateral_offset_m
+    )
 
 
 def _change_window(change: LaneChange, config: B3Config) -> list[int]:
@@ -704,6 +711,10 @@ def _analyze(ctx: ScenarioContext, config: B3Config) -> detector_support.Analysi
                         opponent_routes,
                     )
                     if candidate is None:
+                        continue
+                    if not _came_from_beside(
+                        ctx, opponent, change, subject_route.points, config
+                    ):
                         continue
                     matched = _CandidatePair(
                         opponent=opponent,

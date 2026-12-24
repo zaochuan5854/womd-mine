@@ -247,3 +247,27 @@ def test_car_already_ahead_in_same_lane_is_not_an_event():
     )
     assert events == []
     assert near == []
+
+
+def test_d1_ignores_pet_between_vehicles_moving_the_same_way() -> None:
+    from types import SimpleNamespace
+
+    from womomine.encounter import _d1_tag
+    from womomine.evidence import DEFAULT_CONFIG, SAME_DIRECTION_CONFIG
+
+    summary = SimpleNamespace(opponents=[1], min_pet=0.5, min_ttc=None, assessments=[])
+    assert _d1_tag(summary, DEFAULT_CONFIG)
+    assert not _d1_tag(summary, SAME_DIRECTION_CONFIG)
+    summary.min_ttc = 1.0
+    assert _d1_tag(summary, SAME_DIRECTION_CONFIG)
+
+
+def test_vehicle_never_beside_the_route_is_one_column() -> None:
+    from womomine.detector_support import ever_laterally_apart
+
+    route = np.array([[0.0, 0.0], [50.0, 0.0]])
+    along = np.column_stack([np.linspace(5.0, 30.0, 20), np.full(20, 0.4)])
+    entering = np.column_stack([np.linspace(5.0, 30.0, 20), np.linspace(3.5, 0.0, 20)])
+    assert not ever_laterally_apart([(along, route)], 1.0)
+    assert ever_laterally_apart([(entering, route)], 1.0)
+    assert ever_laterally_apart([(np.zeros((0, 2)), route)], 1.0)

@@ -46,7 +46,7 @@ region and the evidence that motion changed come from the shared layers:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from womomine import detector_support, lane_order, maneuvers
@@ -60,7 +60,7 @@ from womomine.encounter import (
     evidence_near_misses,
 )
 from womomine.events import Event, EventType, NearMiss
-from womomine.evidence import EvidenceConfig
+from womomine.evidence import SAME_DIRECTION_CONFIG, EvidenceConfig
 from womomine.maneuvers.lane_changes import LaneChange
 from womomine.types import AgentType
 
@@ -88,7 +88,7 @@ class B1Config:
     max_headway_s: float = 3.0
     max_distance_m: float = 15.0
     in_intersection_max_turn_deg: float = 35.0
-    evidence: EvidenceConfig = field(default_factory=lambda: EvidenceConfig(short_pet_s=2.0))
+    evidence: EvidenceConfig = SAME_DIRECTION_CONFIG
 
 
 CONFIG = B1Config()
