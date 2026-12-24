@@ -203,6 +203,29 @@ def _all_acceleration(ctx: ScenarioContext, cfg: EvidenceConfig) -> np.ndarray:
     return arr
 
 
+def _ctx_lane_path(ctx: ScenarioContext, agent: int) -> np.ndarray | None:
+    if getattr(ctx, "_lane_graph_factory", None) is not None:
+        return None
+    if getattr(ctx, "_match_lanes_fn", None) is not None:
+        return None
+    valid = np.flatnonzero(np.asarray(ctx.interp.valid[agent], dtype=bool))
+    if valid.size == 0:
+        return None
+    for cand in ctx.future_paths(agent, int(valid[-1])) or []:
+        pts = getattr(cand, "points", None)
+        if pts is None:
+            continue
+        arr = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+        if arr.shape[0] < 2 or not np.isfinite(arr).all():
+            continue
+        keep = np.ones(arr.shape[0], dtype=bool)
+        keep[1:] = np.linalg.norm(np.diff(arr, axis=0), axis=1) > 1e-6
+        arr = arr[keep]
+        if arr.shape[0] >= 2:
+            return arr
+    return None
+
+
 def agent_motion(
     ctx: ScenarioContext, agent: int, route: np.ndarray | None, config: EvidenceConfig
 ) -> AgentMotion:
@@ -229,13 +252,22 @@ def agent_motion(
     slow_thr = config.slow_speed_mps if is_vehicle else config.stop_speed_mps
     slow = valid & np.isfinite(speed) & (speed < slow_thr)
     braking = valid & np.isfinite(accel) & (accel <= -config.decel_mps2)
+    leader_route = route_arr
+    if leader_route is None:
+        leader_route = _ctx_lane_path(ctx, int(agent))
     red_raw, _green = signal_masks(ctx, agent)
     causes = {
         RejectionReason.RED_SIGNAL: signal_explained_mask(red_raw, config),
         RejectionReason.STOP_SIGN: stop_sign_mask(ctx, agent, interp, config),
         RejectionReason.LAUNCHING: launch_mask(speed, valid, config),
         RejectionReason.LEADER: np.asarray(
-            behavior.leader_explained_mask(scenario, agent, config=_bcfg(config), route=route_arr),
+            behavior.leader_explained_mask(
+                scenario,
+                agent,
+                config=_bcfg(config),
+                route=leader_route,
+                interpolated=interp,
+            ),
             dtype=bool,
         ),
     }

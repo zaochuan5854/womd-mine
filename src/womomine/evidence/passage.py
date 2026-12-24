@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 import numpy as np
+import shapely
 from shapely.geometry import LineString, Point, Polygon
 
 from womomine import kinematics
@@ -39,6 +40,54 @@ def overlap_area(box: Polygon, region: Polygon, cfg: EvidenceConfig) -> float:
     return float(box.intersection(region).area)
 
 
+_AGENT_BOX_CACHE: dict[tuple[int, int], tuple[object, float, float, np.ndarray, np.ndarray]] = {}
+_GEOMETRY_CACHE: dict[tuple[object, ...], tuple[object, np.ndarray, np.ndarray]] = {}
+_PASSAGE_CACHE: dict[tuple[object, ...], tuple[object, PassageInterval | None]] = {}
+
+
+def _region_key(region: Polygon) -> bytes:
+    return bytes(region.wkb)
+
+
+def _route_key(route_pts: np.ndarray | None) -> tuple[object, ...] | None:
+    if route_pts is None:
+        return None
+    arr = np.asarray(route_pts, dtype=np.float64)
+    return (arr.shape, arr.tobytes())
+
+
+def _agent_boxes(
+    interp: kinematics.InterpolationResult,
+    agents: Any,
+    agent: int,
+    length: float,
+    width: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    key = (id(interp), int(agent))
+    hit = _AGENT_BOX_CACHE.get(key)
+    if hit is not None and hit[0] is interp and hit[1] == length and hit[2] == width:
+        return hit[3], hit[4]
+    if len(_AGENT_BOX_CACHE) >= 256:
+        _AGENT_BOX_CACHE.clear()
+    valid = np.asarray(interp.valid[agent], dtype=bool)
+    valid_steps = np.flatnonzero(valid)
+    if valid_steps.size == 0:
+        steps = np.zeros(0, dtype=np.int64)
+        boxes = np.empty(0, dtype=object)
+    else:
+        xy = np.asarray(interp.xy[agent, valid_steps], dtype=np.float64)
+        heading = np.asarray(interp.heading[agent, valid_steps], dtype=np.float64)
+        finite = np.isfinite(xy).all(axis=1) & np.isfinite(heading)
+        steps = valid_steps[finite].astype(np.int64)
+        if steps.size == 0:
+            boxes = np.empty(0, dtype=object)
+        else:
+            vertices = kinematics.oriented_box_vertices(xy[finite], heading[finite], length, width)
+            boxes = np.asarray(shapely.polygons(vertices), dtype=object)
+    _AGENT_BOX_CACHE[key] = (interp, length, width, steps, boxes)
+    return steps, boxes
+
+
 def agent_geometry(
     interp: kinematics.InterpolationResult,
     agents: Any,
@@ -46,25 +95,34 @@ def agent_geometry(
     region: Polygon,
     cfg: EvidenceConfig,
 ) -> tuple[np.ndarray, np.ndarray]:
+    key = (id(interp), int(agent), _region_key(region), float(cfg.area_eps_m2))
+    hit = _GEOMETRY_CACHE.get(key)
+    if hit is not None and hit[0] is interp:
+        return (hit[1].copy(), hit[2].copy())
     inside = np.zeros(N_STEPS, dtype=bool)
     dist = np.full(N_STEPS, np.inf, dtype=np.float64)
     length, width = agent_size(agents, agent)
-    valid = np.asarray(interp.valid[agent], dtype=bool)
-    for t in np.flatnonzero(valid).tolist():
-        h = float(interp.heading[agent, t])
-        xy = np.asarray(interp.xy[agent, t], dtype=np.float64)
-        if not (np.isfinite(xy).all() and np.isfinite(h)):
-            continue
-        box = box_polygon(xy, h, length, width)
-        if not box.intersects(region):
-            dist[t] = float(box.distance(region))
-            continue
-        area = overlap_area(box, region, cfg)
-        if area > cfg.area_eps_m2:
-            inside[t] = True
-            dist[t] = 0.0
-        else:
-            dist[t] = float(box.distance(region))
+    steps, boxes = _agent_boxes(interp, agents, agent, length, width)
+    if steps.size:
+        intersects = np.asarray(shapely.intersects(boxes, region), dtype=bool)
+        dist_mask = ~intersects
+        inter_idx = np.flatnonzero(intersects)
+        if inter_idx.size:
+            areas = np.asarray(
+                shapely.area(shapely.intersection(boxes[inter_idx], region)),
+                dtype=np.float64,
+            )
+            hit_mask = areas > cfg.area_eps_m2
+            inside[steps[inter_idx[hit_mask]]] = True
+            dist[steps[inter_idx[hit_mask]]] = 0.0
+            dist_mask[inter_idx[~hit_mask]] = True
+        if np.any(dist_mask):
+            dist[steps[dist_mask]] = np.asarray(
+                shapely.distance(boxes[dist_mask], region), dtype=np.float64
+            )
+    if len(_GEOMETRY_CACHE) >= 4096:
+        _GEOMETRY_CACHE.clear()
+    _GEOMETRY_CACHE[key] = (interp, inside.copy(), dist.copy())
     return (inside, dist)
 
 
@@ -247,6 +305,19 @@ def passage_interval(
     route_pts: np.ndarray | None,
     cfg: EvidenceConfig,
 ) -> PassageInterval | None:
+    inside_arr = np.asarray(inside, dtype=bool)
+    key = (
+        id(interp),
+        int(agent),
+        _region_key(region),
+        _route_key(route_pts),
+        inside_arr.shape,
+        inside_arr.tobytes(),
+        cfg,
+    )
+    hit = _PASSAGE_CACHE.get(key)
+    if hit is not None and hit[0] is interp:
+        return hit[1]
     valid = np.asarray(interp.valid[agent], dtype=bool)
     runs = true_runs(inside & valid)
     length, width = agent_size(agents, agent)
@@ -276,10 +347,15 @@ def passage_interval(
             if inf_end is not None and inf_end >= start:
                 end = max(start, inf_end)
                 end_basis = "inferred"
-        return PassageInterval(start, end, "observed", end_basis, actual=True)
-    if route_pts is not None:
-        return _infer_route_passage(interp, agents, agent, route_pts, region, cfg)
-    return None
+        result = PassageInterval(start, end, "observed", end_basis, actual=True)
+    elif route_pts is not None:
+        result = _infer_route_passage(interp, agents, agent, route_pts, region, cfg)
+    else:
+        result = None
+    if len(_PASSAGE_CACHE) >= 8192:
+        _PASSAGE_CACHE.clear()
+    _PASSAGE_CACHE[key] = (interp, result)
+    return result
 
 
 def condition_mask(
@@ -300,35 +376,37 @@ def condition_mask(
     cx, cy = (float(centroid.x), float(centroid.y))
     end = passage.end if passage is not None else None
     start_obs = passage.start if passage is not None and passage.start_basis == "observed" else None
-    for t in np.flatnonzero(valid).tolist():
-        if inside[t]:
-            cond[t] = True
-            continue
-        if end is not None and t > end + 1e-09:
-            continue
-        if is_subject and dist[t] <= cfg.subject_near_m + 1e-09:
-            cond[t] = True
-            continue
-        xy = np.asarray(interp.xy[agent, t], dtype=np.float64)
-        vel = np.asarray(interp.vel[agent, t], dtype=np.float64)
-        if not (np.isfinite(xy).all() and np.isfinite(vel).all()):
-            continue
-        speed = float(np.linalg.norm(vel))
-        toward = (cx - xy[0]) * vel[0] + (cy - xy[1]) * vel[1] > 0.0
-        if (
-            speed > cfg.eta_min_speed_mps
-            and toward
-            and np.isfinite(dist[t])
-            and float(dist[t]) / speed <= max_eta + 1e-09
-        ):
-            cond[t] = True
-            continue
-        if (
-            start_obs is not None
-            and start_obs >= t - 1e-09
-            and (start_obs - t) * cfg.dt <= max_eta + 1e-09
-        ):
-            cond[t] = True
+    idx = np.flatnonzero(valid)
+    if idx.size == 0:
+        return cond
+    t = idx.astype(np.float64)
+    inside_idx = np.asarray(inside, dtype=bool)[idx]
+    dist_idx = np.asarray(dist, dtype=np.float64)[idx]
+    not_after_end = np.ones(idx.size, dtype=bool)
+    if end is not None:
+        not_after_end = t <= float(end) + 1e-09
+    result = inside_idx.copy()
+    near = dist_idx <= cfg.subject_near_m + 1e-09 if is_subject else np.zeros(idx.size, dtype=bool)
+    result |= not_after_end & near
+    xy = np.asarray(interp.xy[agent, idx], dtype=np.float64)
+    vel = np.asarray(interp.vel[agent, idx], dtype=np.float64)
+    finite = np.isfinite(xy).all(axis=1) & np.isfinite(vel).all(axis=1)
+    speed = np.linalg.norm(vel, axis=1)
+    toward = (cx - xy[:, 0]) * vel[:, 0] + (cy - xy[:, 1]) * vel[:, 1] > 0.0
+    eta = (
+        finite
+        & (speed > cfg.eta_min_speed_mps)
+        & toward
+        & np.isfinite(dist_idx)
+        & (dist_idx / np.where(speed > 0.0, speed, 1.0) <= max_eta + 1e-09)
+    )
+    result |= not_after_end & eta
+    if start_obs is not None:
+        start_cond = (
+            not_after_end & (start_obs >= t - 1e-09) & ((start_obs - t) * cfg.dt <= max_eta + 1e-09)
+        )
+        result |= start_cond
+    cond[idx] = result
     return cond
 
 
@@ -359,28 +437,29 @@ def urgency_from_passage(
     cfg: EvidenceConfig,
 ) -> np.ndarray:
     out = np.full(N_STEPS, np.inf, dtype=np.float64)
+    if passage is not None and passage.start is not None:
+        t = np.arange(N_STEPS, dtype=np.float64)
+        before = t < passage.start - 1e-09
+        out[before] = passage.start - t[before]
+        if passage.end is None:
+            out[~before] = 0.0
+        else:
+            during = (~before) & (t <= passage.end + 1e-09)
+            out[during] = 0.0
+        return out
     centroid = region.centroid
     cx, cy = (float(centroid.x), float(centroid.y))
-    for t in range(N_STEPS):
-        if passage is not None and passage.start is not None:
-            if t < passage.start - 1e-09:
-                out[t] = passage.start - t
-            elif passage.end is None or t <= passage.end + 1e-09:
-                out[t] = 0.0
-            continue
-        if not interp.valid[agent, t]:
-            continue
-        xy = np.asarray(interp.xy[agent, t], dtype=np.float64)
-        vel = np.asarray(interp.vel[agent, t], dtype=np.float64)
-        if not (np.isfinite(xy).all() and np.isfinite(vel).all()):
-            continue
-        speed = float(np.linalg.norm(vel))
-        if speed <= cfg.eta_min_speed_mps:
-            continue
-        if (cx - xy[0]) * vel[0] + (cy - xy[1]) * vel[1] <= 0.0:
-            continue
-        d = float(region.distance(Point(float(xy[0]), float(xy[1]))))
-        out[t] = d / speed / cfg.dt
+    valid = np.asarray(interp.valid[agent], dtype=bool)
+    xy = np.asarray(interp.xy[agent], dtype=np.float64)
+    vel = np.asarray(interp.vel[agent], dtype=np.float64)
+    finite = valid & np.isfinite(xy).all(axis=1) & np.isfinite(vel).all(axis=1)
+    speed = np.linalg.norm(vel, axis=1)
+    toward = (cx - xy[:, 0]) * vel[:, 0] + (cy - xy[:, 1]) * vel[:, 1] > 0.0
+    ok = finite & (speed > cfg.eta_min_speed_mps) & toward
+    if np.any(ok):
+        idx = np.flatnonzero(ok)
+        d = np.asarray(shapely.distance(shapely.points(xy[idx]), region), dtype=np.float64)
+        out[idx] = d / speed[idx] / cfg.dt
     return out
 
 
