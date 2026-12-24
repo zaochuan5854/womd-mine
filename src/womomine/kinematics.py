@@ -143,6 +143,73 @@ def speed(vel: np.ndarray, valid: np.ndarray | None = None) -> np.ndarray:
     return np.where(finite, sp, np.float32(np.nan)).astype(np.float32)
 
 
+def along_track_speed(
+    xy: np.ndarray,
+    valid: np.ndarray | None = None,
+    dt: float = DT,
+    chord_half_steps: int = 5,
+    min_chord_m: float = 0.15,
+) -> np.ndarray:
+    """Speed along the direction of travel from positions, in m/s.
+
+    For each observed sample the displacement over the neighbouring steps
+    (central difference, one-sided at the ends, span at least one step) is
+    projected on the local direction of travel, taken as the chord over
+    ``+-chord_half_steps`` samples. When that chord is shorter than
+    ``min_chord_m`` the direction is not defined and the speed is reported as
+    zero, so position jitter at a stop does not become speed.
+
+    Missing samples stay NaN. Short internal gaps are normally already filled
+    by :func:`interpolate`; this function works on one contiguous valid run.
+    ``xy`` has shape ``(...,T,2)``; returns float32 with shape ``(...,T)``.
+    """
+    arr = np.asarray(xy, dtype=np.float64)
+    if arr.ndim < 2 or arr.shape[-1] != 2:
+        raise ValueError(f"xy must have shape (...,T,2), got {arr.shape}")
+    lead = arr.shape[:-2]
+    t_len = arr.shape[-2]
+    flat = arr.reshape((-1, t_len, 2))
+    if valid is None:
+        mask = np.all(np.isfinite(flat), axis=-1)
+    else:
+        v = np.asarray(valid, dtype=bool)
+        mask = v.reshape((-1, t_len)) & np.all(np.isfinite(flat), axis=-1)
+    out = np.full((flat.shape[0], t_len), np.nan, dtype=np.float32)
+    h = max(1, int(chord_half_steps))
+    for row in range(flat.shape[0]):
+        x = flat[row]
+        ok = mask[row]
+        t = 0
+        while t < t_len:
+            if not ok[t]:
+                t += 1
+                continue
+            start = t
+            while t < t_len and ok[t]:
+                t += 1
+            n = t - start
+            run = x[start:t]
+            if n == 1:
+                out[row, start] = 0.0
+                continue
+            idx = np.arange(n, dtype=np.float64)
+            a = np.maximum(0.0, idx - 1.0).astype(np.int64)
+            b = np.minimum(float(n - 1), idx + 1.0).astype(np.int64)
+            span = (b - a) * float(dt)
+            disp = run[b] - run[a]
+            ca = np.maximum(0.0, idx - float(h)).astype(np.int64)
+            cb = np.minimum(float(n - 1), idx + float(h)).astype(np.int64)
+            chord = run[cb] - run[ca]
+            length = np.linalg.norm(chord, axis=-1)
+            good = length > float(min_chord_m)
+            unit = np.zeros_like(chord)
+            unit[good] = chord[good] / length[good, None]
+            along = np.einsum("ij,ij->i", disp, unit) / np.where(span > 0, span, 1.0)
+            v = np.where(good, np.maximum(0.0, along), 0.0)
+            out[row, start:t] = v.astype(np.float32)
+    return out.reshape(lead + (t_len,))
+
+
 def longitudinal_acceleration(
     obj: Any,
     valid: np.ndarray | None = None,
