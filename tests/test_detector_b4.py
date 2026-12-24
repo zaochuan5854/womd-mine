@@ -8,7 +8,12 @@ from womomine import synth
 from womomine.context import ScenarioContext
 from womomine.detectors import available_detectors, b4, get_detector
 from womomine.events import EventType, Evidence, IntentSource, Outcome
-from womomine.maneuvers.avoidances import AvoidanceStage, find_avoidances
+from womomine.maneuvers.avoidances import (
+    WAITING_QUEUE_CONFIG,
+    AvoidanceStage,
+    find_avoidances,
+)
+from womomine.stationary import is_in_queue
 from womomine.types import AgentType, StopSign
 
 H = synth.OFFSET
@@ -415,3 +420,120 @@ def test_in_progress_avoidance_before_pass_has_end_not_observed():
     assert avoidance.t_pass is None
     assert avoidance.doubts == ("end_not_observed",)
     assert avoidance.max_offset_m >= 1.0
+
+
+def _road_into_junction(length_before: float):
+    """Two-way road whose eastbound lane ends at a junction at x = 0."""
+    lanes = {
+        1: synth._make_lane(
+            1, np.array([[-60.0, -H], [length_before, -H]]), exit_lanes=[10, 11]
+        ),
+        2: synth._make_lane(2, np.array([[0.0, H], [-60.0, H]])),
+        10: synth._make_lane(
+            10, np.array([[length_before, -H], [length_before + 20.0, -H]]), entry_lanes=[1]
+        ),
+        11: synth._make_lane(
+            11,
+            np.array(
+                [[length_before, -H], [length_before + 8.0, 0.0], [length_before + 10.0, 15.0]]
+            ),
+            entry_lanes=[1],
+        ),
+    }
+    road = _two_way()
+    road.lanes = lanes
+    return road
+
+
+def _waiting_scene(road, scenario_id: str):
+    builder = synth.SceneBuilder(road, scenario_id=scenario_id)
+    builder.add_agent(
+        np.array([[-30.0, -H], [30.0, -H]]),
+        synth.stop_and_wait(6.0, 2.0, wait_s=1e6),
+        5.0,
+    )
+    builder.add_agent(
+        np.array([[-1.5, -H], [1.5, -H]]), synth.constant_speed(0.0), 0.0, track_id=101
+    )
+    builder.add_agent(
+        np.array([[30.0, H], [-30.0, H]]), synth.constant_speed(7.0), 10.0, track_id=102
+    )
+    return _ctx(builder.build(sdc_index=0, ttp_indices=[0]))
+
+
+def test_head_of_queue_at_junction_without_stop_record_is_not_an_obstacle():
+    ctx = _waiting_scene(_road_into_junction(4.0), "b4_junction_head")
+    assert ctx.lane_graph.is_intersection_lane(10)
+    assert is_in_queue(ctx, 1, config=WAITING_QUEUE_CONFIG)
+    # Parked cars next to small junctions stay possible walls for C1.
+    assert not is_in_queue(ctx, 1)
+    assert find_avoidances(ctx, 0) == []
+
+
+def test_car_stopped_well_before_junction_is_an_obstacle():
+    ctx = _waiting_scene(_road_into_junction(30.0), "b4_mid_block")
+    assert not is_in_queue(ctx, 1, config=WAITING_QUEUE_CONFIG)
+    assert [a.obstacle for a in find_avoidances(ctx, 0)] == [1]
+
+
+def _swerve(parked_x: list[float], other_path, scenario_id: str, **other_kwargs):
+    builder = synth.SceneBuilder(_two_way(), scenario_id=scenario_id)
+    builder.add_agent(
+        np.array(
+            [[-40.0, -H], [-20.0, -H], [-10.0, 1.2], [20.0, 1.2], [30.0, -H], [50.0, -H]]
+        ),
+        synth.constant_speed(8.0),
+        5.0,
+    )
+    for k, x in enumerate(parked_x):
+        builder.add_agent(
+            np.array([[x - 1.5, -H - 0.9], [x + 1.5, -H - 0.9]]),
+            synth.constant_speed(0.0),
+            0.0,
+            track_id=101 + k,
+        )
+    builder.add_agent(
+        np.asarray(other_path), synth.constant_speed(7.0), 10.0, track_id=300, **other_kwargs
+    )
+    return _ctx(builder.build(sdc_index=0, ttp_indices=[0]))
+
+
+def test_row_of_parked_cars_gives_one_event_per_opponent():
+    ctx = _swerve([-6.0, 14.0], [[60.0, H], [-60.0, H]], "b4_row")
+    avoidances = find_avoidances(ctx, 0)
+    assert len(avoidances) == 2
+    events = b4.detect(ctx)
+    assert [[o.id for o in e.opponents] for e in events] == [[300]]
+
+
+def test_crossing_cyclist_is_not_met_in_the_bump():
+    ctx = _swerve(
+        [-6.0, 14.0],
+        [[5.0, 30.0], [5.0, -30.0]],
+        "b4_crossing_cyclist",
+        agent_type=AgentType.CYCLIST,
+        length=1.8,
+        width=0.7,
+    )
+    assert find_avoidances(ctx, 0)
+    assert b4.detect(ctx) == []
+    assert b4.near_misses(ctx) == []
+
+
+def test_waiting_detour_goes_to_the_open_side_not_across_the_median():
+    road = _two_way()
+    # A median right of the oncoming lane; no road edge on the open right side.
+    road.road_edges = [np.array([[-60.0, 0.0], [60.0, 0.0]], dtype=np.float32)]
+    ctx = _waiting_scene(road, "b4_median")
+    (avoidance,) = find_avoidances(ctx, 0)
+    assert avoidance.side == "right"
+    assert b4.detect(ctx) == []
+
+
+def test_no_waiting_to_go_around_without_room():
+    road = _two_way()
+    road.road_edges = [
+        np.array([[-60.0, y], [60.0, y]], dtype=np.float32) for y in (-H - 2.0, -H + 2.0)
+    ]
+    ctx = _waiting_scene(road, "b4_no_room")
+    assert find_avoidances(ctx, 0) == []

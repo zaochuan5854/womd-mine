@@ -224,31 +224,6 @@ def _active_opponents_for_route(
     keep = (~has_dir) | has_good
     return [int(v) for v in unique_opp[keep].tolist()]
 
-def _route_tangent_at(route: np.ndarray, point: np.ndarray) -> np.ndarray | None:
-    pts = geometry.route_points(route)
-    if pts is None or pts.shape[0] < 2:
-        return None
-    s_val, _dist = geometry.polyline_project(pts, point)
-    if not np.isfinite(s_val):
-        return None
-    return geometry.polyline_tangent(pts, float(s_val))
-
-
-def _meeting_heading_is_opposite(
-    subject_route: np.ndarray,
-    opponent_route: np.ndarray,
-    meeting_point: np.ndarray,
-    config: C1Config,
-) -> bool:
-    ts = _route_tangent_at(subject_route, meeting_point)
-    to = _route_tangent_at(opponent_route, meeting_point)
-    if ts is None or to is None:
-        return False
-    ang_s = float(np.arctan2(ts[1], ts[0]))
-    ang_o = float(np.arctan2(to[1], to[0]))
-    diff = abs(np.degrees(float(geometry.wrap_angle(ang_s - ang_o))))
-    return diff >= float(config.opposite_min_deg) - 1e-9
-
 
 def _meeting_in_intersection(
     ctx: ScenarioContext,
@@ -480,9 +455,10 @@ def _candidate_for_opponent(
                 [region_poly.centroid.x, region_poly.centroid.y],
                 dtype=np.float64,
             )
-            if not _meeting_heading_is_opposite(
-                subject_option.points, opp_route, meeting_point, config
-            ):
+            difference = detector_support.route_heading_difference_deg(
+                subject_option.points, opp_route, meeting_point
+            )
+            if difference is None or difference < config.opposite_min_deg - 1e-9:
                 continue
             if _meeting_in_intersection(ctx, meeting_point, subject_lanes, config):
                 continue

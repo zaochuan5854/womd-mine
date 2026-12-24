@@ -292,6 +292,29 @@ def candidate_for_opponent(
     return None
 
 
+def route_heading_difference_deg(
+    route: np.ndarray,
+    other_route: np.ndarray,
+    point: np.ndarray,
+) -> float | None:
+    """Angle (0..180) between two routes where they pass ``point``.
+
+    Vehicles are "oncoming" or "same direction" by how they head where they
+    meet, not by their average heading over the scene.
+    """
+    angles = []
+    for candidate in (route, other_route):
+        pts = geometry.route_points(candidate)
+        if pts is None or pts.shape[0] < 2:
+            return None
+        s_val, _dist = geometry.polyline_project(pts, np.asarray(point, dtype=np.float64))
+        if not np.isfinite(s_val):
+            return None
+        tangent = geometry.polyline_tangent(pts, float(s_val))
+        angles.append(float(np.arctan2(tangent[1], tangent[0])))
+    return abs(float(np.degrees(float(geometry.wrap_angle(angles[0] - angles[1])))))
+
+
 def lightweight_route_options(
     ctx: ScenarioContext,
     agent: int,
@@ -410,6 +433,7 @@ __all__ = [
     "minimal_encounter",
     "near_miss_values",
     "observed_points",
+    "route_heading_difference_deg",
     "window_steps",
     "within_threshold",
 ]

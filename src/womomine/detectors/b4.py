@@ -46,7 +46,10 @@ class B4Config:
     """Thresholds for B4 with units and rationale.
 
     ``opposite_min_deg=150.0`` matches A1/C1: a heading difference of 150..180
-    degrees is oncoming.  ``region_bump_margin_m=2.0`` allows a region centre
+    degrees is oncoming; up to ``same_direction_max_deg=45.0`` is the same
+    direction (a cyclist overtaken in the bump).  Both are measured between the
+    routes where they meet; anything between is crossing traffic, which belongs
+    to the junction types.  ``region_bump_margin_m=2.0`` allows a region centre
     slightly before or after the constructed lateral ramp while still keeping
     it in the excursion (the ramp is geometry, not a hard event edge).
     ``region_min_lateral_m=0.3`` requires the meeting place to lie on the
@@ -56,6 +59,7 @@ class B4Config:
     """
 
     opposite_min_deg: float = 150.0
+    same_direction_max_deg: float = 45.0
     region_bump_margin_m: float = 2.0
     region_min_lateral_m: float = 0.3
     screen_route_margin_m: float = 25.0
@@ -77,17 +81,6 @@ class _ClassifiedCandidate:
 
 def _trajectory(ctx: ScenarioContext, agent: int) -> np.ndarray:
     return agent_facts.agent_facts(ctx).trajectory(int(agent))
-
-
-def _heading_difference_deg(ctx: ScenarioContext, a: int, b: int) -> float:
-    facts = agent_facts.agent_facts(ctx)
-    ha = facts.heading[int(a)]
-    hb = facts.heading[int(b)]
-    if not (np.isfinite(ha) and np.isfinite(hb)):
-        return 0.0
-    return float(
-        abs(np.degrees(float(geometry.wrap_angle(float(ha) - float(hb)))))
-    )
 
 
 def _region_in_bump(
@@ -112,6 +105,23 @@ def _region_in_bump(
         return False
     side_sign = 1.0 if avoidance.side == "left" else -1.0
     return side_sign * float(d_val) >= config.region_min_lateral_m - 1e-9
+
+
+def _direction(
+    route: np.ndarray,
+    other_route: np.ndarray,
+    point: np.ndarray,
+    config: B4Config,
+) -> str | None:
+    """"opposite", "same" or None (crossing) for two routes at ``point``."""
+    angle = detector_support.route_heading_difference_deg(route, other_route, point)
+    if angle is None:
+        return None
+    if angle >= config.opposite_min_deg - 1e-9:
+        return "opposite"
+    if angle <= config.same_direction_max_deg + 1e-9:
+        return "same"
+    return None
 
 
 def _bump_bbox(route: np.ndarray, margin: float) -> tuple[float, float, float, float] | None:
@@ -342,30 +352,27 @@ def _analyse_avoidance(
         )
         near_box[int(subject)] = False
         near_box[int(avoidance.obstacle)] = False
-        hs = facts.heading[int(subject)]
+        peak = np.asarray(
+            geometry.prepared_sample_position_xy(
+                avoidance.base_path._prepared(), float(avoidance.peak_s)
+            ),
+            dtype=np.float64,
+        )
         for opponent in np.flatnonzero(near_box).tolist():
             if opponent in candidates:
                 continue
             agent_type = int(types[opponent])
-            ho = facts.heading[opponent]
-            if np.isfinite(hs) and np.isfinite(ho):
-                diff = abs(
-                    float(
-                        np.degrees(
-                            float(geometry.wrap_angle(float(hs) - float(ho)))
-                        )
-                    )
-                )
-            else:
-                diff = 0.0
-            is_opposite = diff >= config.opposite_min_deg - 1e-9
-            if agent_type == int(AgentType.VEHICLE) and not is_opposite:
-                continue
             matched: _ClassifiedCandidate | None = None
             for option in detector_support.lightweight_route_options(
                 ctx, opponent, 45.0
             ):
                 opp_route = option.points
+                direction = _direction(avoidance.route, opp_route, peak, config)
+                if direction is None:
+                    continue
+                is_opposite = direction == "opposite"
+                if agent_type == int(AgentType.VEHICLE) and not is_opposite:
+                    continue
                 if is_opposite:
                     region = regions.crossing_region(
                         ctx,
@@ -386,6 +393,9 @@ def _analyse_avoidance(
                 if region is None:
                     continue
                 if not _region_in_bump(ctx, avoidance, region, config):
+                    continue
+                centre = np.mean(np.asarray(region, dtype=np.float64), axis=0)
+                if _direction(avoidance.route, opp_route, centre, config) != direction:
                     continue
                 matched = _ClassifiedCandidate(
                     agent=int(opponent),
@@ -427,6 +437,22 @@ def _analyse_avoidance(
     return events, near_misses
 
 
+def _opponent_ids(event: Event) -> set[int]:
+    return {int(o.id) for o in event.opponents}
+
+
+def _already_met(
+    met: list[tuple[int, int, Event]],
+    span: tuple[int, int],
+    opponents: set[int],
+) -> bool:
+    """Whether an event of an overlapping swerve already has these opponents."""
+    return any(
+        start <= span[1] and span[0] <= end and opponents <= _opponent_ids(event)
+        for start, end, event in met
+    )
+
+
 def _analyze(ctx: ScenarioContext, config: B4Config) -> detector_support.Analysis:
     agents = ctx.scenario.agents
     n_agents = len(agents.ids)
@@ -438,10 +464,31 @@ def _analyze(ctx: ScenarioContext, config: B4Config) -> detector_support.Analysi
             continue
         if int(agents.types[idx]) != int(AgentType.VEHICLE):
             continue
+        # Passing a row of parked cars is one swerve with one avoidance per
+        # car; whoever is met in it is reported once.
+        met: list[tuple[int, int, Event]] = []
+        missed: list[tuple[int, int, NearMiss]] = []
         for avoidance in maneuvers.avoidances.find_avoidances(ctx, idx):
+            span = (int(avoidance.t_start), int(avoidance.t_end))
             evs, nms = _analyse_avoidance(ctx, idx, avoidance, config)
-            events.extend(evs)
-            near_misses.extend(nms)
+            for event in evs:
+                if not _already_met(met, span, _opponent_ids(event)):
+                    met.append((*span, event))
+            missed.extend((*span, nm) for nm in nms)
+        events.extend(event for _a, _b, event in met)
+        seen: list[tuple[int, int, NearMiss]] = []
+        for start, end, near_miss in missed:
+            opponent = near_miss.opponent_id
+            if opponent is not None:
+                if _already_met(met, (start, end), {int(opponent)}):
+                    continue
+                if any(
+                    n.opponent_id == opponent and a <= end and start <= b
+                    for a, b, n in seen
+                ):
+                    continue
+            seen.append((start, end, near_miss))
+        near_misses.extend(n for _a, _b, n in seen)
     events.sort(
         key=lambda e: (
             e.t_start if e.t_start is not None else 999,

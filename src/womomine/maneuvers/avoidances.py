@@ -46,7 +46,7 @@ from womomine import agent_facts, geometry, narrow_sections, route_extension
 from womomine.context import ScenarioContext
 from womomine.events import IntentSource
 from womomine.lane_paths import LanePath, lane_path, nearest_lane_id, path_beside
-from womomine.stationary import is_in_queue, stationary_mask
+from womomine.stationary import QueueConfig, is_in_queue, stationary_mask
 from womomine.types import AgentType
 
 N_STEPS = 91
@@ -121,6 +121,11 @@ class AvoidanceConfig:
 
 
 DEFAULT_CONFIG = AvoidanceConfig()
+# Waiting behind a car looks the same as queueing behind it, so the first car
+# at a junction without a recorded stop line counts as a queue too.  Its centre
+# is about 2.5 m behind the line, or up to 10 m with a crosswalk in between.
+# A completed pass needs no such guess: the movement itself shows the avoidance.
+WAITING_QUEUE_CONFIG = QueueConfig(junction_entry_distance_m=10.0)
 OBSTACLE_TYPES = frozenset(
     {int(AgentType.VEHICLE), int(AgentType.CYCLIST), int(AgentType.PEDESTRIAN)}
 )
@@ -942,7 +947,9 @@ def _waiting_avoidance(
             path=path,
             s=s_obs,
             d=d_obs,
-        ):
+            config=WAITING_QUEUE_CONFIG,
+        ) or is_in_queue(ctx, int(other), config=WAITING_QUEUE_CONFIG):
+            # Its own lane may bend away from the subject's path (a turn lane).
             continue
         # Never passed this obstacle.
         passed = (
@@ -1009,10 +1016,10 @@ def _waiting_avoidance(
         left_clear = right_clear = float("inf")
     left_score = left_clear - (required + d_obs)
     right_score = right_clear - (required - d_obs)
-    if not np.isfinite(left_score):
-        left_score = -1e9
-    if not np.isfinite(right_score):
-        right_score = -1e9
+    # The scores are the room left beside the subject's centre; infinity means
+    # no road edge nearby.  Nobody waits to go around where the body cannot fit.
+    if max(left_score, right_score) < 0.5 * float(w_s):
+        return []
     side_sign = 1.0 if left_score >= right_score else -1.0
     route, bump_from, bump_to = _detour_route(
         ctx,

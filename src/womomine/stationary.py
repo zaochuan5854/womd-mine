@@ -31,10 +31,8 @@ from womomine.context import ScenarioContext
 from womomine.lane_paths import (
     LanePath,
     _path_key_parts,
-    lane_path,
     nearest_lane_geometry,
     nearest_lane_geometry_many,
-    nearest_lane_match,
 )
 from womomine.types import AgentType
 
@@ -82,6 +80,10 @@ class QueueConfig:
     * ``stop_line_lateral_m=5.0``: tolerance when projecting a stop-line point
       onto the path; stop-line points sit on the lane centre and map noise is
       small compared with a lane width.
+    * ``junction_entry_distance_m=None``: if given, the end of a lane leading
+      into a junction is a stop line up to this far ahead.  Many signals and
+      stop lines are not recorded, yet the first car waits there all the same.
+      Off by default because cars also park next to small junctions.
     """
 
     lane_lateral_m: float = 1.5
@@ -90,6 +92,7 @@ class QueueConfig:
     stop_line_distance_m: float = 40.0
     stop_line_lateral_m: float = 5.0
     stop_line_behind_tolerance_m: float = 1.0
+    junction_entry_distance_m: float | None = None
 
 
 DEFAULT_QUEUE_CONFIG = QueueConfig()
@@ -205,50 +208,58 @@ def is_stationary(
     return 0 <= idx < mask.shape[0] and bool(mask[idx])
 
 
+def _stop_points(ctx: ScenarioContext, config: QueueConfig) -> np.ndarray:
+    """(M, 3) places vehicles queue for: x, y and how far back a queue may be.
+
+    Stop signs, signal stop points and, if configured, the ends of lanes that
+    lead into a junction.
+    """
+
+    def compute() -> np.ndarray:
+        scenario = ctx.scenario
+        far = float(config.stop_line_distance_m)
+        rows = [(*np.asarray(s.position).reshape(-1)[:2], far) for s in scenario.map.stop_signs]
+        rows += [
+            (p[0], p[1], far) for p in np.asarray(scenario.signals.stop_point).reshape(-1, 2)
+        ]
+        if config.junction_entry_distance_m is not None:
+            near = float(config.junction_entry_distance_m)
+            graph = ctx.lane_graph
+            for lid, lane in scenario.map.lanes.items():
+                if graph.is_intersection_lane(int(lid)):
+                    continue
+                if any(graph.is_intersection_lane(int(nxt)) for nxt in lane.exit_lanes):
+                    end = np.asarray(lane.centerline).reshape(-1, 2)[-1]
+                    rows.append((end[0], end[1], near))
+        points = np.asarray(rows, dtype=np.float64).reshape(-1, 3)
+        return points[np.isfinite(points).all(axis=1)]
+
+    return ctx.memo(("stationary.stop_points", config), compute)
+
+
+def _waits_at_stop_point(gap: np.ndarray, limit: np.ndarray, config: QueueConfig) -> np.ndarray:
+    return (gap >= -float(config.stop_line_behind_tolerance_m) - 1e-9) & (gap <= limit + 1e-9)
+
+
 def stop_line_positions(
     ctx: ScenarioContext,
     path: LanePath,
     config: QueueConfig = DEFAULT_QUEUE_CONFIG,
-) -> tuple[float, ...]:
-    """Arclengths on ``path`` of stop lines for the lanes the path uses."""
-    path_lanes = {int(v) for v in path.lane_ids}
-    if not path_lanes:
-        return ()
+) -> np.ndarray:
+    """(M, 2) arclength on ``path`` and queue length limit of each stop point."""
     pts = np.asarray(path.points, dtype=np.float64)
-    if pts.shape[0] < 2 or not np.isfinite(pts).all():
-        return ()
+    if not path.lane_ids or pts.shape[0] < 2 or not np.isfinite(pts).all():
+        return np.zeros((0, 2), dtype=np.float64)
 
-    key = (
-        "stationary.stop_lines",
-        _path_key_parts(path),
-        float(config.stop_line_lateral_m),
-    )
+    def compute() -> np.ndarray:
+        points = _stop_points(ctx, config)
+        if points.shape[0] == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+        s_vals, dist, _idx = geometry.project_polyline_many(pts, points[:, :2])
+        near = np.isfinite(s_vals) & (dist <= float(config.stop_line_lateral_m))
+        return np.column_stack([s_vals[near], points[near, 2]])
 
-    def compute() -> tuple[float, ...]:
-        scenario = ctx.scenario
-        positions: list[float] = []
-
-        def add_point(raw: np.ndarray) -> None:
-            p = np.asarray(raw, dtype=np.float64).reshape(2)
-            if not np.isfinite(p).all():
-                return
-            s_val, dist = geometry.polyline_project(pts, p)
-            if not (np.isfinite(s_val) and np.isfinite(dist)):
-                return
-            if float(dist) > float(config.stop_line_lateral_m):
-                return
-            positions.append(float(s_val))
-
-        for sign in scenario.map.stop_signs:
-            add_point(sign.position)
-        signals = scenario.signals
-        for j in range(len(np.asarray(signals.lane_ids).reshape(-1))):
-            pt = np.asarray(signals.stop_point[j], dtype=np.float64)
-            add_point(pt)
-        positions.sort()
-        return tuple(positions)
-
-    return ctx.memo(key, compute)
+    return ctx.memo(("stationary.stop_lines", _path_key_parts(path), config), compute)
 
 
 def path_sample_xy(path: LanePath, s: float) -> tuple[float, float]:
@@ -284,33 +295,15 @@ def _queue_fast(
         return False
     point = np.asarray(point, dtype=np.float64)
     scenario = ctx.scenario
-    for sign in scenario.map.stop_signs:
-        p = np.asarray(sign.position, dtype=np.float64).reshape(2)
-        delta = p - point
-        gap = float(delta[0] * tx + delta[1] * ty)
-        lateral = abs(float(delta[0] * ty - delta[1] * tx))
-        if (
-            -float(config.stop_line_behind_tolerance_m) - 1e-9
-            <= gap
-            <= float(config.stop_line_distance_m) + 1e-9
-            and lateral <= float(config.stop_line_lateral_m) + 1e-9
-        ):
-            return True
-    signals = scenario.signals
-    for j in range(len(np.asarray(signals.lane_ids).reshape(-1))):
-        p = np.asarray(signals.stop_point[j], dtype=np.float64).reshape(2)
-        if not np.isfinite(p).all():
-            continue
-        delta = p - point
-        gap = float(delta[0] * tx + delta[1] * ty)
-        lateral = abs(float(delta[0] * ty - delta[1] * tx))
-        if (
-            -float(config.stop_line_behind_tolerance_m) - 1e-9
-            <= gap
-            <= float(config.stop_line_distance_m) + 1e-9
-            and lateral <= float(config.stop_line_lateral_m) + 1e-9
-        ):
-            return True
+    stops = _stop_points(ctx, config)
+    delta = stops[:, :2] - point[None, :]
+    gap = delta[:, 0] * tx + delta[:, 1] * ty
+    lateral = np.abs(delta[:, 0] * ty - delta[:, 1] * tx)
+    if np.any(
+        _waits_at_stop_point(gap, stops[:, 2], config)
+        & (lateral <= float(config.stop_line_lateral_m) + 1e-9)
+    ):
+        return True
     n = len(scenario.agents.ids)
     types = np.asarray(scenario.agents.types, dtype=np.int64)
     pad = float(config.ahead_distance_m) + 8.0
@@ -354,45 +347,6 @@ def _queue_fast(
             & (lateral <= float(config.lane_lateral_m) + 1e-9)
         )
     )
-
-
-def _own_path(
-    ctx: ScenarioContext,
-    agent: int,
-    facts,
-    max_lateral_m: float | None = None,
-) -> tuple[LanePath | None, int]:
-    """Travel-lane path through the agent's nearest lane, plus a reference step."""
-    valid = facts.valid_xy[int(agent)]
-    rows = np.flatnonzero(valid)
-    if rows.size == 0:
-        return None, -1
-    ref_step = int(rows[rows.size // 2])
-    traj = facts.trajectory(int(agent))
-    if traj.shape[0] == 0:
-        return None, -1
-    point = np.median(traj, axis=0)
-    heading = float(facts.heading[int(agent)])
-    lane_id, distance = nearest_lane_match(
-        ctx,
-        point,
-        heading if np.isfinite(heading) else None,
-    )
-    if lane_id < 0:
-        return None, -1
-    if max_lateral_m is not None and distance > float(max_lateral_m) + 1e-9:
-        return None, -1
-    follow = traj if traj.shape[0] >= 2 else None
-    path = lane_path(
-        ctx,
-        lane_id,
-        follow=follow,
-        back_m=20.0,
-        ahead_m=100.0,
-    )
-    if not path.lane_ids or path.points.shape[0] < 2:
-        return None, -1
-    return path, ref_step
 
 
 def _locate_at_step(
@@ -485,33 +439,9 @@ def queued_stationary_mask(
             if slow_owner.size
             else np.zeros((0, 2), dtype=np.float64)
         )
-        # Stop lines with their lane restrictions.
-        stop_lines: list[tuple[float, float, np.ndarray | None]] = []
-        for sign in scenario.map.stop_signs:
-            p = np.asarray(sign.position, dtype=np.float64).reshape(2)
-            if not np.isfinite(p).all():
-                continue
-            lanes = {int(v) for v in sign.lane_ids}
-            stop_lines.append(
-                (float(p[0]), float(p[1]), np.asarray(sorted(lanes), dtype=np.int64) if lanes else None)
-            )
-        signals = scenario.signals
-        for j, raw_lane in enumerate(np.asarray(signals.lane_ids).reshape(-1).tolist()):
-            p = np.asarray(signals.stop_point[j], dtype=np.float64).reshape(2)
-            if not np.isfinite(p).all():
-                continue
-            stop_lines.append(
-                (float(p[0]), float(p[1]), np.asarray([int(raw_lane)], dtype=np.int64))
-            )
-        stop_arr = (
-            np.asarray([[a, b] for a, b, _l in stop_lines], dtype=np.float64)
-            if stop_lines
-            else np.zeros((0, 2), dtype=np.float64)
-        )
+        stop_arr = _stop_points(ctx, config)
         ahead_limit = float(config.ahead_distance_m)
         lateral_limit = float(config.lane_lateral_m)
-        behind_tol = float(config.stop_line_behind_tolerance_m)
-        stop_limit = float(config.stop_line_distance_m)
         stop_lateral = float(config.stop_line_lateral_m)
         if slow_pts.shape[0]:
             slow_x = slow_pts[:, 0]
@@ -522,15 +452,13 @@ def queued_stationary_mask(
             px, py = float(points[i, 0]), float(points[i, 1])
             tx, ty = float(tx_arr[i]), float(ty_arr[i])
             queued = False
-            if stop_lines and stop_arr.shape[0]:
+            if stop_arr.shape[0]:
                 dx = stop_arr[:, 0] - px
                 dy = stop_arr[:, 1] - py
                 gap = dx * tx + dy * ty
                 lateral = np.abs(dx * ty - dy * tx)
-                ok = (
-                    (gap >= -behind_tol - 1e-9)
-                    & (gap <= stop_limit + 1e-9)
-                    & (lateral <= stop_lateral + 1e-9)
+                ok = _waits_at_stop_point(gap, stop_arr[:, 2], config) & (
+                    lateral <= stop_lateral + 1e-9
                 )
                 if bool(np.any(ok)):
                     queued = True
@@ -613,14 +541,6 @@ def is_in_queue(
         )
         s0 = None if s is None else float(s)
         d0 = None if d is None else float(d)
-        if ref_path is None:
-            ref_path, own_step = _own_path(
-                ctx, idx, facts, max_lateral_m=float(config.lane_lateral_m)
-            )
-            if ref_path is None:
-                return False
-            if ref_step is None:
-                ref_step = own_step if own_step >= 0 else None
         if ref_path.points.shape[0] < 2:
             return False
         if s0 is None or d0 is None or not (np.isfinite(s0) and np.isfinite(d0)):
@@ -630,14 +550,9 @@ def is_in_queue(
         if abs(float(d0)) > float(config.lane_lateral_m) + 1e-9:
             return False
 
-        for line_s in stop_line_positions(ctx, ref_path, config):
-            gap = float(line_s) - float(s0)
-            if (
-                -float(config.stop_line_behind_tolerance_m) - 1e-9
-                <= gap
-                <= float(config.stop_line_distance_m) + 1e-9
-            ):
-                return True
+        lines = stop_line_positions(ctx, ref_path, config)
+        if np.any(_waits_at_stop_point(lines[:, 0] - float(s0), lines[:, 1], config)):
+            return True
 
         types = np.asarray(ctx.scenario.agents.types, dtype=np.int64)
         xy = facts.xy
