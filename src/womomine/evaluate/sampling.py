@@ -1,14 +1,16 @@
 """Stratified sampling for blind detector evaluation (``sample`` command).
 
-Sampling units are (scenario, subject, event type).  Four strata are defined:
+Sampling units are (scenario, subject, event type).  Six strata are defined:
 
 * ``det``: subjects with a detected event of the type whose signal_control is
   not ``ambiguous``.
 * ``det_ambiguous``: detected subjects whose event(s) include
   ``signal_control == "ambiguous"``.
 * ``near``: subjects in the run's near-miss file that are not detected.
-* ``rand``: subjects in the detector-independent broad population (see
-  :mod:`womomine.evaluate.population`) that are neither detected nor in a
+* ``rand_likely``: subjects in the detector-independent broad population (see
+  :mod:`womomine.evaluate.population`) that satisfy the type's loose
+  detector-independent proximity rule.
+* ``rand_rest``: the rest of the broad population; neither detected nor in a
   near-miss record.
 
 Population sizes and sampling fractions are stored in the manifest because
@@ -35,17 +37,21 @@ from womomine.evaluate.common import (
     rng_for,
     validate_name,
 )
-from womomine.evaluate.population import get_population_rule
+from womomine.evaluate.population import (
+    LIKELY_RULES,
+    get_population_rule,
+)
 from womomine.io.cache import cache_path, data_root, iter_cache
 from womomine.lanes import LaneGraph
 from womomine.types import subject_indices
 
-STRATA = ("det", "det_ambiguous", "near", "rand")
+STRATA = ("det", "det_ambiguous", "near", "rand_likely", "rand_rest")
 DEFAULT_COUNTS: dict[str, int] = {
     "det": 100,
     "det_ambiguous": 20,
     "near": 40,
-    "rand": 60,
+    "rand_likely": 60,
+    "rand_rest": 30,
 }
 
 
@@ -230,6 +236,7 @@ def sample(
     check_split_permission(split, final_eval)
     requested_counts = _parse_counts(counts)
     rule = get_population_rule(type_id)
+    likely_rule = LIKELY_RULES.get(str(type_id).strip())
     base = Path(root) if root is not None else data_root()
     run_dir = base / "events" / run_name / split
     if not run_dir.is_dir():
@@ -259,7 +266,10 @@ def sample(
                 {
                     "event_ids": [],
                     "signal_controls": [],
+                    "outcomes": [],
                     "opponent_ids": set(),
+                    "opponent_evidence": {},
+                    "opponent_locations": {},
                 },
             )
             eid = row.get("event_id")
@@ -267,9 +277,20 @@ def sample(
                 info["event_ids"].append(str(eid))
             sc = row.get("signal_control")
             info["signal_controls"].append(None if sc is None else str(sc))
+            outcome = row.get("outcome")
+            if outcome is not None:
+                info["outcomes"].append(str(outcome))
             for opp in row.get("opponents") or []:
                 if isinstance(opp, Mapping) and opp.get("id") is not None:
-                    info["opponent_ids"].add(int(opp["id"]))
+                    oid = int(opp["id"])
+                    info["opponent_ids"].add(oid)
+                    ev_values = opp.get("evidence")
+                    ev_set = info["opponent_evidence"].setdefault(oid, set())
+                    if isinstance(ev_values, list):
+                        ev_set.update(str(v) for v in ev_values if v is not None)
+                    loc = opp.get("location")
+                    if loc is not None:
+                        info["opponent_locations"].setdefault(oid, set()).add(str(loc))
 
     near_all: dict[tuple, dict[str, Any]] = {}
     near_path = run_dir / "near_misses.jsonl"
@@ -294,7 +315,8 @@ def sample(
 
     # ---- iterate cached scenarios -----------------------------------------
     scenario_meta: dict[tuple[str, int, str], dict[str, Any]] = {}
-    rand_candidates: list[dict[str, Any]] = []
+    rand_likely_candidates: list[dict[str, Any]] = []
+    rand_rest_candidates: list[dict[str, Any]] = []
     for shard in selected_shards:
         path = cache_path(split, shard, base)
         if not path.exists():
@@ -323,7 +345,9 @@ def sample(
                 if graph is None:
                     graph = LaneGraph(scenario.map)
                 if rule(scenario, subject_idx, graph):
-                    rand_candidates.append(
+                    is_likely = bool(likely_rule(scenario, subject_idx, graph)) if likely_rule else False
+                    target = rand_likely_candidates if is_likely else rand_rest_candidates
+                    target.append(
                         {
                             "split": str(scenario.split),
                             "shard": int(scenario.shard),
@@ -332,7 +356,7 @@ def sample(
                             "subject_id": track_id,
                             "subject_index": int(subject_idx),
                             "type": str(type_id),
-                            "stratum": "rand",
+                            "stratum": "rand_likely" if is_likely else "rand_rest",
                             "detected": False,
                             "signal_control": None,
                             "event_ids": [],
@@ -360,6 +384,16 @@ def sample(
         controls = list(info["signal_controls"])
         ambiguous = any(sc == "ambiguous" for sc in controls)
         non_null = [sc for sc in controls if sc is not None]
+        event_evidence = []
+        for oid in sorted(int(v) for v in info["opponent_ids"]):
+            event_evidence.append(
+                {
+                    "id": oid,
+                    "evidence": sorted(info["opponent_evidence"].get(oid, set())),
+                    "locations": sorted(info["opponent_locations"].get(oid, set())),
+                }
+            )
+        unique_controls = sorted({sc for sc in non_null})
         item = {
             "split": split_k,
             "shard": shard_k,
@@ -371,8 +405,11 @@ def sample(
             "stratum": "det_ambiguous" if ambiguous else "det",
             "detected": True,
             "signal_control": "ambiguous" if ambiguous else (non_null[0] if non_null else None),
+            "signal_controls": unique_controls,
             "event_ids": sorted(info["event_ids"]),
             "event_opponent_ids": sorted(int(v) for v in info["opponent_ids"]),
+            "event_evidence": event_evidence,
+            "event_outcomes": sorted(set(info["outcomes"])),
             "near_miss_opponent_ids": [],
             "near_miss_failed_conditions": [],
         }
@@ -419,7 +456,8 @@ def sample(
         "det": det_candidates,
         "det_ambiguous": amb_candidates,
         "near": near_candidates,
-        "rand": rand_candidates,
+        "rand_likely": rand_likely_candidates,
+        "rand_rest": rand_rest_candidates,
     }
     items: list[dict[str, Any]] = []
     strata_meta: dict[str, Any] = {}
@@ -454,6 +492,10 @@ def sample(
                 "score.py uses N/n weights as an approximation and reports this limitation."
             ),
             "rand_population": "detector-independent rule registered in evaluate.population",
+            "rand_split": (
+                "rand is split into rand_likely (loose detector-independent proximity rule) "
+                "and rand_rest (remaining broad population)"
+            ),
         },
     }
     path = sample_manifest_path(name, root=base)

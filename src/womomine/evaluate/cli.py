@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "per-stratum counts as key=value[,key=value...], e.g. "
-            "det=100,det_ambiguous=20,near=40,rand=60 (default: "
+            "det=100,det_ambiguous=20,near=40,rand_likely=60,rand_rest=30 (default: "
             + ",".join(f"{k}={v}" for k, v in DEFAULT_COUNTS.items())
             + ")"
         ),
@@ -116,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--bootstrap",
         type=int,
         default=DEFAULT_BOOTSTRAP,
-        help="bootstrap replicates for recall CI",
+        help="Monte Carlo draws per stratum for the recall posterior interval",
     )
     p_score.add_argument(
         "--check-only",

@@ -9,16 +9,21 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.stats import beta as beta_dist
 
 from womomine import synth, viz
 from womomine.evaluate import (
     EvaluationPermissionError,
+    beta_posterior_summary,
     check_answer_sheet,
     cohen_kappa,
     estimate_recall,
+    finite_population_factor,
+    get_likely_rule,
     key_path,
     main,
     pack,
+    register_likely,
     register_population,
     sample,
     score,
@@ -27,9 +32,15 @@ from womomine.evaluate import (
 )
 from womomine.evaluate.pack import _select_opponents
 from womomine.evaluate.population import (
+    LIKELY_RULES,
     POPULATION_RULES,
+    available_likely_types,
     available_population_types,
     get_population_rule,
+    likely_a1,
+    likely_a3,
+    likely_b1,
+    likely_b2,
     population_a1,
     population_a3,
     population_b1,
@@ -165,7 +176,7 @@ def _build_run(root: Path, split: str = "training", shard: int = 0) -> None:
 def packed_env(tmp_path_factory):
     root = tmp_path_factory.mktemp("evalroot")
     _build_run(root)
-    counts = {"det": 2, "det_ambiguous": 1, "near": 1, "rand": 2}
+    counts = {"det": 2, "det_ambiguous": 1, "near": 1, "rand_likely": 2, "rand_rest": 2}
     manifest = sample(
         name="ev1",
         run_name="run1",
@@ -229,10 +240,12 @@ def test_sample_strata_populations_truncation_and_determinism(packed_env):
     assert strata["det_ambiguous"]["sampled"] == 1
     assert strata["near"]["population"] == 1
     assert strata["near"]["sampled"] == 1
-    assert strata["rand"]["population"] == 2
-    assert strata["rand"]["sampled"] == 2
-    assert strata["rand"]["scene_cap_relaxed"] is True
-    assert strata["rand"]["scenes_with_multiple_sampled"] == 1
+    assert strata["rand_likely"]["population"] == 2
+    assert strata["rand_likely"]["sampled"] == 2
+    assert strata["rand_likely"]["scene_cap_relaxed"] is True
+    assert strata["rand_likely"]["scenes_with_multiple_sampled"] == 1
+    assert strata["rand_rest"]["population"] == 0
+    assert strata["rand_rest"]["sampled"] == 0
     assert len(manifest["items"]) == 5
 
     path = root / "eval" / "ev1" / "key" / "sample.json"
@@ -337,6 +350,9 @@ def test_pack_layout_key_outside_pack_and_blindness(packed_env):
         "det",
         "near",
         "rand",
+        "rand_likely",
+        "rand_rest",
+        "short_pet",
         "event_id",
         "ambig",
         "permissive",
@@ -563,6 +579,12 @@ def _manual_scoring_env(tmp_path: Path):
             ],
             "event_ids": ["evt_d1"],
             "event_opponent_ids": [100],
+            "event_evidence": [
+                {"id": 100, "evidence": ["short_pet"], "locations": ["exit_crosswalk"]}
+            ],
+            "event_outcomes": ["yielded"],
+            "signal_controls": ["permissive"],
+            "signal_control": "permissive",
         },
         "d2": {
             "item_id": "d2",
@@ -574,6 +596,12 @@ def _manual_scoring_env(tmp_path: Path):
             "display_opponents": [{"number": 1, "track_id": 300, "agent_index": 1}],
             "event_ids": ["evt_d2"],
             "event_opponent_ids": [300],
+            "event_evidence": [
+                {"id": 300, "evidence": ["subject_stopped"], "locations": ["roadway"]}
+            ],
+            "event_outcomes": ["went_first"],
+            "signal_controls": ["permissive"],
+            "signal_control": "permissive",
         },
         "a1": {
             "item_id": "a1",
@@ -585,6 +613,9 @@ def _manual_scoring_env(tmp_path: Path):
             "display_opponents": [{"number": 1, "track_id": 400, "agent_index": 1}],
             "event_ids": ["evt_a1"],
             "event_opponent_ids": [400],
+            "event_outcomes": ["unresolved"],
+            "signal_controls": ["ambiguous"],
+            "signal_control": "ambiguous",
         },
         "n1": {
             "item_id": "n1",
@@ -615,7 +646,7 @@ def _manual_scoring_env(tmp_path: Path):
         "r1": {
             "item_id": "r1",
             "type": "A1",
-            "stratum": "rand",
+            "stratum": "rand_likely",
             "scenario_id": "s6",
             "shard": 0,
             "subject_id": 6,
@@ -626,7 +657,7 @@ def _manual_scoring_env(tmp_path: Path):
         "r2": {
             "item_id": "r2",
             "type": "A1",
-            "stratum": "rand",
+            "stratum": "rand_rest",
             "scenario_id": "s7",
             "shard": 0,
             "subject_id": 7,
@@ -656,7 +687,8 @@ def _manual_scoring_env(tmp_path: Path):
             "det": {"population": 10, "sampled": 2},
             "det_ambiguous": {"population": 5, "sampled": 1},
             "near": {"population": 10, "sampled": 2},
-            "rand": {"population": 20, "sampled": 2},
+            "rand_likely": {"population": 10, "sampled": 1},
+            "rand_rest": {"population": 10, "sampled": 1},
         },
         "raters": raters,
         "items": items,
@@ -779,12 +811,17 @@ def test_score_hand_calculated_without_and_with_audit(tmp_path):
     assert rec["strata"]["det"]["positivity_rate"] == pytest.approx(0.5)
     assert rec["strata"]["det_ambiguous"]["positivity_rate"] == pytest.approx(0.0)
     assert rec["strata"]["near"]["positivity_rate"] == pytest.approx(0.5)
-    assert rec["strata"]["rand"]["positivity_rate"] == pytest.approx(0.0)
+    assert rec["strata"]["rand_likely"]["positivity_rate"] == pytest.approx(0.0)
+    assert rec["strata"]["rand_rest"]["positivity_rate"] == pytest.approx(0.0)
     assert rec["detected_positives_estimated"] == pytest.approx(5.0)
     assert rec["missed_positives_estimated"] == pytest.approx(5.0)
     assert rec["recall_estimated"] == pytest.approx(0.5)
     assert rec["recall_ci95"][0] < rec["recall_ci95"][1]
     assert rec["recall_ci95"][1] > rec["recall_ci95"][0]
+    assert data["precision"]["by_evidence"]["short_pet_only"]["n"] == 1
+    assert data["precision"]["by_evidence"]["other"]["n"] == 1
+    assert data["precision"]["by_signal_control"]["permissive"]["n"] == 2
+    assert data["precision"]["by_outcome"]["yielded"]["n"] == 1
     assert len(data["error_examples"]) == 1
     assert data["error_examples"][0]["item_id"] == "d2"
     assert data["error_examples"][0]["reject_reason"] == "no_conflict"
@@ -852,7 +889,7 @@ def test_score_hand_calculated_without_and_with_audit(tmp_path):
     assert data2["provisional"] is False
     assert data2["audit"]["complete"] is True
     assert data2["precision"]["det_ambiguous"]["exclude_unsure"]["precision"] == 1.0
-    # det positives: 10*0.5 + 5*1 = 10; missed: near 10*0.5 + rand 20*0.5 = 15.
+    # det positives: 10*0.5 + 5*1 = 10; missed: near 10*0.5 + rand_likely 10*1 = 15.
     assert data2["recall"]["detected_positives_estimated"] == pytest.approx(10.0)
     assert data2["recall"]["missed_positives_estimated"] == pytest.approx(15.0)
     assert data2["recall"]["recall_estimated"] == pytest.approx(10 / 25)
@@ -917,7 +954,8 @@ def test_recall_ci_nonzero_width_when_a_stratum_has_zero_positives(tmp_path):
         }
     rec = estimate_recall(key, final, seed=7, n_bootstrap=200)
     assert rec["strata"]["near"]["positives"] == 0
-    assert rec["strata"]["rand"]["positives"] == 0
+    assert rec["strata"]["rand_likely"]["positives"] == 0
+    assert rec["strata"]["rand_rest"]["positives"] == 0
     assert rec["recall_ci95"][0] < rec["recall_ci95"][1]
     assert rec["missed_positives_ci95"][1] > rec["missed_positives_ci95"][0]
     assert "広い母集団" in rec["outside_population_note"]
@@ -985,3 +1023,290 @@ def test_review_sheet_passes_lane_track_and_supports_sequential_names(tmp_path):
     assert (review_dir / "001.png").exists()
     text = (review_dir / "001.txt").read_text(encoding="utf-8")
     assert "LaneTrack" in text
+
+
+def test_likely_rules_are_detector_independent_and_registered():
+    a1 = synth.PREBUILT["left_turn_waits_for_oncoming"]()
+    a3 = synth.PREBUILT["turn_with_crosswalk_pedestrian"]()
+    b1 = synth.PREBUILT["lane_change_with_trailing_vehicle"]()
+    b2 = synth.PREBUILT["two_lane_merge"]()
+    assert likely_a1(a1, 0, LaneGraph(a1.map)) is True
+    assert likely_a3(a3, 0, LaneGraph(a3.map)) is True
+    assert likely_b1(b1, 0, LaneGraph(b1.map)) is True
+    assert likely_b2(b2, 0, LaneGraph(b2.map)) is True
+    # Outside the broad population, a likely rule never fires.
+    straight = synth.PREBUILT["oncoming_pass_no_conflict"]()
+    assert likely_a1(straight, 0, LaneGraph(straight.map)) is False
+    same = synth.PREBUILT["following_same_lane"]()
+    assert likely_b1(same, 0, LaneGraph(same.map)) is False
+    assert likely_b2(same, 0, LaneGraph(same.map)) is False
+
+    def custom(scenario, subject, graph):  # pragma: no cover - registry test
+        return True
+
+    try:
+        register_likely("Z8", custom)
+        assert "Z8" in available_likely_types()
+        assert get_likely_rule("Z8") is custom
+    finally:
+        LIKELY_RULES.pop("Z8", None)
+
+
+def test_sample_splits_rand_into_likely_and_rest(tmp_path):
+    root = tmp_path / "root"
+    _build_run(root)
+
+    def pop_rule(scenario, subject, graph):  # pragma: no cover - custom type
+        return True
+
+    def likely_rule(scenario, subject, graph):  # pragma: no cover - custom type
+        return False
+
+    try:
+        register_population("Z8", pop_rule)
+        register_likely("Z8", likely_rule)
+        manifest = sample(
+            name="split",
+            run_name="run1",
+            split="training",
+            type_id="Z8",
+            seed=5,
+            counts={"det": 0, "det_ambiguous": 0, "near": 0, "rand_likely": 3, "rand_rest": 10},
+            root=root,
+        )
+    finally:
+        POPULATION_RULES.pop("Z8", None)
+        LIKELY_RULES.pop("Z8", None)
+    strata = manifest["strata"]
+    assert strata["rand_likely"]["population"] == 0
+    assert strata["rand_likely"]["sampled"] == 0
+    assert strata["rand_rest"]["population"] > 0
+    assert strata["rand_rest"]["sampled"] == strata["rand_rest"]["population"]
+    assert {it["stratum"] for it in manifest["items"]} == {"rand_rest"}
+
+
+def test_jeffreys_finite_population_and_full_census_hand_calculation():
+    assert finite_population_factor(10, 10) == 0.0
+    assert finite_population_factor(10, 2) == pytest.approx(math.sqrt(8 / 9))
+    assert finite_population_factor(100, 10) == pytest.approx(math.sqrt(90 / 99))
+    assert finite_population_factor(1, 0) == 0.0
+    full = beta_posterior_summary(3, 5, 0.0)
+    assert full["median"] == pytest.approx(0.6)
+    assert full["ci95"] == pytest.approx([0.6, 0.6])
+    # Symmetric Beta(4.5, 4.5): median is exactly 0.5; interval shrinks by f.
+    N, n, y = 1000, 8, 4
+    f = math.sqrt((N - n) / (N - 1))
+    summary = beta_posterior_summary(y, n, f)
+    assert summary["median"] == pytest.approx(0.5)
+    lo_q, hi_q = beta_dist.ppf([0.025, 0.975], y + 0.5, n - y + 0.5)
+    assert summary["ci95"][0] == pytest.approx(0.5 + f * (lo_q - 0.5))
+    assert summary["ci95"][1] == pytest.approx(0.5 + f * (hi_q - 0.5))
+
+    key = {
+        "strata": {
+            "det": {"population": 10, "sampled": 10},
+            "det_ambiguous": {"population": 0, "sampled": 0},
+            "near": {"population": 10, "sampled": 10},
+            "rand_likely": {"population": 0, "sampled": 0},
+            "rand_rest": {"population": 0, "sampled": 0},
+        },
+        "items": {},
+    }
+    final = {}
+    for i in range(10):
+        item_id = f"d{i}"
+        key["items"][item_id] = {"stratum": "det", "type": "A1"}
+        final[item_id] = {"present": "yes" if i < 5 else "no"}
+    for i in range(10):
+        item_id = f"n{i}"
+        key["items"][item_id] = {"stratum": "near", "type": "A1"}
+        final[item_id] = {"present": "yes" if i < 5 else "no"}
+    rec = estimate_recall(key, final, seed=3, n_bootstrap=200)
+    assert rec["detected_positives_estimated"] == pytest.approx(5.0)
+    assert rec["missed_positives_estimated"] == pytest.approx(5.0)
+    assert rec["recall_estimated"] == pytest.approx(0.5)
+    assert rec["recall_posterior_median"] == pytest.approx(0.5)
+    assert rec["recall_posterior_ci95"] == pytest.approx([0.5, 0.5])
+    assert rec["recall_ci95"] == pytest.approx([0.5, 0.5])
+    assert rec["strata"]["det"]["full_census"] is True
+    assert rec["strata"]["det"]["posterior_rate_ci95"] == pytest.approx([0.5, 0.5])
+    assert rec["zero_positive"]["upper_bound_shift"] == 0.0
+
+
+def test_recall_zero_positive_upper_bound_contribution_and_sensitivity():
+    strata = {
+        "det": {"population": 100, "sampled": 20},
+        "det_ambiguous": {"population": 0, "sampled": 0},
+        "near": {"population": 50, "sampled": 5},
+        "rand_likely": {"population": 100, "sampled": 10},
+        "rand_rest": {"population": 200, "sampled": 10},
+    }
+    key = {"strata": strata, "items": {}}
+    final: dict[str, dict] = {}
+    counts = {"det": (20, 12), "near": (5, 0), "rand_likely": (10, 0), "rand_rest": (10, 1)}
+    for stratum, (n, y) in counts.items():
+        for i in range(n):
+            item_id = f"{stratum}_{i}"
+            key["items"][item_id] = {"stratum": stratum, "type": "A1"}
+            final[item_id] = {"present": "yes" if i < y else "no"}
+    rec1 = estimate_recall(key, final, seed=11, n_bootstrap=2000)
+    rec2 = estimate_recall(key, final, seed=11, n_bootstrap=2000)
+    assert rec1["recall_ci95"] == rec2["recall_ci95"]
+    assert rec1["recall_ci95"][0] < rec1["recall_ci95"][1]
+    assert rec1["zero_positive"]["strata"] == ["near", "rand_likely"]
+    assert rec1["zero_positive"]["upper_bound_shift"] > 0
+    near_contrib = rec1["strata"]["near"]["uncertainty_contribution"]
+    assert near_contrib["upper_bound_shift"] > 0
+    assert near_contrib["ci_width_without_stratum_uncertainty"] is not None
+    sens = rec1["strata"]["near"]["sample_size_sensitivity"]
+    assert sens["increase_applied"] == 10
+    assert sens["projected_width"] is not None
+    assert rec1["sample_size_sensitivity_increase"] == 10
+    reductions = [
+        rec1["strata"][stratum]["sample_size_sensitivity"]["width_reduction"]
+        for stratum in ("det", "near", "rand_likely", "rand_rest")
+    ]
+    assert any(value is not None and value > 0 for value in reductions)
+
+
+def test_precision_breakdowns_evidence_location_signal_outcome_and_unknown(tmp_path):
+    root, name, key, sheets, spec, items, case_to_item = _manual_scoring_env(tmp_path)
+    data = score(name=name, seed=42, root=root, audit_min=2, n_bootstrap=200)
+    prec = data["precision"]
+    assert prec["by_evidence"]["short_pet_only"]["n"] == 1
+    assert prec["by_evidence"]["short_pet_only"]["yes"] == 1
+    assert prec["by_evidence"]["other"]["n"] == 1
+    assert prec["by_evidence"]["other"]["no"] == 1
+    assert prec["by_evidence"]["unknown"]["n"] == 1
+    assert prec["by_location"]["exit_crosswalk"]["n"] == 1
+    assert prec["by_location"]["roadway"]["n"] == 1
+    assert prec["by_location"]["unknown"]["n"] == 1
+    assert prec["by_signal_control"]["permissive"]["n"] == 2
+    assert prec["by_signal_control"]["ambiguous"]["n"] == 1
+    assert prec["by_outcome"]["yielded"]["n"] == 1
+    assert prec["by_outcome"]["went_first"]["n"] == 1
+    assert prec["by_outcome"]["unresolved"]["n"] == 1
+    # Every non-empty subgroup carries a Wilson interval.
+    for field in ("evidence", "location", "signal_control", "outcome"):
+        for group in prec["breakdowns"][field]["all_detected"].values():
+            if group["n"] > 0:
+                assert group["unsure_as_error"]["wilson_95"] is not None
+    md = (root / "eval" / name / "score.md").read_text(encoding="utf-8")
+    assert "short_pet_only" in md
+    assert "古い出力" in md or "不明" in md
+
+
+def test_detector_discrepancy_list_includes_opponent_and_outcome_mismatch(tmp_path):
+    root, name, key, sheets, spec, items, case_to_item = _manual_scoring_env(tmp_path)
+    key_file = root / "eval" / name / "key" / "key.json"
+    key["items"]["d1"]["event_opponent_ids"] = [999]
+    key["items"]["d1"]["event_outcomes"] = ["went_first"]
+    key_file.write_text(json.dumps(key), encoding="utf-8")
+    data = score(name=name, seed=42, root=root, audit_min=2, n_bootstrap=200)
+    rows = {row["item_id"]: row for row in data["detector_discrepancies"]}
+    assert "d1" in rows
+    assert "opponent_mismatch" in rows["d1"]["mismatches"]
+    assert "outcome_mismatch" in rows["d1"]["mismatches"]
+    md = (root / "eval" / name / "score.md").read_text(encoding="utf-8")
+    assert "判定と検出器の食い違い" in md
+    assert "outcome_mismatch" in md
+
+
+def test_select_audit_items_includes_outcome_mismatch():
+    item = {
+        "item_id": "x1",
+        "type": "A1",
+        "stratum": "det",
+        "display_opponents": [{"number": 1, "track_id": 100, "agent_index": 1}],
+        "event_opponent_ids": [100],
+        "event_outcomes": ["yielded"],
+    }
+    key = {
+        "items": {"x1": item},
+        "raters": {
+            "a": {"case_to_item_id": {"001": "x1"}, "item_to_case_id": {"x1": "001"}},
+            "b": {"case_to_item_id": {"001": "x1"}, "item_to_case_id": {"x1": "001"}},
+        },
+    }
+    a = {"x1": {"present": "yes", "opponents": [1], "outcome": "went_first",
+                "evidence": "e", "reject_reason": None}}
+    b = {"x1": {"present": "yes", "opponents": [1], "outcome": "went_first",
+                "evidence": "e", "reject_reason": None}}
+    selected, meta = select_audit_items(key, a, b, seed=1, fraction=0.15, min_count=10)
+    assert "outcome_mismatch" in selected["x1"]
+    assert meta["n_outcome_mismatch"] == 1
+
+
+def test_audit_folder_figures_and_answers_hide_strata_and_detector(tmp_path):
+    root, name, key, sheets, spec, items, case_to_item = _manual_scoring_env(tmp_path)
+    pack_root = root / "eval" / name / "pack"
+    for rater in ("a", "b"):
+        for case in case_to_item:
+            rdir = pack_root / f"rater_{rater}"
+            rdir.mkdir(parents=True, exist_ok=True)
+            (rdir / f"{case}.png").write_bytes(b"png")
+            (rdir / f"{case}.txt").write_text(f"description {rater} {case}\n", encoding="utf-8")
+    data = score(name=name, seed=42, root=root, audit_min=2, n_bootstrap=200)
+    audit = data["audit"]
+    figures = Path(audit["figures_dir"])
+    assert figures.is_dir()
+    answers = Path(audit["answers_path"])
+    assert answers.exists()
+    answer_text = answers.read_text(encoding="utf-8")
+    assert "判定者Aの根拠" in answer_text
+    assert "判定者Bの根拠" in answer_text
+    assert "stratum" not in answer_text
+    assert "rand_likely" not in answer_text and "det_ambiguous" not in answer_text
+    sheet_rows = [
+        json.loads(line)
+        for line in Path(audit["sheet_path"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert sheet_rows
+    for row in sheet_rows:
+        assert "stratum" not in row
+        assert "event_opponent_ids" not in row
+        case_a = row["rater_a_case"]
+        assert (figures / f"{case_a}.png").exists()
+        assert (figures / f"{case_a}.txt").exists()
+        assert row["figure"] == f"figures/{case_a}.png"
+
+
+def test_recall_ci_coverage_simulation_with_known_truth():
+    spec = {
+        "det": (600, 60, 0.90),
+        "det_ambiguous": (300, 30, 0.80),
+        "near": (400, 40, 0.20),
+        "rand_likely": (500, 50, 0.30),
+        "rand_rest": (800, 60, 0.05),
+    }
+    detected = (
+        spec["det"][0] * spec["det"][2]
+        + spec["det_ambiguous"][0] * spec["det_ambiguous"][2]
+    )
+    missed = sum(N * p for s, (N, _n, p) in spec.items() if s not in ("det", "det_ambiguous"))
+    true_recall = detected / (detected + missed)
+    rng = np.random.default_rng(2024)
+    reps = 250
+    covered = 0
+    for rep in range(reps):
+        strata = {}
+        items = {}
+        final = {}
+        idx = 0
+        for stratum, (N, n, p) in spec.items():
+            K = int(round(N * p))
+            y = int(rng.hypergeometric(K, N - K, n))
+            strata[stratum] = {"population": N, "sampled": n}
+            for j in range(n):
+                idx += 1
+                item_id = f"i{idx:04d}"
+                items[item_id] = {"stratum": stratum, "type": "A1"}
+                final[item_id] = {"present": "yes" if j < y else "no"}
+        key = {"strata": strata, "items": items}
+        rec = estimate_recall(key, final, seed=rep, n_bootstrap=800)
+        lo, hi = rec["recall_ci95"]
+        if lo <= true_recall <= hi:
+            covered += 1
+    coverage = covered / reps
+    assert 0.89 <= coverage <= 0.995, coverage
