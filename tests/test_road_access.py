@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 
 from womomine import geometry, synth
@@ -226,16 +228,27 @@ def test_missing_connector_pass_is_not_access():
 
 
 def test_right_turn_beside_the_mapped_connector_is_not_access(monkeypatch):
-    # First seen in an unmapped right-turn lane that cuts the corner.
+    # First seen in an unmapped right-turn lane that cuts the corner.  The
+    # synthetic junction is too small for ``find_turns`` to name both lanes at
+    # this distance, so its answer is given here.
     path = np.vstack(
         [
-            _bezier([-8.0, -5.8], [-3.0, -5.8], [-1.75, -7.3], [-1.75, -15.0]),
+            _bezier([-12.0, -7.0], [-9.0, -7.0], [-1.75, -8.5], [-1.75, -15.0]),
             [[-1.75, -30.0]],
         ]
     )
     b = synth.SceneBuilder(synth.build_cross_intersection_map(), scenario_id="ra_wide_right")
     b.add_agent(path, synth.constant_speed(3.0), 0.0)
     scenario = b.build()
-    assert road_access.find_road_accesses(_ctx(scenario), 0) == []
-    monkeypatch.setattr(road_access, "find_turns", lambda ctx, agent: [])
-    assert len(road_access.find_road_accesses(_ctx(scenario), 0)) == 1
+
+    def accesses_with(exit_lane, t_turn_start=5):
+        turn = SimpleNamespace(
+            approach_lane=1, exit_lane=exit_lane, doubts=(), t_turn_start=t_turn_start
+        )
+        monkeypatch.setattr(road_access, "find_turns", lambda ctx, agent: [turn])
+        return road_access.find_road_accesses(_ctx(scenario), 0)
+
+    assert accesses_with(exit_lane=20) == []
+    assert len(accesses_with(exit_lane=None)) == 1
+    # A turn made after reaching the road says nothing about where it came from.
+    assert len(accesses_with(exit_lane=20, t_turn_start=80)) == 1
