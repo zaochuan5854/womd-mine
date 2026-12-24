@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from womomine import lane_order, maneuvers, regions
+from womomine import geometry, lane_order, maneuvers, regions
 from womomine.context import ScenarioContext
 from womomine.encounter import (
     Encounter,
@@ -43,8 +43,15 @@ from womomine.types import AgentType
 
 @dataclass(frozen=True)
 class B2Config:
-    """Thresholds for B2.  The only B2-specific one is the short-PET limit."""
+    """Thresholds for B2 with units and rationale.
 
+    ``min_lateral_offset_m=1.0`` separates distinct approach lanes from the
+    same post-merge column: adjacent lane centres are about 3.5 m apart, while
+    path/map and position errors keep a same-column pair well under 1 m.  1 m
+    is below a third of a lane width and is the spec's stated limit.
+    """
+
+    min_lateral_offset_m: float = 1.0
     evidence: EvidenceConfig = field(default_factory=lambda: EvidenceConfig(short_pet_s=2.0))
 
 
@@ -194,6 +201,55 @@ def _bystanders(
     return tuple(out)
 
 
+def _positions_before_merge(
+    ctx: ScenarioContext, agent: int, merge: Merge
+) -> np.ndarray:
+    """Observed positions of ``agent`` before its merge point."""
+    interp = ctx.interp
+    valid = np.asarray(interp.valid[agent], dtype=bool) & np.isfinite(interp.xy[agent]).all(
+        axis=-1
+    )
+    steps = np.flatnonzero(valid)
+    if merge.t_merge is not None:
+        steps = steps[steps < int(merge.t_merge)]
+    if steps.size == 0:
+        return np.zeros((0, 2), dtype=np.float64)
+    return np.asarray(interp.xy[agent, steps], dtype=np.float64).reshape(-1, 2)
+
+
+def _separate_approach_lanes(
+    ctx: ScenarioContext,
+    subject: int,
+    subject_merge: Merge,
+    opponent: int,
+    opponent_merge: Merge,
+    config: B2Config,
+) -> bool:
+    """Whether the two paths are laterally apart before the merge point.
+
+    For observed positions before each merge, measure the lateral offset of
+    the subject from the opponent's route and of the opponent from the
+    subject's route.  A pair that never reaches ``min_lateral_offset_m`` in
+    either direction is treated as one column and not an opponent.  Points
+    that project beyond a route end are ignored; if nothing can be measured
+    the opponent is kept.
+    """
+    subject_route = np.asarray(subject_merge.route, dtype=np.float64).reshape(-1, 2)
+    opponent_route = np.asarray(opponent_merge.route, dtype=np.float64).reshape(-1, 2)
+    subject_pts = _positions_before_merge(ctx, subject, subject_merge)
+    opponent_pts = _positions_before_merge(ctx, opponent, opponent_merge)
+    parts: list[np.ndarray] = []
+    if subject_pts.shape[0] and opponent_route.shape[0] >= 2:
+        parts.append(geometry.polyline_lateral_offsets(subject_pts, opponent_route))
+    if opponent_pts.shape[0] and subject_route.shape[0] >= 2:
+        parts.append(geometry.polyline_lateral_offsets(opponent_pts, subject_route))
+    offsets = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float64)
+    finite = offsets[np.isfinite(offsets)]
+    if finite.size == 0:
+        return True
+    return bool(np.any(finite >= config.min_lateral_offset_m - 1e-9))
+
+
 def _merge_near_miss_values(merge: Merge) -> dict[str, float | int | None]:
     return {
         "approach_lane": int(merge.approach_lane),
@@ -222,6 +278,10 @@ def _build_encounter(
         if int(opponent_merge.approach_lane) == int(subject_merge.approach_lane):
             continue
         if int(ctx.scenario.agents.types[opponent]) != int(AgentType.VEHICLE):
+            continue
+        if not _separate_approach_lanes(
+            ctx, subject, subject_merge, opponent, opponent_merge, config
+        ):
             continue
         t_order = _order_step(ctx, subject_merge, opponent_merge)
         if t_order is None:
