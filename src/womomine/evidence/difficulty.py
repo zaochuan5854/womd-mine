@@ -83,12 +83,9 @@ def virtual_arrival(
     dist = distance_to_region(path, pos, region)
     if dist is None:
         return None
-    try:
-        return behavior.free_flow_arrival(
-            ctx.scenario, subject, float(t_start), path, dist, None, _bcfg(cfg)
-        )
-    except Exception:
-        return None
+    return behavior.free_flow_arrival(
+        ctx.scenario, subject, float(t_start), path, dist, None, _bcfg(cfg)
+    )
 
 
 def required_decel(
@@ -109,10 +106,7 @@ def required_decel(
     if dist is None or dist <= 0.001:
         return None
     arrival = (float(opponent_target) - float(t_start)) * cfg.dt
-    try:
-        val = behavior.required_decel(speed, dist, arrival)
-    except Exception:
-        return None
+    val = behavior.required_decel(speed, dist, arrival)
     if not np.isfinite(val) or val < 0:
         return None
     return float(val)
