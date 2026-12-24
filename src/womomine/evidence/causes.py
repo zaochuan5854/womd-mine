@@ -15,6 +15,7 @@ from womomine.types import AgentType, SignalState
 from .passage import (
     PassageInterval,
     agent_geometry,
+    extract_points,
     passage_interval,
     region_polygon,
     urgency_from_passage,
@@ -218,6 +219,19 @@ def other_opponent_mask(
                 "observed" if exit_ is not None else None,
                 enter is not None,
             )
+        elif hasattr(item, "agent"):
+            other = int(item.agent)
+            if getattr(item, "region", None) is not None:
+                reg = region_polygon(item.region)
+            if other not in (subject, opponent):
+                try:
+                    route_pts = extract_points(getattr(item, "route", None))
+                    inside, dist = agent_geometry(interp, ctx.scenario.agents, other, reg, cfg)
+                    passage = passage_interval(
+                        interp, ctx.scenario.agents, other, reg, inside, route_pts, cfg
+                    )
+                except Exception:
+                    passage = None
         elif isinstance(item, (int, np.integer)):
             other = int(item)
             if other not in (subject, opponent):

@@ -238,6 +238,8 @@ summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
 ```
 
 種別（A1、A3など）に依存せず、主体・相手・競合領域だけで判定する。
+`context_opponents` には `OpponentAssessment`、`Conflict`、相手の添字のほか、
+`agent`・`region`・`route` を持つ候補（`encounter.OpponentCandidate` など）も渡せる。
 `region` は `Conflict.region` の多角形配列（または `Polygon`）、`subject_route` /
 `opponent_route` はシーン座標系の経路点列（`CandidatePath` も可）。経路を渡した
 場合は車体幅で広げた経路の重なりを確認し、重ならなければ
