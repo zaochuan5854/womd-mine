@@ -598,6 +598,9 @@ def likely_b1(scenario: Scenario, subject: int, graph: LaneGraph) -> bool:
     """B1 likely: lateral movement/offset and a vehicle on that side within 40 m."""
     if not population_b1(scenario, subject, graph):
         return False
+    # Turning subjects shift laterally inside junctions; they are not lane changes.
+    if _heading_turns_rad(scenario, subject)[1] >= np.deg2rad(TURN_MIN_DEG):
+        return False
     track = _lane_track(scenario, subject, graph)
     if track is None:
         return False
@@ -608,7 +611,7 @@ def likely_b1(scenario: Scenario, subject: int, graph: LaneGraph) -> bool:
         lid1, lid2 = seq[i][0], seq[i + 1][0]
         if lid1 == lid2:
             continue
-        if _is_intersection_lane(graph, lid1) and _is_intersection_lane(graph, lid2):
+        if _is_intersection_lane(graph, lid1) or _is_intersection_lane(graph, lid2):
             continue
         lane1 = lanes_map.get(lid1)
         if lane1 is None:

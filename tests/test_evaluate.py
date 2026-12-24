@@ -959,6 +959,10 @@ def test_recall_ci_nonzero_width_when_a_stratum_has_zero_positives(tmp_path):
     assert rec["recall_ci95"][0] < rec["recall_ci95"][1]
     assert rec["missed_positives_ci95"][1] > rec["missed_positives_ci95"][0]
     assert "広い母集団" in rec["outside_population_note"]
+    core = rec["core"]
+    assert core["recall_estimated"] == 1.0
+    # Dropping a thinly sampled stratum can only narrow the lower side.
+    assert core["recall_ci95"][0] >= rec["recall_ci95"][0]
     assert present_a  # keep helper output used
 
 

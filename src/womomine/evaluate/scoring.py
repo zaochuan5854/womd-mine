@@ -682,12 +682,14 @@ def estimate_recall(
         if populations.get(s, 0) > 0 and rates.get(s) is None
     ]
 
-    def _recall_draws(rate_map: dict[str, np.ndarray | None]) -> np.ndarray | None:
+    def _recall_draws(
+        rate_map: dict[str, np.ndarray | None], exclude: tuple[str, ...] = ()
+    ) -> np.ndarray | None:
         det_arr = np.zeros(n_draws, dtype=np.float64)
         miss_arr = np.zeros(n_draws, dtype=np.float64)
         for s in strata_names:
             pop = populations.get(s, 0)
-            if pop <= 0:
+            if pop <= 0 or s in exclude:
                 continue
             arr = rate_map.get(s)
             if arr is None:
@@ -887,6 +889,23 @@ def estimate_recall(
         s for s in strata_names
         if bool(strata_meta.get(s, {}).get("scene_cap_relaxed", False))
     ]
+    # Recall without the large, thinly sampled rest stratum. A few dozen negative
+    # samples cannot bound thousands of subjects, so the full interval mostly
+    # reflects the prior there; both values are reported.
+    core_missed = sum(
+        populations.get(s, 0) * (rates.get(s) or 0.0)
+        for s in strata_names
+        if s not in DETECTION_STRATA and s != "rand_rest"
+    )
+    core_total = (detected_est or 0.0) + core_missed
+    core_summary = _quantile_summary(_recall_draws(rate_draws, exclude=("rand_rest",)))
+    core = {
+        "excluded_strata": ["rand_rest"],
+        "recall_estimated": (
+            detected_est / core_total if detected_est is not None and core_total > 0 else None
+        ),
+        "recall_ci95": [None, None] if core_summary is None else core_summary["ci95"],
+    }
     rec_final_summary = _quantile_summary(recall_draws)
     det_final_summary = _quantile_summary(detected_draws)
     miss_final_summary = _quantile_summary(missed_draws)
@@ -914,6 +933,7 @@ def estimate_recall(
             None if rec_final_summary is None else rec_final_summary["median"]
         ),
         "recall_posterior_ci95": recall_ci,
+        "core": core,
         "zero_positive": zero_summary,
         "sample_size_sensitivity_increase": SENSITIVITY_INCREASE,
         "bootstrap_replicates": int(n_bootstrap),
@@ -1454,6 +1474,7 @@ def format_score_markdown(data: dict[str, Any]) -> str:
     lines.append("## 再現率の推定")
     lines.append("")
     rec = data["recall"]
+    core = rec.get("core") or {"recall_estimated": None, "recall_ci95": [None, None]}
     strata_keys = list(rec["strata"].keys())
     lines.append(
         "| 層 | 母集団 | 抽出 | 抽出率 | 陽性 | 点推定陽性率 | 事後中央値 [95%区間] | "
@@ -1494,6 +1515,10 @@ def format_score_markdown(data: dict[str, Any]) -> str:
         f"- 見逃し数の推定（点推定）: {_num(rec['missed_positives_estimated'], 1)} / "
         f"事後中央値 {_num(rec.get('missed_positives_posterior_median'), 1)} "
         f"{_ci(rec.get('missed_positives_posterior_ci95'), 'num')}"
+    )
+    lines.append(
+        f"- `rand_rest` を除いた再現率（near と rand_likely に対する値）: "
+        f"{_pct(core['recall_estimated'])} {_ci(core['recall_ci95'])}"
     )
     lines.append(
         f"- 再現率の推定（点推定、平滑化なし）: {_pct(rec['recall_estimated'])} / "
