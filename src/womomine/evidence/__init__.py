@@ -9,6 +9,15 @@ give inferred passages with an explicit observed/inferred basis.
 from __future__ import annotations
 
 from .assess import assess_opponent
+from .score import (
+    DEFAULT_SCORE_CONFIG,
+    OpponentScore,
+    ReactionPart,
+    ScoreConfig,
+    breakdown_to_dict,
+    score_opponent,
+    score_parts,
+)
 from .summary import summarize
 from .types import (
     DEFAULT_CONFIG,
@@ -23,7 +32,14 @@ from .types import (
 
 __all__ = [
     "DEFAULT_CONFIG",
+    "DEFAULT_SCORE_CONFIG",
     "SAME_DIRECTION_CONFIG",
+    "OpponentScore",
+    "ReactionPart",
+    "ScoreConfig",
+    "breakdown_to_dict",
+    "score_opponent",
+    "score_parts",
     "N_STEPS",
     "EventSummary",
     "EvidenceConfig",

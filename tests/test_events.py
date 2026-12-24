@@ -43,6 +43,7 @@ CHAPTER7_FIELDS = {
     "t_end",
     "outcome",
     "yield_evidence",
+    "score",
     "min_pet",
     "min_ttc",
     "subject_max_decel",
@@ -429,3 +430,69 @@ def test_opponent_evidence_and_location_round_trip_and_merge():
 def test_opponent_from_older_record_without_evidence():
     opp = Opponent.from_dict({"id": 5})
     assert opp.evidence == [] and opp.location is None
+
+
+def test_score_json_rounding_old_rows_and_event_id_invariance():
+    unscored = make_event(
+        subject_id=1,
+        opponents=[Opponent(2, object_type="vehicle", pet=1.0)],
+        t_start=0,
+        t_end=10,
+    )
+    scored = make_event(
+        subject_id=1,
+        opponents=[Opponent(2, object_type="vehicle", pet=1.0, score=0.123456)],
+        t_start=0,
+        t_end=10,
+    )
+    assert scored.event_id == unscored.event_id
+    assert scored.score == 0.123456
+    d = scored.to_dict()
+    assert d["score"] == 0.1235
+    assert d["opponents"][0]["score"] == 0.1235
+    # Output rows (rounded) and older rows (no score) both load.
+    loaded = Event.from_dict(d)
+    assert loaded.score == 0.1235
+    old = scored.to_dict()
+    old.pop("score")
+    old["opponents"][0].pop("score")
+    old_loaded = Event.from_dict(old)
+    assert old_loaded.score is None
+    assert old_loaded.opponents[0].score is None
+    # Event score is derived, read-only and cannot diverge from opponents.
+    assert loaded.score == max(o.score for o in loaded.opponents)
+    with pytest.raises(AttributeError):
+        loaded.score = 0.0  # type: ignore[misc]
+    nm = NearMiss(
+        split="training",
+        shard=0,
+        scenario_id="s",
+        subject_id=1,
+        opponent_id=2,
+        type=EventType.A1,
+        score=0.987654,
+    )
+    assert nm.to_dict()["score"] == 0.9877
+    assert NearMiss.from_dict(nm.to_dict()).score == 0.9877
+    old_nm = nm.to_dict()
+    old_nm.pop("score")
+    assert NearMiss.from_dict(old_nm).score is None
+    with pytest.raises(ValueError):
+        Opponent(2, score=1.1)
+    with pytest.raises(ValueError):
+        Opponent(2, score=-0.1)
+    with pytest.raises(ValueError):
+        NearMiss(type=EventType.A1, score=1.5)
+
+
+def test_dedup_opponent_score_takes_max():
+    base = dict(scenario_id="s", type="A1", subject_id=1, region=(0.0, 0.0))
+    low = Event(opponents=[Opponent(2, score=0.3)], **base)
+    high = Event(opponents=[Opponent(2, score=0.8)], **base)
+    merged = deduplicate_events([low, high])
+    assert len(merged) == 1
+    assert merged[0].opponents[0].score == 0.8
+    assert merged[0].score == 0.8
+    # Order of merging does not change the maximum.
+    merged2 = deduplicate_events([high, low])
+    assert merged2[0].opponents[0].score == 0.8

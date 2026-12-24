@@ -197,7 +197,10 @@ def test_event_identity_signal_censoring_region_and_d1():
     assert event.left_censored is True and event.right_censored is False
     assert event.d1_tag is False
     roundtrip = event_from_json(event_to_json(event))
-    assert roundtrip == event
+    assert roundtrip.to_dict() == event.to_dict()
+    assert event.opponents[0].score is not None
+    assert roundtrip.opponents[0].score == round(event.opponents[0].score, 4)
+    assert event.score == max(o.score for o in event.opponents)
 
     unknown = SignalClassification(
         SignalControl.AMBIGUOUS, SignalSource.INFERRED, SignalState.UNKNOWN
@@ -341,3 +344,45 @@ def test_red_does_not_explain_a_stop_that_ends_while_still_red():
     scn = b.build()
     assessed = assess(_ctx(scn), _left_encounter(scn))
     assert Evidence.SUBJECT_STOPPED in assessed.assessments[0].evidence
+
+
+def test_build_event_scores_and_near_miss_score_uses_original_config():
+    from dataclasses import replace
+
+    from womomine.evidence import score_opponent
+
+    scn = _left_turn_scene()
+    ctx = _ctx(scn)
+    encounter = _left_encounter(scn)
+    assessed = assess(ctx, encounter)
+    event = build_event(ctx, assessed)
+    assert event.opponents
+    assert event.score == max(o.score for o in event.opponents)
+    by_id = {a.opponent_id: a for a in assessed.assessments}
+    for opponent in event.opponents:
+        expected = score_opponent(
+            by_id[opponent.id], encounter.evidence_config, encounter.intent_source
+        )
+        assert opponent.score == pytest.approx(expected)
+
+    scn_near = _cross_scene(synth.constant_speed(8.0), synth.constant_speed(8.0), oy=-40.0)
+    ctx_near = _ctx(scn_near)
+    enc_near = _cross_encounter(scn_near)
+    assessed_near = assess(ctx_near, enc_near)
+    misses = evidence_near_misses(ctx_near, assessed_near)
+    assert len(misses) == 1 and misses[0].score is not None
+    relaxed_cfg = replace(enc_near.evidence_config, short_pet_s=3.3)
+    relaxed = evidence.assess_opponent(
+        ctx_near,
+        0,
+        1,
+        REGION,
+        subject_route=enc_near.route,
+        opponent_route=np.array([[10.0, -60.0], [10.0, 60.0]], dtype=np.float64),
+        config=relaxed_cfg,
+    )
+    expected_nm = score_opponent(relaxed, enc_near.evidence_config, enc_near.intent_source)
+    assert misses[0].score == pytest.approx(expected_nm)
+    assert condition_near_miss(
+        ctx_near, enc_near, 1, "yield_evidence", {"wait_s": 0.4}
+    ).score is None
