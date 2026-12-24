@@ -1,6 +1,6 @@
 # WOMD 高度判断シーン検出 仕様書
 
-版: 1.11（2026-12-25）
+版: 1.12（2026-12-25）
 用途: 非商用
 対象データ: Waymo Open Motion Dataset v1.3.1（`/mnt/nas_ro`、読み取り専用）
 
@@ -213,9 +213,10 @@ D1は単独のイベントではなく、A〜Cに付けるタグである。A〜
 |---|---|
 | 識別 | `event_id`, `interaction_id`, `split`, `shard`, `scenario_id`, `type`, `also_matches` |
 | 主体 | `subject_id`, `is_sdc`, `is_ttp` |
-| 相手 | `opponents[]`: `id`, `object_type`, `passed_before_subject`, `pet`, `min_ttc`, `max_decel`, `evidence`, `location` |
+| 相手 | `opponents[]`: `id`, `object_type`, `passed_before_subject`, `pet`, `min_ttc`, `max_decel`, `evidence`, `location`, `score` |
 | 時刻 | `t_start`, `t_decision`, `t_conflict`, `t_end`（ステップ番号） |
 | 結果 | `outcome`, `yield_evidence` |
+| 確からしさ | `score`（0〜1） |
 | 難しさ | `min_pet`, `min_ttc`, `subject_max_decel`, `required_decel`, `wait_time`, `rejected_gaps`, `accepted_gap`, `num_opponents`, `occluded` |
 | 状況 | `signal_state`, `signal_control`, `signal_source`, `intent_source`, `d1_tag` |
 | 品質 | `left_censored`, `right_censored` |
@@ -225,6 +226,8 @@ D1は単独のイベントではなく、A〜Cに付けるタグである。A〜
 `subject_max_decel` と相手の `max_decel` は、3.2の成立中とその直後（反応の遅れの分）の値とし、競合と無関係な時刻の減速を含めない。
 
 `accepted_gap` は、主体が競合領域に入る直前に通った相手と、次に来る相手との到着時刻の差とする。次の相手がいなければ `null` とし、直前の相手が通ってからの経過時間を入れない。
+
+`score` は、「この相手のために判断が必要だった」という見立ての確からしさを0〜1で表す。同じ尺度なので、種別の違うイベントどうしも比べられる。相手ごとに計算し、イベントの値は相手の最大値とする。計算式は設計11.9に置く。確率ではなく、順番を付けるための値である。難しさや危険さは表さない（それは「難しさ」の項目で比べる）。証拠の条件にわずかに届かなかった候補（near-miss）にも同じ式で付ける。証拠以外の条件で落ちた候補は `null` とする。`event_id` は `score` に左右されない。
 
 計算できない値は0ではなく `null` とする。難しさの総合点は第1段階では作らず、個別の指標のみ出力する。
 
@@ -260,6 +263,7 @@ D1は単独のイベントではなく、A〜Cに付けるタグである。A〜
 
 ## 10. 変更履歴
 
+- **1.12**: イベント・相手・near-missに、確からしさ `score` を加えた。
 - **1.11**: C1を道幅で定義した。C3に路肩の駐車位置からの出入りを加えた。D1の条件から、B1〜B3のPETを除いた。観測範囲の外の到着をA4でどう扱うかを定めた。A5に、直進する主体の前を左折する対向車を加えた。歩行者・自転車に対する車両の減速・待ちに、横断する場所までの距離の条件を加えた。
 - **1.10**: 再現率を優先し、適合率の確認を段階の条件から外した。A4に、先の車がまだ停止線で待っている場合を加えた。
 - **1.9**: 信号の区分を、停止線を越えた時刻の色で決めることにした。PETを信号で説明できる条件を明確にした。B2から、合流点の手前で同じ列にいる車を除いた。版を伏せた比較で見つかった誤りによる。
