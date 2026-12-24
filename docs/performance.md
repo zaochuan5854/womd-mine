@@ -13,7 +13,17 @@
 | 1 | `geometry`、`kinematics`、証拠の層のうち通過の幾何（`evidence/passage.py`） | 完了。669 → 325 ms/シーン（00020の80シーン、A1・A3・B2の合計） |
 | 2 | `lanes`、`conflict`、`maneuvers/turns`、`maneuvers/merges`、`regions`、`geometry.swept_path`、検出器をまたぐ計算の使い回し | 完了。259 → 172 ms/シーン（00047の60シーン、A1・A3・B2の合計） |
 | 3 | `lane_paths`、`lane_order`、`maneuvers/lane_changes` | 完了（レビュー待ち）。48シーン（開発用6シャード各8シーン）の平均: `find_lane_changes`（主体+周囲）1751 → 156 ms/シーン、`lane_order` 1354 → 24 ms、`path_beside` 256 → 16 ms、`lane_path` 13.2 → 6.5 ms、`heading_swings` 11.9 → 2.6 ms。残りは `find_lane_changes` の候補経路ごとの計算 |
-| 4 | `behavior`、証拠の判定規則、検出器 | 仕様1.7への改修と合否の確認が終わってから |
+| 4a | 相手を選ぶ計算: `regions`、`geometry.swept_path`、`detectors/a1`・`a3`・`b2`、`lanes`、`maneuvers/turns`、`ScenarioContext.memo` | 着手 |
+| 4b | 動きと証拠: `evidence`、`speed_phases`、`free_motion`、`crosswalk_signals`、`encounter`、`lane_paths`、`maneuvers/lane_changes`、`lane_order`、`detectors/b1` | 着手 |
+
+### 段階4の出発点（00047の100シーン、1プロセス）
+
+A1 103 ms、A3 69 ms、B1 76 ms、B2 1.5 ms、合計約254 ms/シーン。中央値は平均の半分ほどで、重い1割のシーンが全体の約4割を占める。大きいのは次の計算である。
+
+- 車体の通過範囲（`swept_path`、1回約1.3 ms）を1シーンに約17回作っている。組にした経路の半分以上は、実際には重ならない。
+- `bystanders`（ほかの理由になりそうな車）を検出器が毎回求めているが、仕様1.8で理由から外したため、証拠の層は使っていない。相手がいない左折でも求めている。計算ごと消す。
+- 前の車の判定（`_leader_masks`）が、近くの全車両について経路への投影を繰り返す。
+- `memo` のキーで、同じ配列の中身を何度もバイト列にしている。
 
 ## 責務
 

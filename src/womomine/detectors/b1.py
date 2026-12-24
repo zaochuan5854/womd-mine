@@ -11,9 +11,8 @@ region and the evidence that motion changed come from the shared layers:
    * ``obstacle_avoidance``, ``start_not_observed``, ``end_not_observed`` and
      ``driveway`` say why the vehicle moved or how much was observed, not that
      it failed to change lanes.  They stay in.
-   * ``in_intersection`` stays only when the subject crossed the intersection
-     almost straight (every intersection lane used is ``STRAIGHT``).  A lane
-     swap while turning is excluded.
+   * ``in_intersection`` stays only when the subject's own heading stayed
+     almost constant.  A lane swap while turning is excluded.
    * ``after_turn`` is a movement towards a farther lane immediately after a
      turn and is excluded.
    * ``near_merge_or_lane_end`` is documented by ``lane_changes`` as still a
@@ -22,40 +21,11 @@ region and the evidence that motion changed come from the shared layers:
      final offset exceeded 20% of the lane width) is kept when it is the only
      non-reason doubt: on the dev figures such cases were completed lane
      changes that ended a little off the centre, and excluding them lost real
-     events (shard 0 cases above).  When another weak doubt is present, that
+     events.  When another weak doubt is present, that
      doubt still excludes the movement.
    * The remaining doubts (weak swing, small lateral shift, short/long
      duration, heading change) are weak or ambiguous movements and are
      excluded.
-
-Doubt policy check (training shard 0, figures opened one by one):
-
-* ``small_lateral_shift`` (4 seen: indices 0, 40, 61, 86): two were straight
-  lane-keeping with only a centreline drift, one was a turn exit whose lateral
-  shift was under half a wide lane, and one crossed lanes inside an
-  intersection.  None was a clear lane change; excluded.
-* ``weak_heading_swing`` (4 seen: indices 5, 7, 9, 21): all kept the same lane
-  or followed a bend; no lane change was visible; excluded.
-* ``weak_own_turn`` (4 seen: indices 5, 191, 196, 235): straight travel or a
-  curved entry from a side road; excluded.
-* ``not_settled`` alone (e.g. shard 0 cases of indices 25 and 37): subjects
-  crossed into the target lane and stayed there slightly off centre, with a
-  target-lane neighbour and short PET; these are real completed changes and
-  are kept.  When combined with a turn/widening or a weak swing (indices 9, 38
-  of the earlier sample), the other doubt still excludes them.
-* ``heading_change`` (3 seen: indices 29, 196, 241): all turned through an
-  intersection; excluded.
-* ``short_duration`` (1 seen: index 241, 0.5 s): a sharp lane jump while
-  turning in an intersection; excluded.
-* ``long_duration``: no dev-shard-0 example; kept excluded as a slow drift
-  rather than a lane change, to be rechecked on the other dev shards.
-* ``after_turn`` (4 seen: indices 38, 39 (two subjects), 66): all were
-  movements right after a turn; excluded.
-* ``in_intersection`` (sample of excluded non-straight cases, indices 5, 8,
-  21, 22, ...): a straight pass (index 5, agent 1151, heading change 2 deg)
-  was wrongly rejected by lane-track turn types and is now allowed by the
-  heading test; another straight pass (index 8, agent 1694) actually turned 58
-  deg and is excluded; turns of 40 deg or more are excluded.
 
    Excluded lane changes become ``condition_near_miss`` entries with the doubt
    name and the timing of the movement.
@@ -112,12 +82,12 @@ class B1Config:
     ``in_intersection_max_turn_deg`` separates a straight pass through an
     intersection (a normal lane change while crossing, allowed) from a lane
     swap while turning (excluded).  It is the net change of the vehicle's own
-    heading over the lane-change episode.  In the shard 0 figure check,
+    heading over the lane-change episode.  In a check of development figures,
     straight passages that crossed or changed lanes in an intersection had a
     net heading change under about 25 deg, while turning swaps were 40 deg or
     more; 35 deg sits between them.  The lane-graph turn type alone was not
     used because the lane assignment can pick a turning connector for a
-    vehicle that actually went straight (e.g. shard 0, index 5, agent 1151).
+    vehicle that actually went straight.
     """
 
     max_headway_s: float = 3.0
