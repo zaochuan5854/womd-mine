@@ -554,6 +554,8 @@ def joining_region(
     subject_route: np.ndarray,
     opponent: int,
     opponent_route: np.ndarray,
+    *,
+    known_join: bool = False,
 ) -> np.ndarray | None:
     """Short area where two paths that end up in the same lane start to overlap.
 
@@ -573,6 +575,11 @@ def joining_region(
        centre line in the same direction; paths that touch at a shallow angle
        and part again give ``None``.
 
+    With ``known_join`` the caller has the answer to both from ``maneuvers``
+    (the two merge at one site from different lanes, or one changes into the
+    lane of the other), so only the place is determined here. Shape alone knows
+    less: a merge completed just before observation ends hardly lines up.
+
     If the leading vehicle was already past the joining point when first
     observed, the area starts where its body was then.
     """
@@ -584,7 +591,7 @@ def joining_region(
     len_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
     len_o, width_o = geometry.agent_size(ctx.scenario.agents, int(opponent))
     common = shapely.make_valid(sweep_s.intersection(sweep_o))
-    components = _polygon_components(common, 1e-6)
+    components = _polygon_components(common, cfg.min_region_area_m2)
     if not components:
         return None
     ranked: list[tuple[tuple[float, float], Polygon, float, float]] = []
@@ -594,28 +601,27 @@ def joining_region(
         ranked.append(((max(s_s, s_o), s_s + s_o), comp, s_s, s_o))
     ranked.sort(key=lambda item: (item[0], -float(item[1].area)))
     _score, first, s_s_first, s_o_first = ranked[0]
-    if first.area < cfg.min_region_area_m2:
-        return None
 
-    if s_s_first <= s_o_first:
-        ahead_agent, ahead_pts, ahead_width = int(subject), pts_s, width_s
-        behind_agent, behind_pts, behind_width = int(opponent), pts_o, width_o
-    else:
-        ahead_agent, ahead_pts, ahead_width = int(opponent), pts_o, width_o
-        behind_agent, behind_pts, behind_width = int(subject), pts_s, width_s
-    if not _came_from_different_place(
-        ctx,
-        ahead_agent,
-        ahead_pts,
-        behind_agent,
-        behind_pts,
-        ahead_width,
-        behind_width,
-        cfg,
-    ):
-        return None
-    if not _share_a_road(pts_s, pts_o, 0.5 * (width_s + width_o), cfg):
-        return None
+    if not known_join:
+        if s_s_first <= s_o_first:
+            ahead_agent, ahead_pts, ahead_width = int(subject), pts_s, width_s
+            behind_agent, behind_pts, behind_width = int(opponent), pts_o, width_o
+        else:
+            ahead_agent, ahead_pts, ahead_width = int(opponent), pts_o, width_o
+            behind_agent, behind_pts, behind_width = int(subject), pts_s, width_s
+        if not _came_from_different_place(
+            ctx,
+            ahead_agent,
+            ahead_pts,
+            behind_agent,
+            behind_pts,
+            ahead_width,
+            behind_width,
+            cfg,
+        ):
+            return None
+        if not _share_a_road(pts_s, pts_o, 0.5 * (width_s + width_o), cfg):
+            return None
 
     centroid = np.asarray([first.centroid.x, first.centroid.y], dtype=np.float64)
     s_cent_s = geometry.polyline_project(pts_s, centroid)[0]

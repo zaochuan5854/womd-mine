@@ -243,6 +243,7 @@ def _build_encounter(
             subject_merge.route,
             opponent,
             opponent_merge.route,
+            known_join=True,  # same merge site, different approach lanes
         )
         if region is None:
             continue
