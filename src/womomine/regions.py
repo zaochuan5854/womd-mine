@@ -16,21 +16,14 @@ from shapely.geometry import Polygon
 
 from womomine import geometry
 from womomine.context import ScenarioContext
-from womomine.types import AgentType
 
 
 @dataclass(frozen=True)
 class RegionConfig:
     """Thresholds and extension lengths with units and rationale."""
 
-    # Extension beyond the last observed sample.  ``lanes.future_paths`` uses
-    # a 60 m horizon by default, and spec 3.2 lets an opponent arrive within
-    # 6 s; at ~10 m/s urban speed that is 60 m.
-    route_extension_m: float = 60.0
     # Below this observed arclength there is no reliable travel direction.
     min_motion_m: float = 0.5
-    # Same branch cap as lanes.LaneGraphConfig.future_max_paths.
-    max_routes: int = 8
     # Same buffer resolution and area floor as conflict's swept regions.
     path_buffer_quad_segs: int = 4
     min_region_area_m2: float = 0.05
@@ -43,9 +36,23 @@ class RegionConfig:
     # is treated as off-lane (map edge / unmatched trajectory) and extended
     # straight ahead.
     lane_max_lateral_m: float = 4.0
-    merging_heading_max_rad: float = np.deg2rad(70.0)
     same_start_max_rad: float = np.pi / 4.0
     start_direction_window_m: float = 2.0
+    # Looking back from the leading route's start: one 9 s observation at up
+    # to ~13 m/s plus a margin, so a follower present in the observation is
+    # covered even when the leader starts near the end of its observed path.
+    backward_extension_m: float = 120.0
+    # Cap for backward branches at lanes with several entry lanes.
+    max_backward_paths: int = 16
+    # After the first body-width overlap, both routes must keep following the
+    # same road for this distance (unless a route ends first while still
+    # inside the width). At ~10 m/s urban speed this is 4 s, and two paths
+    # crossing at >= ~6 degrees separate beyond the combined body width within
+    # it; a temporary shallow touch is therefore not a merge or lane change.
+    same_path_min_m: float = 40.0
+    # Sampling resolution for the same-road check: finer than the 1 m joining
+    # slice and about a quarter of a vehicle length.
+    same_path_step_m: float = 1.0
 
 
 DEFAULT_CONFIG = RegionConfig()
@@ -59,93 +66,18 @@ class AgentRoute:
 
 
 # ---------------------------------------------------------------------------
-# Polyline helpers
-
-
-def _polyline_length(points: np.ndarray) -> float:
-    if len(points) < 2:
-        return 0.0
-    return float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
-
-
-def _unit(vec: np.ndarray) -> np.ndarray | None:
-    norm = float(np.linalg.norm(vec))
-    if not np.isfinite(norm) or norm <= 1e-9:
-        return None
-    return np.asarray(vec, dtype=np.float64) / norm
-
-
-def _polyline_project(points: np.ndarray, target: np.ndarray) -> tuple[float, float]:
-    if len(points) == 1:
-        return 0.0, float(np.linalg.norm(points[0] - target))
-    seg = np.diff(points, axis=0)
-    seg_len = np.linalg.norm(seg, axis=1)
-    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
-    best_s = 0.0
-    best_d = np.inf
-    for k in range(len(seg)):
-        l2 = float(seg_len[k] * seg_len[k])
-        if l2 <= 1e-18:
-            t = 0.0
-        else:
-            t = float((target - points[k]) @ seg[k]) / l2
-            t = min(1.0, max(0.0, t))
-        proj = points[k] + t * seg[k]
-        dist = float(np.linalg.norm(target - proj))
-        if dist < best_d:
-            best_d = dist
-            best_s = float(cum[k] + t * seg_len[k])
-    return best_s, best_d
-
-
-def _polyline_tangent(points: np.ndarray, s: float) -> np.ndarray | None:
-    if len(points) < 2:
-        return None
-    seg = np.diff(points, axis=0)
-    seg_len = np.linalg.norm(seg, axis=1)
-    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
-    if cum[-1] <= 1e-9:
-        return None
-    s = float(np.clip(s, 0.0, float(cum[-1])))
-    k = int(np.searchsorted(cum, s, side="right") - 1)
-    k = min(max(k, 0), len(seg) - 1)
-    while k < len(seg) - 1 and seg_len[k] <= 1e-9:
-        k += 1
-    return _unit(seg[k])
-
-
-def _end_direction(points: np.ndarray) -> np.ndarray | None:
-    if len(points) >= 2:
-        recent = points[-min(5, len(points)) :]
-        disp = recent[-1] - recent[0]
-        if float(np.linalg.norm(disp)) >= 0.05:
-            u = _unit(disp)
-            if u is not None:
-                return u
-        for k in range(len(points) - 2, -1, -1):
-            u = _unit(points[k + 1] - points[k])
-            if u is not None:
-                return u
-    return None
-
-
-def _initial_direction(points: np.ndarray) -> np.ndarray | None:
-    for k in range(len(points) - 1):
-        u = _unit(points[k + 1] - points[k])
-        if u is not None:
-            return u
-    return None
+# Polyline and polygon helpers
 
 
 def _start_direction(points: np.ndarray, window_m: float = 2.0) -> np.ndarray | None:
-    """Robust travel direction over the first ~``window_m`` of a polyline."""
+    """Robust travel direction over the first approximately ``window_m``."""
     if len(points) < 2:
         return None
     cumulative = 0.0
     for k in range(1, len(points)):
         cumulative += float(np.linalg.norm(points[k] - points[k - 1]))
         if cumulative >= window_m or k == len(points) - 1:
-            u = _unit(points[k] - points[0])
+            u = geometry.unit(points[k] - points[0])
             if u is not None:
                 return u
     return None
@@ -176,7 +108,8 @@ def _polygon_components(geom: Any, min_area: float) -> list[Polygon]:
 
 def _component_route_s(points: np.ndarray, poly: Polygon) -> float:
     coords = np.asarray(poly.exterior.coords, dtype=np.float64)
-    return min(_polyline_project(points, pt)[0] for pt in coords)
+    arclengths, _distances = geometry.polyline_arclengths(points, coords)
+    return float(np.min(arclengths))
 
 
 # ---------------------------------------------------------------------------
@@ -202,196 +135,56 @@ def _observed_polyline(
         pts = pts[keep]
     if len(pts) < 2:
         return None
-    length = _polyline_length(pts)
+    length = geometry.polyline_length(pts)
     if length < config.min_motion_m:
         return None
     return pts, length, start, end
 
 
-def _straight_route(
-    points: np.ndarray,
-    observed_length: float,
-    config: RegionConfig,
-) -> list[AgentRoute]:
-    direction = _end_direction(points)
-    if direction is None:
-        return []
-    end = points[-1] + direction * config.route_extension_m
-    full = np.vstack([points, end[None, :]])
-    return [
-        AgentRoute(
-            points=full,
-            observed_length=float(observed_length),
-            lane_ids=(),
-        )
-    ]
-
-
-def _lane_point(graph: Any, lane_id: int, s: float) -> np.ndarray:
-    xy, _ = graph.point_at(lane_id, float(s))
-    return np.asarray(xy, dtype=np.float64)
-
-
-def _lane_lengths(agent: int, scenario: Any, graph: Any) -> dict[int, float]:
-    del agent
-    lengths: dict[int, float] = {}
-    for lid, lane in scenario.map.lanes.items():
-        lengths[int(lid)] = _polyline_length(
-            np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-        )
-    return lengths
-
-
-def _extend_routes_along_lanes(
-    ctx: ScenarioContext,
-    agent: int,
-    points: np.ndarray,
-    observed_length: float,
-    run_start: int,
-    run_end: int,
-    config: RegionConfig,
-) -> list[AgentRoute] | None:
-    scenario = ctx.scenario
-    lanes = scenario.map.lanes
-    try:
-        track = ctx.lane_track(agent)
-    except (KeyError, IndexError, ValueError):
-        return None
-    lane_arr = getattr(track, "lane_id", None)
-    if lane_arr is None:
-        return None
-    lane_id = -1
-    for step in range(int(run_end), int(run_start) - 1, -1):
-        value = int(np.asarray(lane_arr).reshape(-1)[step])
-        if value >= 0 and value in lanes:
-            lane_id = value
-            break
-    if lane_id < 0:
-        return None
-    try:
-        graph = ctx.lane_graph
-    except (KeyError, IndexError, ValueError):
-        return None
-    last_xy = points[-1]
-    s_start, _d = graph.project(lane_id, last_xy)
-    if not np.isfinite(s_start):
-        return None
-    probe = _lane_point(graph, lane_id, s_start)
-    if not np.all(np.isfinite(probe)):
-        return None
-    if float(np.linalg.norm(probe - last_xy)) > config.lane_max_lateral_m:
-        return None
-    lengths = _lane_lengths(agent, scenario, graph)
-    lane_len = float(lengths.get(lane_id, 0.0))
-    if lane_len <= 0.0:
-        return None
-    s_start = float(np.clip(s_start, 0.0, lane_len))
-
-    sample_step = max(config.lane_sample_step_m, 0.1)
-    max_routes = int(config.max_routes)
-    max_depth = 40
-    budget = float(config.route_extension_m)
-
-    def lane_samples(lid: int, s0: float, take: float) -> np.ndarray:
-        n = max(1, int(np.ceil(take / sample_step)))
-        ss = np.linspace(s0, s0 + take, n + 1)
-        return np.asarray([_lane_point(graph, lid, float(sv)) for sv in ss], dtype=np.float64)
-
-    # Each stack entry: (lane_id, s_cur, remaining, ext_parts, used_lanes, depth)
-    leaves: list[tuple[list[np.ndarray], list[int]]] = []
-    stack: list[tuple[int, float, float, list[np.ndarray], list[int], int]] = [
-        (lane_id, s_start, budget, [], [], 1)
-    ]
-    while stack:
-        if len(leaves) >= max_routes:
-            break
-        lid, s_cur, remaining, parts, used, depth = stack.pop()
-        l_len = float(lengths.get(lid, 0.0))
-        if l_len <= 0.0:
-            if parts:
-                leaves.append((parts, used))
-            continue
-        if remaining > 1e-9 and s_cur < l_len - 1e-9:
-            take = min(l_len - s_cur, remaining)
-            pts = lane_samples(lid, s_cur, take)
-            new_parts = parts + [pts]
-            new_used = used + ([lid] if not used or used[-1] != lid else [])
-            new_remaining = remaining - take
-            s_cur = s_cur + take
-            if new_remaining <= 1e-9:
-                leaves.append((new_parts, new_used))
-                continue
-            parts, used, remaining = new_parts, new_used, new_remaining
-        if depth >= max_depth:
-            if parts:
-                leaves.append((parts, used))
-            continue
-        successors = [int(v) for v in lanes[lid].exit_lanes if int(v) in lanes and int(v) != lid]
-        if not successors:
-            if parts:
-                leaves.append((parts, used))
-            continue
-        # Deterministic order: stack is LIFO, so push in reverse.
-        for nxt in reversed(successors):
-            stack.append((nxt, 0.0, remaining, list(parts), list(used), depth + 1))
-        if len(leaves) >= max_routes:
-            break
-
-    if not leaves:
-        return None
-    routes: list[AgentRoute] = []
-    for parts, used in leaves:
-        if not parts:
-            continue
-        ext = np.vstack(parts)
-        if ext.size == 0:
-            continue
-        full = np.vstack([points, ext])
-        if len(full) >= 2:
-            keep = np.ones(len(full), dtype=bool)
-            keep[1:] = np.linalg.norm(np.diff(full, axis=0), axis=1) > 1e-9
-            full = full[keep]
-        if len(full) < 2:
-            continue
-        routes.append(
-            AgentRoute(
-                points=full,
-                observed_length=float(observed_length),
-                lane_ids=tuple(int(v) for v in used),
-            )
-        )
-    return routes or None
-
-
 def agent_routes(ctx: ScenarioContext, agent: int) -> list[AgentRoute]:
-    """Observed path of an agent with every plausible extension (lanes or straight).
+    """Observed path of an agent with every plausible lane extension.
 
-    Meant for opponents. A maneuver already carries the better ``route`` of its
-    own agent. Several routes mean the observation does not tell which way the
-    agent goes; the caller sees that instead of one silent guess. Empty when the
-    agent never moves enough to have a direction.
+    The extension comes from ``ctx.future_paths`` (cached per agent and step),
+    which is the shared lane-following implementation. ``future_paths`` starts
+    at a given step, so it is called at the end of the observed run and the
+    observed part is prepended; this keeps the full observed path while still
+    reusing its lane extension and branching. A maneuver already carries the
+    better ``route`` of its own agent. Several routes mean the observation does
+    not tell which way the agent goes; the caller sees that instead of one
+    silent guess. Empty when the agent never moves enough to have a direction.
     """
     cfg = DEFAULT_CONFIG
-    try:
-        agent = int(agent)
-        agents = ctx.scenario.agents
-        if agent < 0 or agent >= len(agents.ids):
-            return []
-    except (AttributeError, TypeError, ValueError):
+    agent = int(agent)
+    n_agents = len(ctx.scenario.agents.ids)
+    if agent < 0 or agent >= n_agents:
         return []
     observed = _observed_polyline(ctx, agent, cfg)
     if observed is None:
         return []
-    points, observed_length, run_start, run_end = observed
-    agent_type = int(agents.types[agent])
-    if agent_type == int(AgentType.PEDESTRIAN):
-        return _straight_route(points, observed_length, cfg)
-    lane_routes = _extend_routes_along_lanes(
-        ctx, agent, points, observed_length, run_start, run_end, cfg
-    )
-    if lane_routes:
-        return lane_routes
-    return _straight_route(points, observed_length, cfg)
+    points, observed_length, _run_start, run_end = observed
+    routes: list[AgentRoute] = []
+    for candidate in ctx.future_paths(agent, int(run_end)):
+        raw = np.asarray(getattr(candidate, "points", candidate), dtype=np.float64).reshape(-1, 2)
+        if raw.shape[0] == 0:
+            continue
+        starts_at_end = float(np.linalg.norm(raw[0] - points[-1])) <= 1e-3
+        extension = raw[1:] if starts_at_end else raw
+        full = np.vstack([points, extension]) if extension.shape[0] else points.copy()
+        if full.shape[0] >= 2:
+            keep = np.ones(full.shape[0], dtype=bool)
+            keep[1:] = np.linalg.norm(np.diff(full, axis=0), axis=1) > 1e-9
+            full = full[keep]
+        if full.shape[0] < 2:
+            continue
+        lane_ids = tuple(int(v) for v in (getattr(candidate, "lane_ids", None) or ()))
+        routes.append(
+            AgentRoute(
+                points=full,
+                observed_length=float(observed_length),
+                lane_ids=lane_ids,
+            )
+        )
+    return routes
 
 
 # ---------------------------------------------------------------------------
@@ -449,147 +242,284 @@ def crossing_region(
     return _polygon_array(best)
 
 
-def _starts_together(
-    pts_s: np.ndarray,
-    pts_o: np.ndarray,
-    subject_width: float,
-    opponent_width: float,
-    config: RegionConfig,
-) -> bool:
-    u_s = _start_direction(pts_s, config.start_direction_window_m)
-    u_o = _start_direction(pts_o, config.start_direction_window_m)
-    if u_s is None or u_o is None:
-        return False
-    dot = float(np.clip(u_s @ u_o, -1.0, 1.0))
-    if float(np.arccos(dot)) > config.same_start_max_rad:
-        return False
-    rel = pts_o[0] - pts_s[0]
-    lateral = abs(float(u_s[0] * rel[1] - u_s[1] * rel[0]))
-    return lateral <= 0.5 * (subject_width + opponent_width)
+def _lane_point(graph: Any, lane_id: int, s: float) -> np.ndarray:
+    xy, _ = graph.point_at(lane_id, float(s))
+    return np.asarray(xy, dtype=np.float64)
 
 
-def _start_on_other_route(
+def _lane_start_backward_direction(lane: Any) -> np.ndarray | None:
+    center = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
+    for k in range(len(center) - 1):
+        u = geometry.unit(center[k + 1] - center[k])
+        if u is not None:
+            return -u
+    return None
+
+
+def _lane_matches_start(
+    graph: Any,
+    lane_id: int,
     start: np.ndarray,
-    start_dir: np.ndarray | None,
-    other: np.ndarray,
+    direction: np.ndarray | None,
+    config: RegionConfig,
+) -> float | None:
+    s, offset = graph.project(lane_id, start)
+    distance = abs(float(offset))
+    if not np.isfinite(s) or not np.isfinite(distance):
+        return None
+    if distance > config.lane_max_lateral_m:
+        return None
+    if direction is not None:
+        _xy, heading = graph.point_at(lane_id, float(s))
+        if not np.isfinite(heading):
+            return None
+        tangent = np.array([np.cos(heading), np.sin(heading)], dtype=np.float64)
+        if float(np.clip(direction @ tangent, -1.0, 1.0)) < np.cos(config.same_start_max_rad):
+            return None
+    return distance
+
+
+def _lane_at_route_start(
+    ctx: ScenarioContext,
+    agent: int,
+    points: np.ndarray,
+    direction: np.ndarray | None,
+    config: RegionConfig,
+) -> int | None:
+    """Lane that the route starts on, from the lane track or map fallback."""
+    map_lanes = ctx.scenario.map.lanes
+    start = points[0]
+    track = ctx.lane_track(int(agent))
+    lane_arr = np.asarray(track.lane_id).reshape(-1)
+    interp = ctx.interp
+    xy = np.asarray(interp.xy[int(agent)], dtype=np.float64)
+    valid = (
+        np.asarray(interp.valid[int(agent)], dtype=bool)
+        & np.isfinite(xy).all(axis=-1)
+        & (lane_arr[: len(xy)] >= 0)
+    )
+    if np.any(valid):
+        steps = np.flatnonzero(valid)
+        distances = np.linalg.norm(xy[steps] - start, axis=1)
+        k = int(np.argmin(distances))
+        if float(distances[k]) <= config.lane_max_lateral_m:
+            lane_id = int(lane_arr[int(steps[k])])
+            if lane_id in map_lanes and (
+                _lane_matches_start(ctx.lane_graph, lane_id, start, direction, config) is not None
+            ):
+                return lane_id
+
+    graph = ctx.lane_graph
+    best: tuple[float, int] | None = None
+    for raw_lid, lane in map_lanes.items():
+        lid = int(raw_lid)
+        center = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
+        if center.shape[0] == 0:
+            continue
+        margin = config.lane_max_lateral_m
+        if (
+            start[0] < float(np.min(center[:, 0])) - margin
+            or start[0] > float(np.max(center[:, 0])) + margin
+            or start[1] < float(np.min(center[:, 1])) - margin
+            or start[1] > float(np.max(center[:, 1])) + margin
+        ):
+            continue
+        distance = _lane_matches_start(graph, lid, start, direction, config)
+        if distance is not None and (best is None or distance < best[0]):
+            best = (distance, lid)
+    return None if best is None else best[1]
+
+
+def _append_shifted(
+    back_points: list[np.ndarray],
+    start: np.ndarray,
+    direction: np.ndarray,
+    length: float,
+    step: float,
+) -> None:
+    if length <= 1e-9 or direction is None:
+        return
+    n = max(1, int(np.ceil(length / step)))
+    for k in range(1, n + 1):
+        point = start + direction * (length * k / n)
+        if float(np.linalg.norm(point - back_points[-1])) > 1e-9:
+            back_points.append(point)
+
+
+def _backward_extension_paths(
+    ctx: ScenarioContext,
+    agent: int,
+    points: np.ndarray,
+    config: RegionConfig,
+) -> list[np.ndarray]:
+    """Paths from upstream of the route start, ordered far end -> route start.
+
+    The leading route is extended backward along its lane. Lanes with several
+    entry lanes produce one path per upstream lane. When the route is off-lane
+    or the upstream lane is unknown, the extension goes straight backward.
+    """
+    start = points[0]
+    direction = _start_direction(points, config.start_direction_window_m)
+    step = max(config.lane_sample_step_m, 0.1)
+    budget = float(config.backward_extension_m)
+    lane_id = _lane_at_route_start(ctx, agent, points, direction, config)
+    if lane_id is None or direction is None:
+        back_points = [start.copy()]
+        _append_shifted(
+            back_points, start, -direction if direction is not None else None, budget, step
+        )
+        return [np.asarray(list(reversed(back_points)), dtype=np.float64)]
+
+    graph = ctx.lane_graph
+    map_lanes = ctx.scenario.map.lanes
+    lane_lengths: dict[int, float] = {}
+
+    def lane_length(lid: int) -> float:
+        if lid not in lane_lengths:
+            lane = map_lanes[lid]
+            lane_lengths[lid] = geometry.polyline_length(lane.centerline)
+        return lane_lengths[lid]
+
+    s_start, _ = graph.project(lane_id, start)
+    leaves: list[list[np.ndarray]] = []
+    # (lane, s to traverse down to 0, backward points near->far, visited, remaining)
+    stack: list[tuple[int, float, list[np.ndarray], tuple[int, ...], float]] = [
+        (lane_id, float(s_start), [start.copy()], (lane_id,), budget)
+    ]
+    while stack:
+        if len(leaves) >= config.max_backward_paths:
+            break
+        lid, s_cur, back_points, visited, remaining = stack.pop()
+        total = lane_length(lid)
+        s_cur = float(np.clip(s_cur, 0.0, total))
+        take = min(s_cur, remaining)
+        if take > 1e-9:
+            n = max(1, int(np.ceil(take / step)))
+            ss = np.linspace(s_cur, s_cur - take, n + 1)
+            for sv in ss[1:]:
+                point = _lane_point(graph, lid, float(sv))
+                if float(np.linalg.norm(point - back_points[-1])) > 1e-9:
+                    back_points.append(point)
+            remaining -= take
+            s_cur -= take
+        if remaining <= 1e-9 or s_cur > 1e-6:
+            leaves.append(back_points)
+            continue
+        lane = map_lanes[lid]
+        predecessors = [
+            int(v)
+            for v in lane.entry_lanes
+            if int(v) in map_lanes and int(v) != lid and int(v) not in visited
+        ]
+        if predecessors:
+            for pred in reversed(predecessors):
+                stack.append(
+                    (
+                        pred,
+                        lane_length(pred),
+                        list(back_points),
+                        visited + (pred,),
+                        remaining,
+                    )
+                )
+        else:
+            backward_dir = _lane_start_backward_direction(lane)
+            if backward_dir is None:
+                backward_dir = -direction
+            _append_shifted(back_points, back_points[-1], backward_dir, remaining, step)
+            leaves.append(back_points)
+    return [np.asarray(list(reversed(pts)), dtype=np.float64) for pts in leaves]
+
+
+def _route_start_on_path(
+    behind_points: np.ndarray,
+    extended_path: np.ndarray,
     max_offset: float,
     config: RegionConfig,
 ) -> bool:
-    if start_dir is None:
+    u = _start_direction(behind_points, config.start_direction_window_m)
+    if u is None:
         return False
-    s, dist = _polyline_project(other, start)
-    if dist > max_offset:
+    s, distance = geometry.polyline_project(extended_path, behind_points[0])
+    if not np.isfinite(distance) or distance > max_offset:
         return False
-    tangent = _polyline_tangent(other, s)
+    tangent = geometry.polyline_tangent(extended_path, s)
     if tangent is None:
         return False
-    dot = float(np.clip(start_dir @ tangent, -1.0, 1.0))
-    return float(np.arccos(dot)) <= config.same_start_max_rad
+    angle = float(np.arccos(np.clip(u @ tangent, -1.0, 1.0)))
+    return angle <= config.same_start_max_rad
 
 
-def _route_lane_ids(ctx: ScenarioContext, agent: int, points: np.ndarray) -> list[int]:
-    """Lane ids of the extension route matching ``points``, when available."""
-    try:
-        candidates = agent_routes(ctx, int(agent))
-    except (KeyError, IndexError, TypeError, ValueError):
-        return []
-    for route in candidates:
-        if (
-            route.points.shape == points.shape
-            and float(np.max(np.abs(route.points - points))) <= 1e-4
-        ):
-            return [int(v) for v in route.lane_ids]
-    return []
-
-
-def _lanes_show_branch_merge(
+def _came_from_different_place(
     ctx: ScenarioContext,
-    subject: int,
-    pts_s: np.ndarray,
-    opponent: int,
-    pts_o: np.ndarray,
-) -> bool:
-    """True when the two lane paths enter a shared lane from separate lanes."""
-    lanes_s = _route_lane_ids(ctx, subject, pts_s)
-    lanes_o = _route_lane_ids(ctx, opponent, pts_o)
-    if not lanes_s or not lanes_o:
-        return False
-    lane_map = ctx.scenario.map.lanes
-    shared = [lid for lid in lanes_s if lid in lanes_o]
-    if not shared:
-        return False
-    lid = int(shared[0])
-    i_s = lanes_s.index(lid)
-    i_o = lanes_o.index(lid)
-    if i_s == 0 and i_o == 0:
-        return False
-    lane = lane_map.get(lid)
-    if lane is None:
-        return False
-    entries = {int(v) for v in lane.entry_lanes if int(v) in lane_map}
-    if len(entries) <= 1:
-        return False
-    if i_s > 0 and int(lanes_s[i_s - 1]) in entries:
-        return True
-    return bool(i_o > 0 and int(lanes_o[i_o - 1]) in entries)
-
-
-def _prefix_stays_behind(
-    ahead: np.ndarray,
-    behind: np.ndarray,
-    half_sum: float,
+    ahead_agent: int,
+    ahead_points: np.ndarray,
+    behind_agent: int,
+    behind_points: np.ndarray,
+    ahead_width: float,
+    behind_width: float,
     config: RegionConfig,
 ) -> bool:
-    """Whether ``behind`` approaches ``ahead``'s start along the same line.
+    """Whether the behind vehicle started off the leading route's approach.
 
-    Used only when both routes pass through a lane with several map entry
-    lanes: a genuinely merging approach bends away from the lane line, while
-    ordinary following approaches straight along it from behind.
+    Following means its start position and direction lie on the leading route
+    extended backward along the lane (within the combined body width). When
+    several upstream lanes are possible, matching any one counts as following.
     """
-    u = _start_direction(ahead, config.start_direction_window_m)
-    if u is None or len(behind) < 2:
-        return True
-    p0 = ahead[0]
-    s_hit, _dist = _polyline_project(behind, p0)
-    max_lateral = 0.0
-    cumulative = 0.0
-    for k in range(len(behind) - 1):
-        p = behind[k]
-        max_lateral = max(
-            max_lateral,
-            abs(float(u[0] * (p[1] - p0[1]) - u[1] * (p[0] - p0[0]))),
-        )
-        seg = float(np.linalg.norm(behind[k + 1] - behind[k]))
-        if cumulative + seg >= s_hit:
-            break
-        cumulative += seg
-    return max_lateral <= half_sum
+    max_offset = 0.5 * (ahead_width + behind_width)
+    for backtrack in _backward_extension_paths(ctx, ahead_agent, ahead_points, config):
+        if _route_start_on_path(behind_points, backtrack, max_offset, config):
+            return False
+    return True
 
 
-def _paths_already_share_start(
-    ctx: ScenarioContext,
-    subject: int,
+def _first_shared_run(
+    route: np.ndarray,
+    other: np.ndarray,
+    half_width: float,
+    step: float,
+) -> tuple[float, bool]:
+    """Forward length of the first run within ``half_width`` of ``other``.
+
+    Returns ``(length, reaches_route_end)``. A run that continues to the end of
+    the route is reported as reaching the end; a route that ends while still
+    overlapping is not evidence of parting.
+    """
+    length = geometry.polyline_length(route)
+    if length <= 1e-9:
+        return 0.0, True
+    n = max(1, int(np.ceil(length / step)))
+    ss = np.linspace(0.0, length, n + 1)
+    samples = geometry.polyline_sample_positions(route, ss)
+    dist = geometry.polyline_distances(samples, other)
+    inside = dist <= half_width + 1e-9
+    if not np.any(inside):
+        return 0.0, False
+    first = int(np.argmax(inside))
+    after = inside[first:]
+    if bool(np.all(after)):
+        return float(length - ss[first]), True
+    first_out = first + int(np.argmin(after))
+    return float(ss[first_out] - ss[first]), False
+
+
+def _keeps_same_road(
     pts_s: np.ndarray,
-    opponent: int,
     pts_o: np.ndarray,
-    width_s: float,
-    width_o: float,
+    half_width: float,
     config: RegionConfig,
 ) -> bool:
-    half_sum = 0.5 * (width_s + width_o)
-    if _starts_together(pts_s, pts_o, width_s, width_o, config):
-        return True
-    u_s = _start_direction(pts_s, config.start_direction_window_m)
-    u_o = _start_direction(pts_o, config.start_direction_window_m)
-    on_s = _start_on_other_route(pts_s[0], u_s, pts_o, half_sum, config)
-    on_o = _start_on_other_route(pts_o[0], u_o, pts_s, half_sum, config)
-    if not on_s and not on_o:
-        return False
-    if not _lanes_show_branch_merge(ctx, subject, pts_s, opponent, pts_o):
-        return True
-    if on_o:
-        return _prefix_stays_behind(pts_s, pts_o, half_sum, config)
-    return _prefix_stays_behind(pts_o, pts_s, half_sum, config)
+    for route, other in ((pts_s, pts_o), (pts_o, pts_s)):
+        run_length, reaches_end = _first_shared_run(
+            route, other, half_width, config.same_path_step_m
+        )
+        if reaches_end:
+            if run_length <= 1e-9:
+                return False
+            continue
+        if run_length < config.same_path_min_m - 1e-9:
+            return False
+    return True
 
 
 def _clip_joining_start(
@@ -599,7 +529,7 @@ def _clip_joining_start(
     min_area: float,
     config: RegionConfig,
 ) -> Polygon | None:
-    u = _unit(direction)
+    u = geometry.unit(direction)
     if u is None:
         return None
     v = np.array([-u[1], u[0]], dtype=np.float64)
@@ -652,58 +582,71 @@ def joining_region(
     where the map joins the lanes, and it is short so that the time between the
     first body leaving and the second one entering is the real gap.
 
-    The two agents must come from different places and then share a path for a
-    while. If the one in front was already past the joining point when first
-    observed, the area starts where its body was then. ``None`` when one simply
-    follows the other in the same lane from the start, or when the paths touch
-    at a shallow angle and part again (that is ``crossing_region``).
+    Two questions separate a merge or lane change from following and from a
+    shallow crossing:
+
+    1. Did they come from different places? The leading route is extended
+       backward along its lane before the observation start (branching over
+       all upstream lanes, or straight backward when off-lane). If the
+       trailing vehicle's start position and direction lie on that extension
+       within the combined body width, it was simply following: ``None``.
+    2. Do they keep going the same way? From the first body-width overlap both
+       routes must stay within the combined body width for
+       ``same_path_min_m`` (or until a route ends while still inside it);
+       paths that touch at a shallow angle and part again give ``None``.
+
+    If the leading vehicle was already past the joining point when first
+    observed, the area starts where its body was then.
     """
     cfg = DEFAULT_CONFIG
     sweep_s, pts_s = _sweep_for_route(ctx, subject, subject_route, cfg)
     sweep_o, pts_o = _sweep_for_route(ctx, opponent, opponent_route, cfg)
     if sweep_s is None or sweep_o is None or pts_s is None or pts_o is None:
         return None
-    _len_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
+    len_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
     len_o, width_o = geometry.agent_size(ctx.scenario.agents, int(opponent))
-    # Same path from the first observed sample (ordinary following) is not a
-    # join: the bodies were already unable to be side by side.  A shared lane
-    # that has several entry lanes is the exception when the routes really
-    # arrive from different approach lanes (a merge).
-    if _paths_already_share_start(ctx, subject, pts_s, opponent, pts_o, width_s, width_o, cfg):
-        return None
     common = shapely.make_valid(sweep_s.intersection(sweep_o))
     components = _polygon_components(common, 1e-6)
     if not components:
         return None
-    ranked: list[tuple[tuple[float, float], Polygon]] = []
+    ranked: list[tuple[tuple[float, float], Polygon, float, float]] = []
     for comp in components:
         s_s = _component_route_s(pts_s, comp)
         s_o = _component_route_s(pts_o, comp)
-        ranked.append(((max(s_s, s_o), s_s + s_o), comp))
+        ranked.append(((max(s_s, s_o), s_s + s_o), comp, s_s, s_o))
     ranked.sort(key=lambda item: (item[0], -float(item[1].area)))
-    first = ranked[0][1]
+    _score, first, s_s_first, s_o_first = ranked[0]
     if first.area < cfg.min_region_area_m2:
         return None
-    # Paths joining one lane must actually travel the same way through the
-    # common area; crossing/opposing paths are crossing_region's job.
+
+    if s_s_first <= s_o_first:
+        ahead_agent, ahead_pts, ahead_width = int(subject), pts_s, width_s
+        behind_agent, behind_pts, behind_width = int(opponent), pts_o, width_o
+    else:
+        ahead_agent, ahead_pts, ahead_width = int(opponent), pts_o, width_o
+        behind_agent, behind_pts, behind_width = int(subject), pts_s, width_s
+    if not _came_from_different_place(
+        ctx,
+        ahead_agent,
+        ahead_pts,
+        behind_agent,
+        behind_pts,
+        ahead_width,
+        behind_width,
+        cfg,
+    ):
+        return None
+    if not _keeps_same_road(pts_s, pts_o, 0.5 * (width_s + width_o), cfg):
+        return None
+
     centroid = np.asarray([first.centroid.x, first.centroid.y], dtype=np.float64)
-    s_s_mid = _polyline_project(pts_s, centroid)[0]
-    s_o_mid = _polyline_project(pts_o, centroid)[0]
-    tan_s = _polyline_tangent(pts_s, s_s_mid)
-    tan_o = _polyline_tangent(pts_o, s_o_mid)
-    if tan_s is None or tan_o is None:
-        return None
-    if float(tan_s @ tan_o) < np.cos(cfg.merging_heading_max_rad):
-        return None
-    # Clip a short slice from the upstream end of the shared corridor.  Use
-    # the average route direction there so neither route biases the slice.
-    s_cent = _polyline_project(pts_s, centroid)[0]
-    t_s = _polyline_tangent(pts_s, s_cent)
-    s_cent_o = _polyline_project(pts_o, centroid)[0]
-    t_o = _polyline_tangent(pts_o, s_cent_o)
+    s_cent_s = geometry.polyline_project(pts_s, centroid)[0]
+    s_cent_o = geometry.polyline_project(pts_o, centroid)[0]
+    t_s = geometry.polyline_tangent(pts_s, s_cent_s)
+    t_o = geometry.polyline_tangent(pts_o, s_cent_o)
     if t_s is None or t_o is None:
         return None
-    direction = _unit(t_s + t_o)
+    direction = geometry.unit(t_s + t_o)
     if direction is None:
         direction = t_s
     cap = max(cfg.joining_length_m, float(len_o))

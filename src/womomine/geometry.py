@@ -37,6 +37,179 @@ def true_runs(mask: Any) -> list[tuple[int, int]]:
     return [(int(a), int(b) - 1) for a, b in zip(edges[::2], edges[1::2], strict=True)]
 
 
+def unit(vec: Any) -> np.ndarray | None:
+    """Unit vector in float64, or ``None`` for a zero/non-finite vector."""
+    arr = np.asarray(vec, dtype=np.float64)
+    norm = float(np.linalg.norm(arr))
+    if not np.isfinite(norm) or norm <= 1e-9:
+        return None
+    return arr / norm
+
+
+def angle_between(a: Any, b: Any) -> float:
+    """Unsigned angle between two 2-D vectors in [0, pi]."""
+    va = np.asarray(a, dtype=np.float64)
+    vb = np.asarray(b, dtype=np.float64)
+    cross = float(va[0] * vb[1] - va[1] * vb[0])
+    dot = float(va[0] * vb[0] + va[1] * vb[1])
+    return float(abs(np.arctan2(cross, dot)))
+
+
+def polyline_length(points: Any) -> float:
+    """Arclength of a polyline; zero when it has fewer than two points."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if pts.shape[0] < 2:
+        return 0.0
+    return float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
+
+
+def polyline_project(points: Any, target: Any) -> tuple[float, float]:
+    """Return ``(arclength, distance)`` of the closest point on a polyline."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    goal = np.asarray(target, dtype=np.float64).reshape(2)
+    if pts.shape[0] == 1:
+        return 0.0, float(np.linalg.norm(pts[0] - goal))
+    seg = np.diff(pts, axis=0)
+    seg_len = np.linalg.norm(seg, axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+    best_s = 0.0
+    best_d = np.inf
+    for k in range(len(seg)):
+        l2 = float(seg_len[k] * seg_len[k])
+        if l2 <= 1e-18:
+            t = 0.0
+        else:
+            t = float((goal - pts[k]) @ seg[k]) / l2
+            t = min(1.0, max(0.0, t))
+        proj = pts[k] + t * seg[k]
+        d = float(np.linalg.norm(goal - proj))
+        if d < best_d:
+            best_d = d
+            best_s = float(cum[k] + t * seg_len[k])
+    return best_s, best_d
+
+
+def polyline_arclengths(points: Any, targets: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Closest arclength and distance for each target point, vectorized."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    goals = np.asarray(targets, dtype=np.float64).reshape(-1, 2)
+    if goals.shape[0] == 0:
+        return np.zeros((0,), dtype=np.float64), np.zeros((0,), dtype=np.float64)
+    if pts.shape[0] == 0:
+        return np.zeros((goals.shape[0],), dtype=np.float64), np.full(
+            (goals.shape[0],), np.inf, dtype=np.float64
+        )
+    if pts.shape[0] == 1:
+        return (
+            np.zeros((goals.shape[0],), dtype=np.float64),
+            np.linalg.norm(goals - pts[0], axis=1),
+        )
+    seg = np.diff(pts, axis=0)
+    seg_len = np.linalg.norm(seg, axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+    seg_len2 = seg_len * seg_len
+    delta = goals[:, None, :] - pts[None, :-1, :]
+    t = np.sum(delta * seg[None, :, :], axis=2) / np.maximum(seg_len2[None, :], 1e-18)
+    t = np.clip(t, 0.0, 1.0)
+    proj = pts[None, :-1, :] + t[:, :, None] * seg[None, :, :]
+    diff = goals[:, None, :] - proj
+    d2 = np.sum(diff * diff, axis=2)
+    rows = np.arange(goals.shape[0])
+    k = np.argmin(d2, axis=1)
+    best_s = cum[k] + t[rows, k] * seg_len[k]
+    return best_s, np.sqrt(d2[rows, k])
+
+
+def polyline_distances(points: Any, polyline: Any) -> np.ndarray:
+    """Distance from each point in ``points`` to a polyline, vectorized."""
+    targets = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    pts = np.asarray(polyline, dtype=np.float64).reshape(-1, 2)
+    if targets.shape[0] == 0:
+        return np.zeros((0,), dtype=np.float64)
+    if pts.shape[0] == 0:
+        return np.full((targets.shape[0],), np.inf, dtype=np.float64)
+    if pts.shape[0] == 1:
+        return np.linalg.norm(targets - pts[0], axis=1)
+    seg = np.diff(pts, axis=0)
+    seg_len2 = np.sum(seg * seg, axis=1)
+    delta = targets[:, None, :] - pts[None, :-1, :]
+    t = np.sum(delta * seg[None, :, :], axis=2) / np.maximum(seg_len2[None, :], 1e-18)
+    t = np.clip(t, 0.0, 1.0)
+    proj = pts[None, :-1, :] + t[:, :, None] * seg[None, :, :]
+    diff = targets[:, None, :] - proj
+    return np.sqrt(np.min(np.sum(diff * diff, axis=2), axis=1))
+
+
+def polyline_sample_positions(points: Any, s_values: Any) -> np.ndarray:
+    """Positions at several arclengths on a polyline (within its range)."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    ss = np.asarray(s_values, dtype=np.float64).reshape(-1)
+    if pts.shape[0] < 2:
+        return np.repeat(pts[:1], ss.shape[0], axis=0)
+    seg = np.diff(pts, axis=0)
+    seg_len = np.linalg.norm(seg, axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+    total = float(cum[-1])
+    if total <= 1e-9:
+        return np.repeat(pts[:1], ss.shape[0], axis=0)
+    s_clipped = np.clip(ss, 0.0, total)
+    k = np.searchsorted(cum, s_clipped, side="right") - 1
+    k = np.clip(k, 0, len(seg) - 1)
+    local = s_clipped - cum[k]
+    scale = np.where(seg_len[k] > 1e-12, local / np.maximum(seg_len[k], 1e-12), 0.0)
+    return pts[k] + scale[:, None] * seg[k]
+
+
+def polyline_tangent(points: Any, s: float) -> np.ndarray | None:
+    """Unit tangent at arclength ``s``, clipped to the polyline range."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if pts.shape[0] < 2:
+        return None
+    seg = np.diff(pts, axis=0)
+    seg_len = np.linalg.norm(seg, axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+    if cum[-1] <= 1e-9:
+        return None
+    s = float(np.clip(s, 0.0, float(cum[-1])))
+    k = int(np.searchsorted(cum, s, side="right") - 1)
+    k = min(max(k, 0), len(seg) - 1)
+    while k < len(seg) - 1 and seg_len[k] <= 1e-9:
+        k += 1
+    return unit(seg[k])
+
+
+def polyline_sample(points: Any, s: float) -> tuple[np.ndarray, np.ndarray | None]:
+    """Position and unit tangent at arclength ``s`` (end-extrapolated)."""
+    pts_in = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if pts_in.shape[0] == 1:
+        return pts_in[0].copy(), None
+    raw_seg = np.diff(pts_in, axis=0)
+    raw_len = np.linalg.norm(raw_seg, axis=1)
+    keep = raw_len > 1e-9
+    seg_idx = np.flatnonzero(keep)
+    if seg_idx.size == 0:
+        return pts_in[0].copy(), None
+    seg = raw_seg[keep]
+    seg_len = raw_len[keep]
+    vertex_idx = np.concatenate([seg_idx, [int(seg_idx[-1]) + 1]])
+    pts = pts_in[vertex_idx]
+    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+    total = float(cum[-1])
+    if s <= 0.0:
+        k = 0
+        local = s
+    elif s >= total:
+        k = len(seg) - 1
+        local = s - float(cum[k])
+    else:
+        k = int(np.searchsorted(cum, s, side="right") - 1)
+        k = min(max(k, 0), len(seg) - 1)
+        local = s - float(cum[k])
+    tangent = unit(seg[k])
+    pos = pts[k] + seg[k] * (local / seg_len[k])
+    return pos, tangent
+
+
 def agent_size(agents: Agents, agent: int) -> tuple[float, float]:
     """Recorded (length, width), falling back to a per-type default."""
     default = DEFAULT_SIZES.get(int(agents.types[agent]), (4.5, 1.9))

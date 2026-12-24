@@ -222,6 +222,154 @@ def test_joining_region_following_with_noisy_start_or_curved_shared_path():
     assert regions.joining_region(ctx_c, 0, curved, 1, ahead) is None
 
 
+def _lane_change_scenario(target_local_x: float):
+    offset = synth.OFFSET
+    b = synth.SceneBuilder(synth.build_two_lane_road_map())
+    b.add_agent(synth.lane_change_route(), synth.constant_speed(8.0), 15.0)
+    # The target-lane car starts 15 m after the map's -30 m path origin, so
+    # its scenario-local x is its start offset minus 15 m.
+    b.add_agent(
+        np.array([[-30.0, +offset], [30.0, +offset]]),
+        synth.constant_speed(8.0),
+        target_local_x + 15.0,
+    )
+    return b.build()
+
+
+def _joining_for(ctx, subject: int, opponent: int):
+    s_routes = regions.agent_routes(ctx, subject)
+    o_routes = regions.agent_routes(ctx, opponent)
+    assert s_routes and o_routes
+    for s_route in s_routes:
+        for o_route in o_routes:
+            region = regions.joining_region(ctx, subject, s_route.points, opponent, o_route.points)
+            if region is not None:
+                return region
+    return None
+
+
+def test_joining_region_lane_change_target_car_behind():
+    scn = _lane_change_scenario(-10.0)
+    ctx = _ctx(scn)
+    region = _joining_for(ctx, 0, 1)
+    assert region is not None
+    poly = Polygon(region)
+    # Subject changes lanes over local x=10..20; the overlap begins inside
+    # that transition and stays in the target (left) lane side.
+    assert 10.0 < poly.bounds[0] < poly.bounds[2] < 20.0
+    assert poly.bounds[1] > 0.0
+    assert poly.area < 2.0
+
+
+def test_joining_region_lane_change_target_car_abeam():
+    scn = _lane_change_scenario(0.0)
+    ctx = _ctx(scn)
+    region = _joining_for(ctx, 0, 1)
+    assert region is not None
+    poly = Polygon(region)
+    assert 10.0 < poly.bounds[0] < poly.bounds[2] < 20.0
+    assert poly.bounds[1] > 0.0
+    assert poly.bounds[2] - poly.bounds[0] < 2.5
+
+
+def test_joining_region_lane_change_target_car_ahead_before_move_point():
+    scn = _lane_change_scenario(15.0)
+    ctx = _ctx(scn)
+    region = _joining_for(ctx, 0, 1)
+    assert region is not None
+    poly = Polygon(region)
+    join_local = synth.raw_to_local(scn, synth.lane_change_conflict_point())
+    assert 10.0 < poly.bounds[0] < poly.bounds[2] < join_local[0]
+    assert poly.bounds[1] > 0.0
+
+
+def test_joining_region_lane_change_target_car_ahead_after_move_point():
+    scn = _lane_change_scenario(40.0)
+    ctx = _ctx(scn)
+    region = _joining_for(ctx, 0, 1)
+    assert region is not None
+    poly = Polygon(region)
+    join_local = synth.raw_to_local(scn, synth.lane_change_conflict_point())
+    # The front vehicle was already past the lane change; the area starts
+    # where its body first was (its rear is 2.25 m behind its centre at x=40).
+    assert poly.bounds[0] == pytest.approx(40.0 - 0.5 * 4.5, abs=0.5)
+    assert poly.bounds[0] > join_local[0] + 10.0
+    assert poly.bounds[2] - poly.bounds[0] < 2.5
+
+
+def test_joining_region_opponent_cuts_in_from_behind():
+    offset = synth.OFFSET
+    b = synth.SceneBuilder(synth.build_two_lane_road_map())
+    b.add_agent(
+        np.array([[-30.0, +offset], [30.0, +offset]]),
+        synth.constant_speed(8.0),
+        20.0,
+    )
+    b.add_agent(synth.lane_change_route(), synth.constant_speed(8.0), 10.0)
+    ctx = _ctx(b.build())
+    region = _joining_for(ctx, 0, 1)
+    assert region is not None
+    poly = Polygon(region)
+    # Opponent starts in the right lane behind and moves into the subject's
+    # left lane over local x=5..15.
+    assert 5.0 < poly.bounds[0] < poly.bounds[2] < 15.0
+    assert abs(poly.centroid.y) < 1.0
+    assert poly.area < 2.0
+
+
+def test_joining_region_following_on_curve_is_none():
+    left_turn = synth.route(0, "left")
+    b = synth.SceneBuilder(synth.build_cross_intersection_map())
+    b.add_agent(left_turn, synth.constant_speed(6.0), 18.0)
+    # Leader starts on the curved connector; the follower is 8 m behind on the
+    # same curved approach lane.
+    b.add_agent(left_turn, synth.constant_speed(6.0), 26.0)
+    ctx = _ctx(b.build())
+    assert _joining_for(ctx, 0, 1) is None
+
+
+def test_joining_region_merge_from_before_merge_point():
+    b = synth.SceneBuilder(synth.build_merge_map())
+    b.add_agent(synth.merge_route(+1), synth.constant_speed(8.0), 0.0)
+    b.add_agent(synth.merge_route(-1), synth.constant_speed(8.0), 0.0)
+    scn = b.build()
+    ctx = _ctx(scn)
+    region = _joining_for(ctx, 0, 1)
+    assert region is not None
+    poly = Polygon(region)
+    merge_local = synth.raw_to_local(scn, synth.merge_point())
+    assert poly.bounds[0] < poly.bounds[2] < merge_local[0]
+    assert merge_local[0] - poly.bounds[2] < 10.0
+    assert poly.area < 2.0
+
+
+def test_joining_region_following_front_car_already_past_merge_point():
+    b = synth.SceneBuilder(synth.build_merge_map())
+    # Follower is still on one approach lane; the leading car is already on
+    # the shared lane past the merge point. The shared lane's two upstream
+    # entry lanes are ambiguous, and the follower is on one of them, so this is
+    # following rather than a join.
+    b.add_agent(synth.merge_route(+1), synth.constant_speed(8.0), 30.0)
+    b.add_agent(
+        np.array([[10.0, 0.0], [30.0, 0.0]]),
+        synth.constant_speed(8.0),
+        15.0,
+    )
+    ctx = _ctx(b.build())
+    assert _joining_for(ctx, 0, 1) is None
+
+
+def test_joining_region_shallow_crossing_that_parts_is_none():
+    scn = synth.crossing_two_vehicles()
+    ctx = _ctx(scn)
+    subject_route = np.array([[-40.0, 5.3], [40.0, -5.3]])
+    opponent_route = np.array([[-40.0, -5.3], [40.0, 5.3]])
+    # Same general heading but about 15 degrees apart: the body-width paths
+    # overlap near the crossing and then separate, so this is not a join.
+    assert regions.joining_region(ctx, 0, subject_route, 1, opponent_route) is None
+    assert regions.crossing_region(ctx, 0, subject_route, 1, opponent_route) is not None
+
+
 def test_crosswalk_region_only_swept_part_and_grazing_is_none():
     scn = synth.turn_with_crosswalk_pedestrian()
     ctx = _ctx(scn)
