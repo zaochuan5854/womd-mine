@@ -158,7 +158,7 @@ def _memo_key(value: Any, _known_unhashable: bool = False) -> Any:
                 try:
                     hash(item)
                 except TypeError:
-                    append(("unhashable", type(item).__qualname__, repr(item)))
+                    append(memo_key(item, True))
                 else:
                     append(item)
         return tuple(items)
@@ -171,8 +171,29 @@ def _memo_key(value: Any, _known_unhashable: bool = False) -> Any:
     try:
         hash(value)
     except TypeError:
-        return ("unhashable", type(value).__qualname__, repr(value))
+        return _unhashable_key(value)
     return value
+
+
+def _unhashable_key(value: Any) -> Any:
+    """Key of subclassed containers and dataclasses that hold arrays.
+
+    ``repr`` shortens long arrays, so two different values could share a key;
+    the contents are used wherever they can be reached.
+    """
+    name = type(value).__qualname__
+    if isinstance(value, np.ndarray):
+        return _array_key_content(value)[0]
+    if isinstance(value, dict):
+        return (name, _memo_key(dict(value)))
+    if isinstance(value, (tuple, list)):
+        return (name, *(_memo_key(item) for item in value))
+    if dataclasses.is_dataclass(value):
+        return (
+            name,
+            *(_memo_key(getattr(value, field.name)) for field in dataclasses.fields(value)),
+        )
+    return ("unhashable", name, repr(value))
 
 
 def _readonly_arrays(value: Any, seen: set[int] | None = None) -> None:

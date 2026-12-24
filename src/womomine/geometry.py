@@ -496,7 +496,6 @@ class PreparedPolyline:
         "heading_end",
         "heading_start_rev",
         "heading_end_rev",
-        "bvh",
     )
 
     def __init__(self, **kwargs: Any) -> None:
@@ -610,7 +609,6 @@ def prepare_polyline(
     prep.heading_end = heading_end
     prep.heading_start_rev = heading_start_rev
     prep.heading_end_rev = heading_end_rev
-    prep.bvh = None
     return prep
 
 
@@ -651,23 +649,6 @@ def _ensure_sample_tables(prep: PreparedPolyline) -> None:
     prep.sample_seg = sample_seg
     prep.sample_len = sample_len
     prep.sample_cum = sample_cum
-
-
-def _prepared_bvh(
-    prep: PreparedPolyline,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Lazily built segment AABB tree for prepared polylines with >=2 segments."""
-    n_seg = prep.points.shape[0] - 1
-    if n_seg < 2:
-        return None
-    bvh = prep.bvh
-    if bvh is None:
-        bbox = np.empty((4 * n_seg + 4, 4), dtype=np.float64)
-        leaf = np.full(4 * n_seg + 4, -1, dtype=np.int64)
-        kernels.build_segment_bvh(prep.points, bbox, leaf)
-        bvh = (bbox, leaf)
-        prep.bvh = bvh
-    return bvh
 
 
 def prepared_locate_sd(prep: PreparedPolyline, xy: Any) -> tuple[Any, Any]:
@@ -2206,39 +2187,21 @@ def prepared_extended_locate_many(
     d_out = np.empty(n, dtype=np.float64)
     h_out = np.empty(n, dtype=np.float64)
     valid = np.empty(n, dtype=np.bool_)
-    if n >= 512:
-        kernels.extended_locate_prepared_many_blocks_parallel(
-            prep.points,
-            prep.seg,
-            prep.seg_len,
-            prep.cum,
-            prep.next_good,
-            prep.first_idx,
-            prep.last_idx,
-            prep.total,
-            arr,
-            s_out,
-            d_out,
-            h_out,
-            valid,
-            128,
-        )
-    else:
-        kernels.extended_locate_prepared_many_blocks(
-            prep.points,
-            prep.seg,
-            prep.seg_len,
-            prep.cum,
-            prep.next_good,
-            prep.first_idx,
-            prep.last_idx,
-            prep.total,
-            arr,
-            s_out,
-            d_out,
-            h_out,
-            valid,
-        )
+    kernels.extended_locate_prepared_many_blocks(
+        prep.points,
+        prep.seg,
+        prep.seg_len,
+        prep.cum,
+        prep.next_good,
+        prep.first_idx,
+        prep.last_idx,
+        prep.total,
+        arr,
+        s_out,
+        d_out,
+        h_out,
+        valid,
+    )
     return s_out, d_out, h_out, valid
 
 
@@ -2290,14 +2253,9 @@ def project_polyline_many_within(
     out_s = np.zeros(q.shape[0], dtype=np.float64)
     out_d = np.full(q.shape[0], np.inf, dtype=np.float64)
     if q.shape[0]:
-        if q.shape[0] >= 512:
-            kernels.polyline_project_many_within_parallel(
-                pts, q, float(lateral_tol), out_s, out_d, 128
-            )
-        else:
-            kernels.polyline_project_many_within(
-                pts, q, float(lateral_tol), out_s, out_d
-            )
+        kernels.polyline_project_many_within(
+            pts, q, float(lateral_tol), out_s, out_d
+        )
     return out_s, out_d
 
 
@@ -2393,33 +2351,18 @@ def polygon_boxes_geometry_limited(
         cuts = np.ascontiguousarray(np.broadcast_to(cuts.reshape(-1), (n,)))
     area = np.empty(n, dtype=np.float64)
     dist = np.empty(n, dtype=np.float64)
-    if n >= 32 and rings.vertices.shape[0] >= 64:
-        kernels.polygon_boxes_geometry_limited_parallel(
-            rings.vertices,
-            rings.offsets,
-            rings.signs,
-            c,
-            h,
-            float(half_l),
-            float(half_w),
-            cuts,
-            16,
-            area,
-            dist,
-        )
-    else:
-        kernels.polygon_boxes_geometry_limited(
-            rings.vertices,
-            rings.offsets,
-            rings.signs,
-            c,
-            h,
-            float(half_l),
-            float(half_w),
-            cuts,
-            area,
-            dist,
-        )
+    kernels.polygon_boxes_geometry_limited(
+        rings.vertices,
+        rings.offsets,
+        rings.signs,
+        c,
+        h,
+        float(half_l),
+        float(half_w),
+        cuts,
+        area,
+        dist,
+    )
     return area, dist
 
 

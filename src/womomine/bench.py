@@ -340,8 +340,7 @@ def warmup_kernels() -> float:
     track = lanes.match_lanes(lane_scn, 0, graph=lane_graph)
     lanes.future_paths(lane_scn, lane_graph, track, 0, 0, horizon_m=5.0)
     lanes.future_paths(lane_scn, lane_graph, track, 0, 0, horizon_m=60.0)
-    if hasattr(geometry, "warm_perf_kernels"):
-        geometry.warm_perf_kernels()
+    geometry.warm_perf_kernels()
     return time.perf_counter() - t0
 
 

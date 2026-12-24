@@ -1235,12 +1235,6 @@ def _lane_index(ctx: ScenarioContext) -> _LaneIndex:
     return result
 
 
-def _point_and_tangent_values(
-    path: LanePath, s: float
-) -> tuple[float, float, float, float] | None:
-    return geometry.prepared_point_tangent(path._prepared(), float(s))
-
-
 def _relation_at(
     base: LanePath,
     other: LanePath,
@@ -1294,21 +1288,6 @@ def path_beside(
         follow_key,
     )
     return ctx.memo(key, lambda: _path_beside_impl(ctx, base, float(s), side, follow_pts))
-
-
-def _path_beside_fact(
-    ctx: ScenarioContext,
-    base: LanePath,
-    s: float,
-    side: str,
-    follow: np.ndarray | None = None,
-) -> Beside | None:
-    """Uncached path_beside used when the caller has its own fact cache."""
-    if side not in ("left", "right"):
-        raise ValueError("side must be 'left' or 'right'")
-    if base.lane_ids is None or len(base.points) < 2:
-        return None
-    return _path_beside_impl(ctx, base, float(s), side, _clean_follow(follow))
 
 
 def _path_beside_rounded(

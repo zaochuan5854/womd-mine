@@ -225,3 +225,24 @@ def test_memo_array_key_never_aliases_changed_or_reused_arrays():
     del e
     gc.collect()
     assert e_id not in context_module._ARRAY_KEY_CACHE
+
+
+def test_memo_key_sees_every_array_element_inside_containers():
+    import dataclasses
+    from typing import NamedTuple
+
+    from womomine.context import _memo_key
+
+    class Pair(NamedTuple):
+        points: np.ndarray
+
+    @dataclasses.dataclass(frozen=True)
+    class Holder:
+        points: np.ndarray
+
+    a = np.zeros(5000)
+    b = a.copy()
+    b[2500] = 1.0  # hidden by numpy's shortened repr
+    for make in (Pair, Holder, lambda x: {"p": x}, lambda x: [x]):
+        assert _memo_key(("k", make(a))) == _memo_key(("k", make(a.copy())))
+        assert _memo_key(("k", make(a))) != _memo_key(("k", make(b)))
