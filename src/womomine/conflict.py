@@ -610,19 +610,6 @@ def _time_condition_holds(
 # Kind classification
 
 
-def _unit(vec: np.ndarray) -> np.ndarray | None:
-    norm = float(np.linalg.norm(vec))
-    if not np.isfinite(norm) or norm <= 1e-9:
-        return None
-    return vec / norm
-
-
-def _angle_between(a: np.ndarray, b: np.ndarray) -> float:
-    cross = float(a[0] * b[1] - a[1] * b[0])
-    dot = float(a[0] * b[0] + a[1] * b[1])
-    return float(abs(np.arctan2(cross, dot)))
-
-
 def _extract_points(path: Any) -> np.ndarray | None:
     if path is None:
         return None
@@ -640,65 +627,6 @@ def _extract_points(path: Any) -> np.ndarray | None:
     keep[1:] = np.linalg.norm(np.diff(arr, axis=0), axis=1) > 1e-9
     arr = arr[keep]
     return arr if arr.shape[0] >= 1 else None
-
-
-def _polyline_project(
-    points: np.ndarray,
-    target: np.ndarray,
-) -> tuple[float, float]:
-    """Return (arclength, distance) of closest point on polyline to target."""
-    if points.shape[0] == 1:
-        return 0.0, float(np.linalg.norm(points[0] - target))
-    seg = np.diff(points, axis=0)
-    seg_len = np.linalg.norm(seg, axis=1)
-    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
-    best_s = 0.0
-    best_d = np.inf
-    for k in range(len(seg)):
-        l2 = float(seg_len[k] * seg_len[k])
-        if l2 <= 1e-18:
-            t = 0.0
-        else:
-            t = float((target - points[k]) @ seg[k]) / l2
-            t = min(1.0, max(0.0, t))
-        proj = points[k] + t * seg[k]
-        d = float(np.linalg.norm(target - proj))
-        if d < best_d:
-            best_d = d
-            best_s = float(cum[k] + t * seg_len[k])
-    return best_s, best_d
-
-
-def _polyline_sample(points: np.ndarray, s: float) -> tuple[np.ndarray, np.ndarray | None]:
-    """Return position and unit tangent at arclength ``s`` (end-extrapolated)."""
-    if points.shape[0] == 1:
-        return points[0].copy(), None
-    raw_seg = np.diff(points, axis=0)
-    raw_len = np.linalg.norm(raw_seg, axis=1)
-    keep = raw_len > 1e-9
-    seg_idx = np.flatnonzero(keep)
-    if seg_idx.size == 0:
-        return points[0].copy(), None
-    seg = raw_seg[keep]
-    seg_len = raw_len[keep]
-    # Rebuild the vertex sequence of the non-degenerate segments.
-    vertex_idx = np.concatenate([seg_idx, [int(seg_idx[-1]) + 1]])
-    pts = points[vertex_idx]
-    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
-    total = float(cum[-1])
-    if s <= 0.0:
-        k = 0
-        local = s
-    elif s >= total:
-        k = len(seg) - 1
-        local = s - float(cum[k])
-    else:
-        k = int(np.searchsorted(cum, s, side="right") - 1)
-        k = min(max(k, 0), len(seg) - 1)
-        local = s - float(cum[k])
-    tangent = _unit(seg[k])
-    pos = pts[k] + seg[k] * (local / seg_len[k])
-    return pos, tangent
 
 
 def _average_direction(
@@ -727,7 +655,7 @@ def _average_direction(
             acc += vel / sp
             used += 1
     if used:
-        return _unit(acc)
+        return geometry.unit(acc)
     # Fallback: stored heading of valid samples in the window.
     for t in range(lo, hi + 1):
         if not valid[t]:
@@ -870,32 +798,24 @@ def _approach_info(
     ):
         pts = np.asarray(fallback_points, dtype=np.float64).reshape(-1, 2)
         centroid = np.asarray([region_poly.centroid.x, region_poly.centroid.y], dtype=np.float64)
-        s0, _ = _polyline_project(pts, centroid)
+        s0, _ = geometry.polyline_project(pts, centroid)
         if pre_heading is None:
-            _, tan = _polyline_sample(pts, max(0.0, s0 - 1.0))
+            _, tan = geometry.polyline_sample(pts, max(0.0, s0 - 1.0))
             pre_heading = tan
         if post_heading is None:
-            _, tan = _polyline_sample(pts, s0 + 1.0)
+            _, tan = geometry.polyline_sample(pts, s0 + 1.0)
             post_heading = tan
         if pre_position is None:
-            pos, _ = _polyline_sample(pts, max(0.0, s0 - config.fallback_pre_distance_m))
+            pos, _ = geometry.polyline_sample(pts, max(0.0, s0 - config.fallback_pre_distance_m))
             pre_position = pos
 
     return _ApproachInfo(pre_heading, post_heading, pre_position, pre_observed, post_observed)
 
 
-def _unit_xy(xy: np.ndarray) -> np.ndarray | None:
-    arr = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
-    if arr.shape[0] < 2:
-        return None
-    delta = arr[-1] - arr[0]
-    return _unit(delta)
-
-
 def _lane_heading_at_start(pts: np.ndarray) -> np.ndarray | None:
     for k in range(len(pts) - 1):
         d = pts[k + 1] - pts[k]
-        u = _unit(d)
+        u = geometry.unit(d)
         if u is not None:
             return u
     return None
@@ -904,7 +824,7 @@ def _lane_heading_at_start(pts: np.ndarray) -> np.ndarray | None:
 def _lane_heading_at_end(pts: np.ndarray) -> np.ndarray | None:
     for k in range(len(pts) - 2, -1, -1):
         d = pts[k + 1] - pts[k]
-        u = _unit(d)
+        u = geometry.unit(d)
         if u is not None:
             return u
     return None
@@ -991,7 +911,7 @@ def _lane_continuous(
     return not (
         ha is not None
         and hb is not None
-        and _angle_between(ha, hb) > config.lane_continuity_max_angle_rad
+        and geometry.angle_between(ha, hb) > config.lane_continuity_max_angle_rad
     )
 
 
@@ -1075,7 +995,7 @@ def _classify_same_direction_lanes(
         # Coarse distance to lane midpoint/vertices.
         if pts.shape[0] == 1:
             return float(np.linalg.norm(pts[0] - centroid))
-        _, d = _polyline_project(pts, centroid)
+        _, d = geometry.polyline_project(pts, centroid)
         return d
 
     best: tuple[tuple[float, ...], int, int] | None = None
@@ -1168,7 +1088,7 @@ def _fallback_same_direction_kind(
             p_s = np.asarray(interp.xy[subject, step], dtype=np.float64)
             p_o = np.asarray(interp.xy[opponent, step], dtype=np.float64)
             vel = np.asarray(interp.vel[subject, step], dtype=np.float64)
-            u = _unit(vel)
+            u = geometry.unit(vel)
             if u is None and heading_s is not None:
                 u = heading_s
             if u is None:
@@ -1214,8 +1134,8 @@ def _classify_kind(
     if pre_s is None or pre_o is None or post_s is None or post_o is None:
         return ConflictKind.OTHER, False
 
-    before_angle = _angle_between(pre_s, pre_o)
-    after_angle = _angle_between(post_s, post_o)
+    before_angle = geometry.angle_between(pre_s, pre_o)
+    after_angle = geometry.angle_between(post_s, post_o)
 
     before_opposite = before_angle > config.heading_opposite_rad
     after_opposite = after_angle > config.heading_opposite_rad
@@ -1289,7 +1209,7 @@ def _motion_direction(
             acc += vel / sp
             used += 1
     if used:
-        u = _unit(acc)
+        u = geometry.unit(acc)
         if u is not None:
             return u
     nearest = int(valid[np.argmin(np.abs(valid - ref))])
@@ -1334,7 +1254,7 @@ def _trajectory_join_point(
     config: ConflictConfig,
 ) -> np.ndarray | None:
     """Earliest point where the two observed centerlines meet near ``poly``."""
-    u = _unit(np.asarray(direction, dtype=np.float64))
+    u = geometry.unit(np.asarray(direction, dtype=np.float64))
     if u is None:
         return None
     coords = np.asarray(poly.exterior.coords, dtype=np.float64)
@@ -1387,7 +1307,7 @@ def _restrict_same_path_region(
     """
     if direction is None or max_length_m <= 0.0:
         return poly
-    u = _unit(np.asarray(direction, dtype=np.float64))
+    u = geometry.unit(np.asarray(direction, dtype=np.float64))
     if u is None:
         return poly
     v = np.array([-u[1], u[0]], dtype=np.float64)
@@ -1621,7 +1541,7 @@ def _observed_end_direction(
             interp.xy[agent, int(recent[0])], dtype=np.float64
         )
         if float(np.linalg.norm(disp)) >= 0.05:
-            u = _unit(disp)
+            u = geometry.unit(disp)
             if u is not None:
                 return u
     heading = float(interp.heading[agent, int(last_step)])
@@ -1637,7 +1557,7 @@ def _option_plausible(
 ) -> bool:
     if direction is None or option.points.shape[0] < 2:
         return True
-    u = _unit(np.asarray(direction, dtype=np.float64))
+    u = geometry.unit(np.asarray(direction, dtype=np.float64))
     if u is None:
         return True
     delta = option.points[1] - option.points[0]
@@ -1647,7 +1567,7 @@ def _option_plausible(
     # Direction of the path a few metres along (skipping the initial lateral
     # projection to the lane centreline).
     if option.source == "straight" or option.points.shape[0] < 3:
-        path_dir = _unit(delta)
+        path_dir = geometry.unit(delta)
     else:
         base = option.points[1]
         offsets = np.linalg.norm(option.points[1:] - base, axis=1)
@@ -1655,7 +1575,7 @@ def _option_plausible(
             k = 1 + int(np.argmax(offsets >= 1.5))
         else:
             k = option.points.shape[0] - 1
-        path_dir = _unit(option.points[k] - base)
+        path_dir = geometry.unit(option.points[k] - base)
     if path_dir is not None:
         cos_angle = float(u[0] * path_dir[0] + u[1] * path_dir[1])
         if cos_angle < np.cos(config.path_start_max_back_angle_rad):
