@@ -30,6 +30,7 @@ from womomine.evidence import (
     assess_opponent,
     summarize,
 )
+from womomine.evidence.score import score_opponent
 from womomine.evidence.types import CAUSE_REJECTIONS as _CAUSE_REJECTIONS
 from womomine.signals import SignalClassification
 
@@ -157,11 +158,16 @@ def build_event(
     subject = int(encounter.subject)
     subject_id = int(agents.ids[subject])
     candidate_by_id = {int(agents.ids[int(c.agent)]): c for c in encounter.candidates}
+    assessment_by_id = {int(a.opponent_id): a for a in summary.assessments}
     opponents = []
     for opponent in summary.opponents:
         candidate = candidate_by_id.get(int(opponent.id))
         location = candidate.location if candidate is not None else None
-        opponents.append(replace(opponent, location=location))
+        assessment = assessment_by_id[int(opponent.id)]
+        score = score_opponent(
+            assessment, encounter.evidence_config, encounter.intent_source
+        )
+        opponents.append(replace(opponent, location=location, score=score))
 
     signal_state: int | None = None
     signal_control = None
@@ -310,7 +316,7 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
         ):
             continue
         cfg = encounter.evidence_config
-        hits: list[tuple[float, str, float]] = []
+        hits: list[tuple[float, str, float, OpponentAssessment]] = []
         for condition, relaxation in _NEAR_MISS_RELAXATIONS.items():
             threshold = float(getattr(cfg, condition))
             relaxed_value = threshold + relaxation.delta
@@ -341,11 +347,12 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
             if span <= 0:
                 continue
             slack = abs(actual - threshold) / span
-            hits.append((slack, condition, float(actual)))
+            hits.append((slack, condition, float(actual), relaxed))
         if not hits:
             continue
         hits.sort(key=lambda item: (item[0], item[1]))
-        _slack, condition, actual = hits[0]
+        _slack, condition, actual, relaxed_assessment = hits[0]
+        score = score_opponent(relaxed_assessment, cfg, encounter.intent_source)
         misses.append(
             NearMiss(
                 split=str(scenario.split),
@@ -356,6 +363,7 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
                 type=encounter.type,
                 failed_conditions=[condition],
                 values={_VALUE_KEYS[condition]: actual},
+                score=score,
             )
         )
     return misses

@@ -87,11 +87,21 @@ class Evidence(StrEnum):
 
 
 class ConflictLocation(StrEnum):
-    """Where a turning subject's path meets a pedestrian or cyclist (A3)."""
+    """Where a meeting takes place (A3, C2 and C3).
 
+    A3 distinguishes the crosswalk before/after the turn; C2 reports a
+    crosswalk met while going straight as ``crosswalk``.  ``roadway`` is the
+    meeting place outside a crosswalk for both.  C3 records the off-road side
+    of the access: a driveway, a parking lot, or a curb parking position.
+    """
+
+    CROSSWALK = "crosswalk"
     ENTRY_CROSSWALK = "entry_crosswalk"
     EXIT_CROSSWALK = "exit_crosswalk"
     ROADWAY = "roadway"
+    DRIVEWAY = "driveway"
+    PARKING_LOT = "parking_lot"
+    CURB = "curb"
 
 
 TYPE_PRIORITY: tuple[EventType, ...] = (
@@ -175,6 +185,19 @@ def _check_bool(value, name: str, *, allow_none: bool = False):
     return value
 
 
+def _check_score(value, name: str) -> float | None:
+    out = _check_float(value, name)
+    if out is not None and not (0.0 <= out <= 1.0):
+        raise ValueError(f"{name} must be within 0..1, got {out}")
+    return out
+
+
+def _round_score(value: float | None) -> float | None:
+    if value is None:
+        return None
+    return round(float(value), 4)
+
+
 def _coerce_agent_type(value, name: str = "object_type") -> AgentType:
     if isinstance(value, AgentType):
         return value
@@ -240,6 +263,7 @@ class Opponent:
     max_decel: float | None = None
     evidence: list[Evidence] = field(default_factory=list)
     location: ConflictLocation | None = None
+    score: float | None = None
 
     def __post_init__(self) -> None:
         self.id = _check_int(self.id, "opponent.id")
@@ -255,6 +279,7 @@ class Opponent:
         self.location = _coerce_enum(
             ConflictLocation, self.location, "opponent.location", allow_none=True
         )
+        self.score = _check_score(self.score, "opponent.score")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -266,6 +291,7 @@ class Opponent:
             "max_decel": self.max_decel,
             "evidence": [str(e.value) for e in self.evidence],
             "location": None if self.location is None else str(self.location.value),
+            "score": _round_score(self.score),
         }
 
     @classmethod
@@ -279,6 +305,7 @@ class Opponent:
             max_decel=data.get("max_decel"),
             evidence=data.get("evidence") or [],
             location=data.get("location"),
+            score=data.get("score"),
         )
 
 
@@ -304,6 +331,7 @@ _EVENT_PUBLIC_FIELDS: tuple[str, ...] = (
     "t_end",
     "outcome",
     "yield_evidence",
+    "score",
     "min_pet",
     "min_ttc",
     "subject_max_decel",
@@ -498,6 +526,12 @@ class Event:
         if not self.event_id:
             self.event_id = self.compute_event_id()
 
+    @property
+    def score(self) -> float | None:
+        """Derived from the maximum opponent score; never stored separately."""
+        values = [o.score for o in self.opponents if o.score is not None]
+        return max(values) if values else None
+
     def refresh_ids(self, *, interaction: bool = False) -> None:
         """Recompute event_id (and optionally interaction_id) from content."""
         if interaction:
@@ -520,6 +554,12 @@ class Event:
     def _content_dict(self) -> dict[str, Any]:
         data = self.to_dict()
         data.pop("event_id", None)
+        # Scores are not part of identity: the same event before/after score
+        # introduction keeps its event_id.
+        data.pop("score", None)
+        for opponent in data.get("opponents", ()):
+            if isinstance(opponent, dict):
+                opponent.pop("score", None)
         return data
 
     def to_dict(self) -> dict[str, Any]:
@@ -541,6 +581,7 @@ class Event:
             "t_end": self.t_end,
             "outcome": str(self.outcome.value),
             "yield_evidence": str(self.yield_evidence.value),
+            "score": _round_score(self.score),
             "min_pet": self.min_pet,
             "min_ttc": self.min_ttc,
             "subject_max_decel": self.subject_max_decel,
@@ -578,6 +619,8 @@ class Event:
         if unknown:
             raise ValueError(f"unknown event fields: {sorted(unknown)}")
         kwargs = dict(data)
+        # Event.score is derived from opponents; accept and ignore the stored value.
+        kwargs.pop("score", None)
         if "type" in kwargs:
             kwargs["type"] = _coerce_enum(EventType, kwargs["type"], "type")
         if "outcome" in kwargs:
@@ -678,6 +721,7 @@ class NearMiss:
     type: EventType = EventType.A1
     failed_conditions: list[str] = field(default_factory=list)
     values: dict[str, float | int | None] = field(default_factory=dict)
+    score: float | None = None
 
     def __post_init__(self) -> None:
         self.split = str(self.split)
@@ -709,6 +753,7 @@ class NearMiss:
             else:
                 clean_values[key] = _check_float(value, f"values[{key!r}]")
         self.values = clean_values
+        self.score = _check_score(self.score, "near_miss.score")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -720,6 +765,7 @@ class NearMiss:
             "type": str(self.type.value),
             "failed_conditions": list(self.failed_conditions),
             "values": dict(self.values),
+            "score": _round_score(self.score),
         }
 
     @classmethod
@@ -733,6 +779,7 @@ class NearMiss:
             type=data.get("type", EventType.A1),
             failed_conditions=data.get("failed_conditions", []),
             values=data.get("values", {}),
+            score=data.get("score"),
         )
 
 
@@ -798,6 +845,10 @@ def _merge_opponents(existing: dict[int, Opponent], incoming: Opponent) -> None:
     current.evidence = _ordered_evidence([*current.evidence, *incoming.evidence])
     if current.location is None:
         current.location = incoming.location
+    if current.score is None:
+        current.score = incoming.score
+    elif incoming.score is not None:
+        current.score = max(current.score, incoming.score)
 
 
 def _merge_non_none(first, second, *, combine="first"):

@@ -107,8 +107,10 @@ class Scenario:
 | `viz` | `render_case(scenario, subject, opponents, ...) -> Path`、`describe_case(...) -> str` | T4 |
 | `signals` | `classify_signal_control(...)`、補正データの読み込み | T5 |
 | `detectors.<id>` | `detect(ctx: ScenarioContext) -> list[Event]` | イベントごと |
-| `events` | `Event`、重複整理、JSON Lines入出力 | T5 |
+| `events` | `Event`、重複整理、JSON Lines入出力（`score` を含む） | T5 |
+| `evidence.score` | `score_opponent(...)`、`score_parts(...)`、`ScoreConfig` | T5 |
 | `run` | 並列実行のコマンド | T5 |
+| `rank` | 保存済み run を `score` で並べるコマンド | T5 |
 
 ```python
 @dataclass
@@ -143,12 +145,18 @@ class Conflict:
 | 証拠 | `evidence` | その相手のために動きが変わったか（仕様書3.2〜3.5）。遅くなった区間は `speed_phases`、誰もいない場合の動きは `free_motion`、歩行者信号は `crosswalk_signals` に聞き、自分で測り直さない | 種別、相手の選び方、領域の作り方 |
 | 優先 | `right_of_way` | 判断した時点の信号の区分は何か（仕様書3.6） | その区分を対象にするか |
 | 空間 | `regions` | 2者の通り道はどこで重なるか | 反応したか、どちらが優先か |
+| 空間 | `vru_paths` | 歩行者・自転車は与えられた場所（横断歩道や経路の重なり）を横切る（横切ろうとする）か、その場所の候補はどこか（A3・C2共有） | 右左折の選び方、誰を相手にするか、証拠・信号 |
 | 並び | `lane_order` | その道筋で、すぐ前とすぐ後ろにいるのは誰か | 相手として数えるか |
 | 動作 | `maneuvers.turns`、`.lane_changes`、`.merges`、`.junction_passes` | その車両は何をしたか（交差点では進入レーン・接続レーン・出るレーン・向き・停止線・延長経路・到着/発進/進入/退出時刻・進入路の制御まで） | 相手の有無、影響、理由 |
-| 動作 | `detector_support` | 車線変更の疑いをどう扱うか、相手の経路と会う場所はどこか（B1・B3の共通部分） | 誰を相手に選ぶか、反応したか |
+| 動作 | `maneuvers.road_access` | 1台の車両が道路の外（私道・駐車場・路肩）と走行レーンの間を、いつ・どこで・どちら向き・どの種類で出入りしたか（待ちの推定経路を含む） | 相手、影響、種類ごとの条件 |
+| 動作 | `maneuvers.avoidances` | 1台の車両が、どの障害物を、いつ・どちら側へ避けて通り過ぎたか（途中・待ちを含む。設計11.8の1〜7の条件） | 相手、影響、理由 |
+| 空間 | `narrow_sections` | その経路のどの区間が2台並んで通れないほど狭く、左右の境界はどこか（列の車は境界にしない） | 誰と会うか、反応 |
+| 基礎 | `stationary` | ある時間の範囲でずっと止まっている車両はどれか、信号待ちなどの列の車か（B4・C1共有） | 障害物か、壁か、反応 |
+| 基礎 | `agent_facts` | 観測位置・速度・向き・外接矩形 | レーン選択、経路延長、誰を相手にするか |
+| 動作 | `detector_support` | 車線変更の疑いをどう扱うか、相手の経路と会う場所はどこか（B1・B3の共通部分）、観測経路を最寄りレーンへ軽く延長した単一路線（B4・C1の共通部分） | 誰を相手に選ぶか、反応したか |
 | 動作 | `turn_routes` | 右左折する経路の進入方向、出口レーン、会う場所はどこか（A1・A2の共通部分） | 誰を相手に選ぶか、信号の区分 |
 | 動作 | `junction_pairs` | 2台の交差点通過は、別の進入路か、どこで会うか、A4の到着条件に当たるか | 反応したか、どちらが優先か |
-| 道筋 | `lane_paths` | 途切れない1本の中心線はどれか。隣は別のレーンか、分岐・合流か | 車両が何をしたか |
+| 道筋 | `lane_paths` | 途切れない1本の中心線はどれか。隣は別のレーンか、分岐・合流か。最寄りの方角が合うレーンはどれか（軽い選択） | 車両が何をしたか |
 | 道筋 | `route_extension` | 観測された軌跡を、選ばれたレーンへ段差なくどう続けるか | どのレーンへ進むか |
 | 動き | `heading_swings` | 道筋に対して向きがいつ振れ、いつ平行に戻ったか | それが車線変更か |
 | 動き | `speed_phases` | いつ減速し、待ち、発進したか | なぜ速度が変わったか |
@@ -263,6 +271,8 @@ def explained_by_leader(scenario, agent, interval, ...) -> bool  # 同一経路�
 | `assess.py` | `agent_motion`、`pair_timing`、相手ごとの前車マスク、`rules` を順に呼び、`OpponentAssessment` にまとめる。判定の規則を持たない |
 | `summary.py` | 証拠のある相手だけを残してイベントの値にまとめる |
 
+`evidence/score.py` は相手1者の確からしさ（0〜1）を設計11.9の式で計算する。シーンや軌跡は読まず、`OpponentAssessment`、`EvidenceConfig`、主体の `IntentSource` だけを受け取る。`h` は証拠のしきい値、`L` は PET の上限を `EvidenceConfig` から取り、式固有の定数は `ScoreConfig` にまとめる。`score_parts` は主体・相手の反応、PET、中断、`M`（進路の確かさ）の部分値も返す。検出器は点数を知らず、`encounter.build_event` が `Opponent.score` に入れ、`Event.score` は相手の最大値として導く読み取り専用の値になる。`evidence_near_misses` は、緩めて成立した評価から**緩める前の設定**で点数を付け、`condition_near_miss` の点数は `None` とする。
+
 `assess_opponent` の流れは、主体・相手の `agent_motion` をそれぞれ取得し、領域に対する
 `pair_timing` を作り、前車マスクを組んで `rules` の各関数を呼び、`Finding` を
 `OpponentAssessment` に記録して証拠・棄却・難しさの値を組み立てる。別の相手を待って
@@ -351,6 +361,8 @@ summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
 ### T5: イベント・実行基盤
 
 - `events.Event` は仕様書 第7章の項目をすべて持つ。計算できない値は `None`。
+- `score` は相手・イベント・near-miss の JSON に小数4桁で丸めて出し、`Event.score` は相手の `score` の最大値から導く。`event_id` は `score` を除いてハッシュするので、点数導入前と同じイベントは同じ ID のまま。`from_dict` は点数付きの行も、`score` のない古い行も読める。重複統合で同じ相手がまとまるときは大きい方の `score` を残す。
+- `python -m womomine.rank --name <run> --split training [--shards ...] [--type A1,C1] [--min-score 0.6] [--max-score ...] [--top 50] [--per-scene] [--summary] [--csv PATH] [--render DIR] [--near-misses]` は、保存済みの run を `score` の降順（同点は `shard, scenario_id, subject_id, type, event_id`）で並べる。`--per-scene` はシーン内のイベント点数の降順タプル（最大値、同点は2番目以降）でシーンを並べ、イベント数も出す。`--render` は `viz.render_case` で順位と点数が分かるファイル名の図を作る。`validation` は `--final-eval` がないと拒否し、`score` のない古い run はエラーにする。`--near-misses` は、イベントの代わりに証拠のしきい値にわずかに届かなかった候補を同じ尺度で並べる。
 - `context.ScenarioContext` は次の節のとおり。他モジュールは呼ばれた時に読み込み、未実装でも単体試験できるようにする。
 - `signals.SignalView` は、レーンと時刻から `(SignalState, "recorded" | "imputed" | None)` を返す。記録が `UNKNOWN` か無い場合だけ補正データを使う。
 - 補正データは展開すると約29 GBになるので、**ZIPのまま必要な1ファイルだけを読む**。読んだ結果は `$WOMOMINE_DATA/signals/cache/<split>/` に圧縮保存する。

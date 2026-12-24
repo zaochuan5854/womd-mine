@@ -1585,4 +1585,216 @@ def _range_reason(
         return "horizon"
 
 
-__all__ = ["Beside", "LanePath", "lane_path", "path_beside"]
+@dataclass(frozen=True)
+class _NearestTable:
+    lane_ids: np.ndarray
+    starts: np.ndarray
+    vecs: np.ndarray
+    l2: np.ndarray
+    dirx: np.ndarray
+    diry: np.ndarray
+
+
+def _nearest_table(ctx: ScenarioContext) -> _NearestTable:
+    def build() -> _NearestTable:
+        point_parts: list[np.ndarray] = []
+        lane_parts: list[np.ndarray] = []
+        for raw_lid, lane in ctx.scenario.map.lanes.items():
+            pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
+            if pts.shape[0] < 2 or not np.isfinite(pts).all():
+                continue
+            point_parts.append(np.ascontiguousarray(pts))
+            lane_parts.append(
+                np.full(pts.shape[0], int(raw_lid), dtype=np.int64)
+            )
+        if not point_parts:
+            empty = np.zeros((0, 2), dtype=np.float64)
+            return _NearestTable(
+                np.zeros(0, dtype=np.int64),
+                empty,
+                empty,
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+            )
+        flat = np.concatenate(point_parts, axis=0)
+        point_lane = np.concatenate(lane_parts, axis=0)
+        a = flat[:-1]
+        b = flat[1:]
+        vec_all = b - a
+        l2_all = np.sum(vec_all * vec_all, axis=1)
+        good = (point_lane[:-1] == point_lane[1:]) & (l2_all > 1e-18)
+        starts = np.ascontiguousarray(a[good], dtype=np.float64)
+        vec = np.ascontiguousarray(vec_all[good], dtype=np.float64)
+        l2 = np.ascontiguousarray(l2_all[good], dtype=np.float64)
+        lane_ids = np.ascontiguousarray(point_lane[:-1][good], dtype=np.int64)
+        lens = np.sqrt(l2)
+        return _NearestTable(
+            lane_ids,
+            starts,
+            vec,
+            l2,
+            vec[:, 0] / lens,
+            vec[:, 1] / lens,
+        )
+
+    return ctx.memo(("lane_paths.nearest_table.v3",), build)
+
+
+def nearest_lane_geometry(
+    ctx: ScenarioContext,
+    point: np.ndarray,
+    heading: float | None,
+    *,
+    max_distance_m: float = 8.0,
+    max_angle_rad: float = np.deg2rad(75.0),
+) -> tuple[int, float, float, float]:
+    """Nearest compatible lane id, centreline distance, and lane tangent."""
+    table = _nearest_table(ctx)
+    if table.lane_ids.size == 0:
+        return -1, float("inf"), float("nan"), float("nan")
+    p = np.asarray(point, dtype=np.float64).reshape(2)
+    if not np.isfinite(p).all():
+        return -1, float("inf"), float("nan"), float("nan")
+    delta = p[None, :] - table.starts
+    t = np.clip(
+        (delta[:, 0] * table.vecs[:, 0] + delta[:, 1] * table.vecs[:, 1])
+        / table.l2,
+        0.0,
+        1.0,
+    )
+    diff = delta - t[:, None] * table.vecs
+    dist2 = diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1]
+    if heading is not None and np.isfinite(heading):
+        hx = float(np.cos(float(heading)))
+        hy = float(np.sin(float(heading)))
+        gate = float(np.cos(float(max_angle_rad))) - 1e-9
+        compat = table.dirx * hx + table.diry * hy >= gate
+        if not bool(np.any(compat)):
+            return -1, float("inf"), float("nan"), float("nan")
+        dist2 = np.where(compat, dist2, np.inf)
+    best = int(np.argmin(dist2))
+    best_d2 = float(dist2[best])
+    if not np.isfinite(best_d2) or best_d2 > float(max_distance_m) ** 2 + 1e-9:
+        return -1, float("inf"), float("nan"), float("nan")
+    return (
+        int(table.lane_ids[best]),
+        float(np.sqrt(max(0.0, best_d2))),
+        float(table.dirx[best]),
+        float(table.diry[best]),
+    )
+
+
+def nearest_lane_geometry_many(
+    ctx: ScenarioContext,
+    points: np.ndarray,
+    headings: np.ndarray | None = None,
+    *,
+    max_distance_m: float = 8.0,
+    max_angle_rad: float = np.deg2rad(75.0),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Batch nearest-lane geometry for many points (and optional headings)."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    n = pts.shape[0]
+    lid_out = np.full(n, -1, dtype=np.int64)
+    dist_out = np.full(n, float("inf"), dtype=np.float64)
+    tx_out = np.full(n, np.nan, dtype=np.float64)
+    ty_out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0:
+        return lid_out, dist_out, tx_out, ty_out
+    table = _nearest_table(ctx)
+    if table.lane_ids.size == 0:
+        return lid_out, dist_out, tx_out, ty_out
+    if headings is None:
+        compat = np.ones((n, table.lane_ids.shape[0]), dtype=bool)
+    else:
+        h = np.asarray(headings, dtype=np.float64).reshape(-1)
+        compat = np.zeros((n, table.lane_ids.shape[0]), dtype=bool)
+        ok_h = np.isfinite(h)
+        if np.any(ok_h):
+            hx = np.cos(h[ok_h])[:, None]
+            hy = np.sin(h[ok_h])[:, None]
+            compat[ok_h] = (
+                table.dirx[None, :] * hx + table.diry[None, :] * hy
+                >= float(np.cos(float(max_angle_rad))) - 1e-9
+            )
+    # process in chunks to keep memory bounded
+    chunk = max(1, int(2_000_000 // max(1, table.lane_ids.shape[0])))
+    for lo in range(0, n, chunk):
+        hi = min(n, lo + chunk)
+        p = pts[lo:hi]
+        finite_p = np.isfinite(p).all(axis=1)
+        if not bool(np.any(finite_p)):
+            continue
+        starts = table.starts[None, :, :]
+        vecs = table.vecs[None, :, :]
+        l2 = table.l2[None, :]
+        delta = p[:, None, :] - starts
+        t = np.clip(
+            (delta[:, :, 0] * vecs[:, :, 0] + delta[:, :, 1] * vecs[:, :, 1])
+            / l2,
+            0.0,
+            1.0,
+        )
+        closest = starts + t[:, :, None] * vecs
+        diff = p[:, None, :] - closest
+        dist2 = diff[:, :, 0] * diff[:, :, 0] + diff[:, :, 1] * diff[:, :, 1]
+        allowed = compat[lo:hi] & finite_p[:, None]
+        dist2 = np.where(allowed, dist2, np.inf)
+        best = np.argmin(dist2, axis=1)
+        rows = np.arange(hi - lo)
+        best_d2 = dist2[rows, best]
+        ok = np.isfinite(best_d2) & (
+            best_d2 <= float(max_distance_m) ** 2 + 1e-9
+        )
+        if bool(np.any(ok)):
+            r_idx = rows[ok]
+            c_idx = best[ok]
+            lid_out[lo + r_idx] = table.lane_ids[c_idx]
+            dist_out[lo + r_idx] = np.sqrt(
+                np.maximum(0.0, best_d2[ok])
+            )
+            tx_out[lo + r_idx] = table.dirx[c_idx]
+            ty_out[lo + r_idx] = table.diry[c_idx]
+    return lid_out, dist_out, tx_out, ty_out
+
+
+def nearest_lane_match(
+    ctx: ScenarioContext,
+    point: np.ndarray,
+    heading: float | None,
+    *,
+    max_distance_m: float = 8.0,
+    max_angle_rad: float = np.deg2rad(75.0),
+) -> tuple[int, float]:
+    """Nearest compatible lane id and its centreline distance."""
+    lid, dist, _tx, _ty = nearest_lane_geometry(
+        ctx,
+        point,
+        heading,
+        max_distance_m=max_distance_m,
+        max_angle_rad=max_angle_rad,
+    )
+    return lid, dist
+
+
+def nearest_lane_id(
+    ctx: ScenarioContext,
+    point: np.ndarray,
+    heading: float | None,
+    *,
+    max_distance_m: float = 8.0,
+    max_angle_rad: float = np.deg2rad(75.0),
+) -> int:
+    """Nearest map lane with a compatible travel direction (lightweight)."""
+    lid, _dist = nearest_lane_match(
+        ctx,
+        point,
+        heading,
+        max_distance_m=max_distance_m,
+        max_angle_rad=max_angle_rad,
+    )
+    return lid
+
+
+__all__ = ["Beside", "LanePath", "lane_path", "nearest_lane_geometry", "nearest_lane_id", "nearest_lane_match", "path_beside"]
