@@ -38,6 +38,8 @@ class RejectionReason(StrEnum):
     STILL_FIRST = "still_first"
     # Continuing as before would not overlap or pass within the near gap.
     NOT_NEAR = "not_near"
+    # The vehicle was still far from the place where the pedestrian crosses.
+    TOO_FAR = "too_far"
     # The wait is shorter than the required one second.
     WAIT_TOO_SHORT = "wait_too_short"
     # Waiting continued after the other agent had already passed.
@@ -187,6 +189,12 @@ class EvidenceConfig:
     # Arriving this soon after the other has left still calls for slowing
     # down, and only a change that adds this much more counts as making room.
     settled_gap_s: float = 1.0
+    # A driver letting somebody walk or cycle across comes up to the crossing
+    # place.  Among waits that also had a short PET, 91% (straight on) and 86-90%
+    # (turning) ended within 8 m; waits farther back are for the stop line, a
+    # signal or a queue.  A driver who is still rolling reacts earlier, by
+    # ``near_gap_s`` of travel.
+    vru_wait_max_gap_m: float = 8.0
     min_gap_gain_s: float = 0.3
     reaction_grace_s: float = 1.0
     signal_release_grace_s: float = 1.0

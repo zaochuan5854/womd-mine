@@ -610,6 +610,18 @@ def build_cross_intersection_map(
     )
 
 
+def build_open_area_map() -> MapData:
+    """Off-road open area (parking lot / private road) with no lanes."""
+    return MapData(
+        lanes={},
+        stop_signs=[],
+        crosswalks={},
+        driveways={},
+        road_edges=[],
+        road_lines=[],
+    )
+
+
 def build_two_lane_road_map() -> MapData:
     """Straight East-bound two-lane road (left lane y=+OFFSET, right y=-OFFSET)."""
     xs = np.array([-ARM_LENGTH, 0.0, ARM_LENGTH])
