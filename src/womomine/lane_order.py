@@ -21,6 +21,7 @@ adjacent lane is still excluded even if its body edge touches the queried lane.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -570,7 +571,7 @@ def _neighbours_in_lane_range_impl(
             heading = float(other_headings[k])
             bx, by = float(xy_o[k, 0]), float(xy_o[k, 1])
             best: tuple[float, float, float] | None = None
-            for clid, sprep, offset in chain_info:
+            for _clid, sprep, offset in chain_info:
                 if (
                     bx < sprep.minx - pad
                     or bx > sprep.maxx + pad

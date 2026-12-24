@@ -267,29 +267,9 @@ def _segment_cost_matrix(
     contribute the constant ``outlier_cost``. Segments whose slope exceeds
     ``max_slope`` per step (physical acceleration limit) are forbidden.
     """
-    p_w, p_wy, p_wyy, p_wk, p_wkk, p_wky, p_ign = pref
-    ii, jj, _ = _tri_indices(m)
-    sw = p_w[jj + 1] - p_w[ii]
-    swy = p_wy[jj + 1] - p_wy[ii]
-    swyy = p_wyy[jj + 1] - p_wyy[ii]
-    swk = p_wk[jj + 1] - p_wk[ii]
-    swkk = p_wkk[jj + 1] - p_wkk[ii]
-    swky = p_wky[jj + 1] - p_wky[ii]
-    sign = p_ign[jj + 1] - p_ign[ii]
-    safe_w = np.where(sw > 0.0, sw, 1.0)
-    centered_y = swyy - swy * swy / safe_w
-    cov = swky - swk * swy / safe_w
-    var = swkk - swk * swk / safe_w
-    has_slope = (sw >= 2.0) & (var > 0.0)
-    safe_var = np.where(has_slope, var, 1.0)
-    slope = np.where(has_slope, cov / safe_var, 0.0)  # per step
-    sse = np.where(sw >= 2.0, centered_y - cov * slope, 0.0)
-    bad_slope = has_slope & (np.abs(slope) > max_slope + 1e-9)
-    costs = np.full((m, m), np.inf)
-    vals = np.maximum(sse, 0.0) + outlier_cost * sign + penalty
-    vals = np.where(bad_slope, np.inf, vals)
-    costs[ii, jj] = vals
-    return costs
+    return kinematics.segment_cost_matrix(
+        m, pref, float(penalty), float(outlier_cost), float(max_slope)
+    )
 
 
 def _dp_endpoints(
@@ -397,6 +377,25 @@ def _merge_similar_segments(
 ) -> list[list[object]]:
     """Merge adjacent moving segments whose slopes cannot be told apart."""
     changed = True
+    stats_cache: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+    accel_cache: dict[tuple[int, float], float] = {}
+
+    def line_stats(a: int, b: int) -> tuple[float, float, float, float]:
+        key = (a, b)
+        hit = stats_cache.get(key)
+        if hit is None:
+            hit = _wline_stats(a, b, pref)
+            stats_cache[key] = hit
+        return hit
+
+    def accel_se(n_span: int, n_active: float) -> float:
+        key = (n_span, n_active)
+        hit = accel_cache.get(key)
+        if hit is None:
+            hit = _se_accel(n_span, n_active, sigma, dt)
+            accel_cache[key] = hit
+        return hit
+
     while changed and len(segments) > 1:
         changed = False
         out: list[list[object]] = [segments[0][:]]
@@ -405,14 +404,14 @@ def _merge_similar_segments(
             if (not prev[2]) and (not seg[2]):
                 a0, b0 = int(prev[0]), int(prev[1])
                 a1, b1 = int(seg[0]), int(seg[1])
-                v0a, v0b, _, na0 = _wline_stats(a0, b0, pref)
-                v1a, v1b, _, na1 = _wline_stats(a1, b1, pref)
+                v0a, v0b, _, na0 = line_stats(a0, b0)
+                v1a, v1b, _, na1 = line_stats(a1, b1)
                 n0 = b0 - a0 + 1
                 n1 = b1 - a1 + 1
                 acc0 = (v0b - v0a) / ((b0 - a0) * dt) if b0 > a0 else 0.0
                 acc1 = (v1b - v1a) / ((b1 - a1) * dt) if b1 > a1 else 0.0
-                se0 = _se_accel(n0, na0, sigma, dt) * (n0 - 1) * dt if n0 > 1 else float("inf")
-                se1 = _se_accel(n1, na1, sigma, dt) * (n1 - 1) * dt if n1 > 1 else float("inf")
+                se0 = accel_se(n0, na0) * (n0 - 1) * dt if n0 > 1 else float("inf")
+                se1 = accel_se(n1, na1) * (n1 - 1) * dt if n1 > 1 else float("inf")
                 z0 = abs(v0b - v0a) / se0 if np.isfinite(se0) and se0 > 0 else 0.0
                 z1 = abs(v1b - v1a) / se1 if np.isfinite(se1) and se1 > 0 else 0.0
                 steady0 = z0 < steady_z
@@ -422,8 +421,8 @@ def _merge_similar_segments(
                     same = True
                 elif (not steady0) and (not steady1) and (acc0 * acc1 > 0.0):
                     diff_se = np.hypot(
-                        _se_accel(n0, na0, sigma, dt),
-                        _se_accel(n1, na1, sigma, dt),
+                        accel_se(n0, na0),
+                        accel_se(n1, na1),
                     )
                     if np.isfinite(diff_se) and abs(acc0 - acc1) <= merge_z * diff_se:
                         same = True
@@ -486,7 +485,6 @@ def _solve_continuous_spline(
 
     Returns knot values (zero at stops) and the active-sample SSE.
     """
-    n_seg = len(segments)
     z, sse = kinematics.continuous_spline_solve(y, active_mask, segments, pref)
     return z, float(sse)
 
@@ -504,18 +502,7 @@ def _continuous_fit(
     """
     if pref is None:
         pref = _prefixes(y, active_mask.astype(np.float64))
-    z, _ = _solve_continuous_spline(y, segments, active_mask, pref)
-    pred = np.zeros(y.size, dtype=np.float64)
-    seg_idx = 0
-    for t in range(int(y.size)):
-        while seg_idx + 1 < len(segments) and t > int(segments[seg_idx][1]):
-            seg_idx += 1
-        a, b = int(segments[seg_idx][0]), int(segments[seg_idx][1])
-        if b <= a:
-            pred[t] = z[seg_idx]
-        else:
-            frac = (t - a) / float(b - a)
-            pred[t] = z[seg_idx] * (1.0 - frac) + z[seg_idx + 1] * frac
+    z, pred = kinematics.continuous_spline_fit(y, active_mask, segments, pref)
     return z, pred.tolist()
 
 
@@ -642,20 +629,16 @@ def _fit_objective(
     ignored_count: int = 0,
 ) -> float:
     """Continuous-spline objective used to compare boundary placements."""
-    z, sse = _solve_continuous_spline(y, segments, active_mask, pref)
-    violation = 0.0
-    for r, seg in enumerate(segments):
-        a, b, is_stop = int(seg[0]), int(seg[1]), bool(seg[2])
-        if not is_stop and b > a:
-            accel = (float(z[r + 1]) - float(z[r])) / ((b - a) * dt)
-            excess = abs(accel) - max_accel
-            if excess > 0.0:
-                violation += excess * excess
-    return (
-        sse
-        + outlier_cost * int(ignored_count)
-        + penalty * len(segments)
-        + 1.0e4 * violation
+    return kinematics.continuous_spline_objective(
+        y,
+        active_mask,
+        segments,
+        pref,
+        float(penalty),
+        float(outlier_cost),
+        float(max_accel),
+        float(dt),
+        int(ignored_count),
     )
 
 

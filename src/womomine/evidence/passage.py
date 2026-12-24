@@ -54,6 +54,14 @@ def _memo(ctx: Any, key: Any, compute: Any) -> Any:
     return compute()
 
 
+def _prepared_region(ctx: Any, region: Polygon) -> Any:
+    return _memo(
+        ctx,
+        ("evidence.prepared_region", _region_key(region)),
+        lambda: geometry.prepare_polygon(region),
+    )
+
+
 def agent_route(ctx: Any, agent: int, supplied: Any = None) -> np.ndarray | None:
     """Agent path: supplied route, otherwise observation extended by lane paths."""
     supplied_pts = extract_points(supplied)
@@ -131,6 +139,8 @@ def agent_geometry(
     agent: int,
     region: Polygon,
     cfg: EvidenceConfig,
+    *,
+    is_subject: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Body-box occupancy of the region and distance from it at each step."""
     interp = ctx.interp
@@ -144,6 +154,7 @@ def agent_geometry(
         float(width),
         float(cfg.area_eps_m2),
         float(cfg.max_gap_s),
+        bool(is_subject),
     )
 
     def compute() -> tuple[np.ndarray, np.ndarray]:
@@ -152,7 +163,7 @@ def agent_geometry(
         steps, xy, heading = _agent_poses(interp, int(agent))
         if steps.size == 0:
             return (inside, dist)
-        rings = geometry.prepare_polygon(region)
+        rings = _prepared_region(ctx, region)
         if rings is None:
             vertices = kinematics.oriented_box_vertices(xy, heading, length, width)
             boxes = np.asarray(shapely.polygons(vertices), dtype=object)
@@ -173,8 +184,14 @@ def agent_geometry(
                     shapely.distance(boxes[dist_mask], region), dtype=np.float64
                 )
             return (inside, dist)
-        areas, dists = geometry.polygon_boxes_geometry(
-            rings, xy, heading, 0.5 * length, 0.5 * width
+        speeds = _fitted_speed_series(ctx, int(agent))[steps]
+        max_eta = cfg.subject_eta_s if is_subject else cfg.opponent_eta_s
+        safe_speed = np.where(np.isfinite(speeds), np.maximum(speeds, 0.0), 0.0)
+        cutoffs = max_eta * safe_speed + 1.0
+        if is_subject:
+            cutoffs = np.maximum(cutoffs, float(cfg.subject_near_m) + 1.0)
+        areas, dists = geometry.polygon_boxes_geometry_limited(
+            rings, xy, heading, 0.5 * length, 0.5 * width, cutoffs
         )
         hit_mask = areas > cfg.area_eps_m2
         inside[steps[hit_mask]] = True
@@ -210,8 +227,22 @@ def _boundary_fraction(
     cfg: EvidenceConfig,
     *,
     entering: bool,
+    rings: Any = None,
 ) -> float:
-    rings = geometry.prepare_polygon(region)
+    if rings is None:
+        rings = geometry.prepare_polygon(region)
+    if rings is not None:
+        return geometry.boundary_fraction(
+            interp.xy[agent],
+            interp.heading[agent],
+            t_out,
+            t_in,
+            rings,
+            0.5 * length,
+            0.5 * width,
+            cfg.area_eps_m2,
+            entering,
+        )
     lo, hi = (0.0, 1.0)
     for _ in range(12):
         mid = 0.5 * (lo + hi)
@@ -219,7 +250,7 @@ def _boundary_fraction(
         hit = False
         if pose is not None:
             if rings is not None:
-                area, _d = geometry.polygon_box_geometry(
+                area = geometry.polygon_box_area(
                     rings, pose[0], pose[1], 0.5 * length, 0.5 * width
                 )
                 hit = area > cfg.area_eps_m2
@@ -280,6 +311,8 @@ def _route_boxes_overlap(
     length: float,
     width: float,
     cfg: EvidenceConfig,
+    *,
+    rings: Any = None,
 ) -> list[tuple[float, bool]]:
     total = geometry.polyline_length(route_pts)
     lo = max(0.0, min(s0, s1))
@@ -288,7 +321,8 @@ def _route_boxes_overlap(
         return []
     n = max(2, int(np.ceil((hi - lo) / cfg.route_sample_m)) + 1)
     ss = np.linspace(lo, hi, n)
-    rings = geometry.prepare_polygon(region)
+    if rings is None:
+        rings = geometry.prepare_polygon(region)
     if rings is None:
         line = LineString(route_pts)
         out: list[tuple[float, bool]] = []
@@ -326,7 +360,7 @@ def _route_boxes_overlap(
     hits = np.zeros(n, dtype=bool)
     idx = np.flatnonzero(candidate)
     if idx.size:
-        areas, _d = geometry.polygon_boxes_geometry(
+        areas = geometry.polygon_boxes_area(
             rings, p[idx], headings[idx], 0.5 * length, 0.5 * width
         )
         hits[idx] = areas > cfg.area_eps_m2
@@ -364,9 +398,29 @@ def route_region_profile(
     )
 
     def compute() -> RouteRegionProfile | None:
+        rings = _prepared_region(ctx, region)
+        if rings is not None:
+            s_enter, s_exit, total = geometry.route_region_span(
+                route_pts,
+                0.0,
+                geometry.polyline_length(route_pts),
+                rings,
+                0.5 * length,
+                0.5 * width,
+                cfg.route_sample_m,
+                cfg.area_eps_m2,
+            )
+            return RouteRegionProfile(s_enter, s_exit, total)
         total = geometry.polyline_length(route_pts)
         samples = _route_boxes_overlap(
-            route_pts, 0.0, total, region, length, width, cfg
+            route_pts,
+            0.0,
+            total,
+            region,
+            length,
+            width,
+            cfg,
+            rings=rings,
         )
         hits = [s for s, hit in samples if hit]
         if not hits:
@@ -479,6 +533,7 @@ def passage_interval(
         valid = np.asarray(interp.valid[agent], dtype=bool)
         runs = true_runs(inside_arr & valid)
         length, width = agent_size(ctx.scenario.agents, agent)
+        rings = _prepared_region(ctx, region)
         if runs:
             a, b = runs[0]
             before = np.flatnonzero(valid[:a])
@@ -487,7 +542,16 @@ def passage_interval(
             else:
                 p = int(before[-1])
                 frac = _boundary_fraction(
-                    interp, agent, p, a, region, length, width, cfg, entering=True
+                    interp,
+                    agent,
+                    p,
+                    a,
+                    region,
+                    length,
+                    width,
+                    cfg,
+                    entering=True,
+                    rings=rings,
                 )
                 start = p + frac * (a - p)
             after = np.flatnonzero(valid[b + 1 :])
@@ -496,7 +560,16 @@ def passage_interval(
             if after.size:
                 n = b + 1 + int(after[0])
                 frac = _boundary_fraction(
-                    interp, agent, n, b, region, length, width, cfg, entering=False
+                    interp,
+                    agent,
+                    n,
+                    b,
+                    region,
+                    length,
+                    width,
+                    cfg,
+                    entering=False,
+                    rings=rings,
                 )
                 end = b + frac * (n - b)
                 end_basis = "observed"
@@ -526,45 +599,34 @@ def condition_mask(
 ) -> np.ndarray:
     interp = ctx.interp
     valid = np.asarray(interp.valid[agent], dtype=bool)
-    cond = np.zeros(N_STEPS, dtype=bool)
     max_eta = cfg.subject_eta_s if is_subject else cfg.opponent_eta_s
     centroid = region.centroid
     cx, cy = (float(centroid.x), float(centroid.y))
-    end = passage.end if passage is not None else None
-    start_obs = passage.start if passage is not None and passage.start_basis == "observed" else None
-    idx = np.flatnonzero(valid)
-    if idx.size == 0:
-        return cond
-    t = idx.astype(np.float64)
-    inside_idx = np.asarray(inside, dtype=bool)[idx]
-    dist_idx = np.asarray(dist, dtype=np.float64)[idx]
-    not_after_end = np.ones(idx.size, dtype=bool)
-    if end is not None:
-        not_after_end = t <= float(end) + 1e-09
-    result = inside_idx.copy()
-    near = dist_idx <= cfg.subject_near_m + 1e-09 if is_subject else np.zeros(idx.size, dtype=bool)
-    result |= not_after_end & near
-    xy = np.asarray(interp.xy[agent, idx], dtype=np.float64)
-    vel = np.asarray(interp.vel[agent, idx], dtype=np.float64)
-    finite = np.isfinite(xy).all(axis=1) & np.isfinite(vel).all(axis=1)
-    fitted = _fitted_speed_series(ctx, agent)[idx]
-    speed = np.where(np.isfinite(fitted), fitted, 0.0)
-    toward = (cx - xy[:, 0]) * vel[:, 0] + (cy - xy[:, 1]) * vel[:, 1] > 0.0
-    eta = (
-        finite
-        & (speed > cfg.eta_min_speed_mps)
-        & toward
-        & np.isfinite(dist_idx)
-        & (dist_idx / np.where(speed > 0.0, speed, 1.0) <= max_eta + 1e-09)
+    has_end = passage is not None and passage.end is not None
+    end = float(passage.end) if has_end else 0.0
+    has_start = (
+        passage is not None and passage.start_basis == "observed"
     )
-    result |= not_after_end & eta
-    if start_obs is not None:
-        start_cond = (
-            not_after_end & (start_obs >= t - 1e-09) & ((start_obs - t) * cfg.dt <= max_eta + 1e-09)
-        )
-        result |= start_cond
-    cond[idx] = result
-    return cond
+    start_obs = float(passage.start) if has_start else 0.0
+    return geometry.condition_mask_series(
+        valid,
+        inside,
+        dist,
+        _fitted_speed_series(ctx, int(agent)),
+        interp.xy[agent],
+        interp.vel[agent],
+        has_end,
+        end,
+        has_start,
+        start_obs,
+        cx,
+        cy,
+        cfg.subject_near_m,
+        max_eta,
+        cfg.eta_min_speed_mps,
+        cfg.dt,
+        is_subject,
+    )
 
 
 def _route_body_polygon(
@@ -607,17 +669,15 @@ def paths_overlap(
             or float(np.max(b_pts[:, 1])) + hb < float(np.min(a_pts[:, 1])) - ha
         ):
             return False
-        if (
-            LineString(a_pts).distance(LineString(b_pts)) > 0.5 * (ws + wo) + 1e-9
-        ):
+        la = LineString(a_pts)
+        lb = LineString(b_pts)
+        if la.distance(lb) > 0.5 * (ws + wo) + 1e-9:
             return False
         # A proper interior crossing lies at least one body half-width from
         # every path end: both buffers then contain the same disk around the
         # crossing, whose area is far above the overlap threshold.
         r_safe = 0.99 * min(ha, hb)
         if r_safe >= 0.02 and math.pi * r_safe * r_safe > cfg.path_overlap_min_area_m2:
-            la = LineString(a_pts)
-            lb = LineString(b_pts)
             inter = la.intersection(lb)
             if not inter.is_empty and inter.geom_type in ("Point", "MultiPoint"):
                 pts = [inter] if inter.geom_type == "Point" else list(inter.geoms)

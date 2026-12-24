@@ -135,10 +135,9 @@ def _crossing_time(
         return None
     if distance <= 0.0:
         return t0
-    hit = np.flatnonzero(s_profile >= distance - 1e-9)
-    if hit.size == 0:
+    i = int(np.searchsorted(s_profile, distance - 1e-9, side="left"))
+    if i >= s_profile.shape[0]:
         return None
-    i = int(hit[0])
     if i == 0:
         return float(times[0])
     s_prev = float(s_profile[i - 1])
@@ -359,7 +358,9 @@ def _pair_timing_compute(
         ctx, opponent, model_opponent_route, region_poly, config
     )
 
-    inside_s, dist_s = agent_geometry(ctx, subject, region_poly, config)
+    inside_s, dist_s = agent_geometry(
+        ctx, subject, region_poly, config, is_subject=True
+    )
     inside_o, dist_o = agent_geometry(ctx, opponent, region_poly, config)
     subj_pass = passage_interval(
         ctx, subject, region_poly, inside_s, subject_route_pts, config

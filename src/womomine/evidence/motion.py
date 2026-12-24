@@ -187,14 +187,40 @@ def free_profile(
         return None
     t0 = int(max(0, min(N_STEPS - 1, int(t0))))
     horizon_s = max(0.1, float(horizon_s))
+    agent_i = int(agent)
+    agent_type = int(ctx.scenario.agents.types[agent_i])
+    cfg_values = _config_values(cfg, _FREE_PROFILE_CONFIG_FIELDS)
+    route_readonly = isinstance(route, np.ndarray) and not route.flags.writeable
+    fast_cache = None
+    fast_key = None
+    if route_readonly:
+        fast_cache = getattr(ctx, "_free_profile_fast_cache", None)
+        if fast_cache is None:
+            fast_cache = {}
+            try:
+                ctx._free_profile_fast_cache = fast_cache
+            except Exception:
+                fast_cache = None
+        if fast_cache is not None:
+            fast_key = (
+                id(route),
+                agent_i,
+                t0,
+                round(horizon_s, 3),
+                agent_type,
+                cfg_values,
+            )
+            hit = fast_cache.get(fast_key)
+            if hit is not None and hit[0] is route:
+                return hit[1]
     key = (
         "evidence.free_profile",
-        int(agent),
+        agent_i,
         route,
         t0,
         round(horizon_s, 3),
-        int(ctx.scenario.agents.types[agent]),
-        _config_values(cfg, _FREE_PROFILE_CONFIG_FIELDS),
+        agent_type,
+        cfg_values,
     )
 
     def compute() -> FreeProfile | None:
@@ -243,7 +269,10 @@ def free_profile(
             curve_limited=np.asarray(motion.curve_limited, dtype=bool),
         )
 
-    return _memo(ctx, key, compute)
+    result = _memo(ctx, key, compute)
+    if fast_cache is not None and fast_key is not None:
+        fast_cache[fast_key] = (route, result)
+    return result
 
 
 def _agent_lanes(ctx: Any, agent: int) -> list[int]:
@@ -500,8 +529,8 @@ def _leader_masks(
     speed_a = np.where(np.isfinite(speed_a), np.maximum(speed_a, 0.0), 0.0)
     route_s_a = None
     route_bbox = None
-    route_prep = None
-    if route_pts is not None and route_pts.shape[0] >= 2:
+    route_has_pts = route_pts is not None and route_pts.shape[0] >= 2
+    if route_has_pts:
         s_arr, _ = route_projection(ctx, agent_i, route_pts)
         route_s_a = s_arr[steps]
         margin = cfg.leader_max_gap_m + cfg.leader_route_lateral_m + 5.0
@@ -510,9 +539,6 @@ def _leader_masks(
             float(np.max(route_pts[:, 0])) + margin,
             float(np.min(route_pts[:, 1])) - margin,
             float(np.max(route_pts[:, 1])) + margin,
-        )
-        route_prep = geometry.prepare_polyline(
-            route_pts, assume_finite=True, need_bounds=False, need_headings=False
         )
     lane_a = None
     track_fn = getattr(ctx, "lane_track", None)
@@ -553,16 +579,7 @@ def _leader_masks(
     sel = np.concatenate((np.asarray([agent_i], dtype=np.int64), candidates))
     vel_sel = np.asarray(interp.vel[sel][:, steps, :], dtype=np.float64)
     heading_sel = np.asarray(interp.heading[sel][:, steps], dtype=np.float64)
-    vel_finite = np.isfinite(vel_sel).all(axis=2)
-    vel_norm = np.linalg.norm(np.where(vel_finite[..., None], vel_sel, 0.0), axis=2)
-    use_vel = vel_finite & (vel_norm >= 0.3)
-    heading_finite = np.isfinite(heading_sel)
-    safe_norm = np.where(use_vel, vel_norm, 1.0)
-    vel_dir = vel_sel / safe_norm[..., None]
-    head_dir = np.stack([np.cos(heading_sel), np.sin(heading_sel)], axis=-1)
-    dirs_sel = np.where(use_vel[..., None], vel_dir, head_dir)
-    dir_ok_sel = use_vel | heading_finite
-    dirs_sel = np.where(dir_ok_sel[..., None], dirs_sel, 0.0)
+    dirs_sel, dir_ok_sel = geometry.leader_directions(vel_sel, heading_sel)
     dirs_a = dirs_sel[0]
     dir_ok_a = dir_ok_sel[0]
     ok_c = valid_all[candidates]
@@ -572,11 +589,11 @@ def _leader_masks(
     matched = np.zeros((n_cand, n_steps), dtype=bool)
     route_same = np.zeros((n_cand, n_steps), dtype=bool)
 
-    if route_pts is not None and route_s_a is not None and route_prep is not None:
+    if route_has_pts and route_s_a is not None:
         rows, cols = np.nonzero(ok_c)
         if rows.size:
-            s_flat, d_flat, _seg = geometry.project_polyline_many(
-                route_pts, xy_c[rows, cols]
+            s_flat, d_flat = geometry.project_polyline_many_within(
+                route_pts, xy_c[rows, cols], cfg.leader_route_lateral_m
             )
             gap = s_flat - route_s_a[cols]
             safe_sp = np.where(speed_a > 0.5, speed_a, 1.0)
@@ -593,6 +610,12 @@ def _leader_masks(
             ahead_rows = np.flatnonzero(ahead)
             if ahead_rows.size:
                 idx = ahead_rows
+                route_prep = geometry.prepare_polyline(
+                    route_pts,
+                    assume_finite=True,
+                    need_bounds=False,
+                    need_headings=False,
+                )
                 tx, ty, tan_valid = geometry.prepared_tangents(route_prep, s_flat[idx])
                 dot = tx * dirs_c[rows[idx], cols[idx], 0] + ty * dirs_c[
                     rows[idx], cols[idx], 1
@@ -605,10 +628,28 @@ def _leader_masks(
                 tight_rows = taken[tight]
                 route_same[rows[tight_rows], cols[tight_rows]] = True
 
+    straight_ok, tight = geometry.leader_geometric_masks(
+        xy_c,
+        dirs_c,
+        dir_ok_c,
+        ok_c,
+        xy_a,
+        dirs_a,
+        dir_ok_a,
+        speed_a,
+        cfg.leader_min_ahead_m,
+        cfg.leader_max_gap_m,
+        cfg.leader_max_headway_s,
+        cfg.leader_lateral_m,
+        cfg.leader_same_lane_tight_m,
+        cfg.leader_same_direction_rad,
+    )
     lane_c = np.full((n_cand, n_steps), -1, dtype=np.int64)
     if lane_a is not None and callable(track_fn):
         lane_a_steps = lane_a[steps]
-        for ci, other in enumerate(candidates.tolist()):
+        need_track = np.any(matched | straight_ok, axis=1)
+        for ci in np.flatnonzero(need_track).tolist():
+            other = int(candidates[ci])
             try:
                 lane_o = np.asarray(
                     getattr(track_fn(other), "lane_id", np.full(N_STEPS, -1)),
@@ -622,26 +663,6 @@ def _leader_masks(
     else:
         has_lane = np.zeros((n_cand, n_steps), dtype=bool)
         same_lane = np.zeros((n_cand, n_steps), dtype=bool)
-    rel = xy_c - xy_a[None, :, :]
-    lon = rel[:, :, 0] * dirs_a[None, :, 0] + rel[:, :, 1] * dirs_a[None, :, 1]
-    lat = np.abs(
-        dirs_a[None, :, 0] * rel[:, :, 1] - dirs_a[None, :, 1] * rel[:, :, 0]
-    )
-    dot = np.sum(dirs_a[None, :, :] * dirs_c, axis=2)
-    angle = np.arccos(np.clip(dot, -1.0, 1.0))
-    same_dir = ok_c & dir_ok_a[None, :] & dir_ok_c & (angle < cfg.leader_same_direction_rad)
-    safe_sp = np.where(speed_a > 0.5, speed_a, 1.0)
-    headway = np.where(lon > 0.0, lon / safe_sp[None, :], np.inf)
-    straight_ok = (
-        same_dir
-        & (lon > 0.0)
-        & (lat <= cfg.leader_lateral_m)
-        & (
-            (lon <= cfg.leader_max_gap_m)
-            | (headway <= cfg.leader_max_headway_s)
-        )
-    )
-    tight = lat <= cfg.leader_same_lane_tight_m
     allowed = same_lane | (~has_lane) | tight
     straight = straight_ok & allowed
     matched |= straight

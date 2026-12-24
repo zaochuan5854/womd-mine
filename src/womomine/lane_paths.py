@@ -12,7 +12,7 @@ is next to it (``lane_order``) are decided by its callers.
 
 from __future__ import annotations
 
-import math
+import contextlib
 import weakref
 from bisect import bisect_right
 from dataclasses import dataclass, field
@@ -146,6 +146,15 @@ class _LaneData:
         "_joined",
         "_paths",
         "_beside",
+        "_follow_preps",
+        "_follow_s",
+        "_branches",
+        "_succ",
+        "_pred",
+        "_raw",
+        "_len",
+        "_ranges",
+        "_lane_set",
     )
 
     def __init__(self, lanes: dict[int, object]) -> None:
@@ -158,6 +167,38 @@ class _LaneData:
         self._joined: dict[tuple[int, ...], LanePath] = {}
         self._paths: dict[tuple[int, float, float, bytes | None], LanePath] = {}
         self._beside: dict[tuple[Any, ...], Beside | None] = {}
+        self._follow_preps: dict[bytes, geometry.PreparedPolyline | None] = {}
+        self._follow_s: dict[bytes, np.ndarray | None] = {}
+        self._branches: dict[tuple[Any, ...], int | None] = {}
+        self._succ: dict[int, tuple[int, ...]] = {}
+        self._pred: dict[int, tuple[int, ...]] = {}
+        self._raw: dict[int, np.ndarray | None] = {}
+        self._len: dict[int, float] = {}
+        self._ranges: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+        self._lane_set = frozenset(lanes)
+
+    def raw_points(self, lane_id: int) -> np.ndarray | None:
+        lid = int(lane_id)
+        if lid in self._raw:
+            return self._raw[lid]
+        lane = self._lanes.get(lid)
+        pts: np.ndarray | None = None
+        if lane is not None:
+            arr = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
+            if arr.shape[0] >= 2 and np.isfinite(arr).all():
+                pts = np.ascontiguousarray(arr)
+        self._raw[lid] = pts
+        return pts
+
+    def length(self, lane_id: int) -> float:
+        lid = int(lane_id)
+        cached = self._len.get(lid)
+        if cached is not None:
+            return cached
+        pts = self.raw_points(lid)
+        total = 0.0 if pts is None else geometry.polyline_total_length(pts)
+        self._len[lid] = total
+        return total
 
     def get(self, lane_id: int) -> geometry.PreparedPolyline | None:
         lid = lane_id if type(lane_id) is int else int(lane_id)
@@ -165,12 +206,10 @@ class _LaneData:
             return self._cache[lid]
         except KeyError:
             pass
-        lane = self._lanes.get(lid)
+        pts = self.raw_points(lid)
         prep: geometry.PreparedPolyline | None = None
-        if lane is not None:
-            pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-            if pts.shape[0] >= 2 and np.isfinite(pts).all():
-                prep = geometry.prepare_polyline(np.ascontiguousarray(pts), assume_finite=True)
+        if pts is not None:
+            prep = geometry.prepare_polyline(pts, assume_finite=True)
         self._cache[lid] = prep
         return prep
 
@@ -206,9 +245,7 @@ class _LaneData:
         if lane is None:
             result: frozenset[int] = frozenset()
         else:
-            result = frozenset(
-                int(v) for v in lane.entry_lanes if int(v) in self._lanes
-            )
+            result = frozenset(lane.entry_lanes) & self._lane_set
         self._entries[lid] = result
         return result
 
@@ -221,17 +258,56 @@ class _LaneData:
         if lane is None:
             result: frozenset[int] = frozenset()
         else:
-            result = frozenset(
+            result = frozenset(lane.exit_lanes) & self._lane_set
+        self._exits[lid] = result
+        return result
+
+    def successors(self, lane_id: int) -> tuple[int, ...]:
+        lid = int(lane_id)
+        cached = self._succ.get(lid)
+        if cached is not None:
+            return cached
+        lane = self._lanes.get(lid)
+        if lane is None:
+            result: tuple[int, ...] = ()
+        else:
+            result = tuple(
                 int(v) for v in lane.exit_lanes if int(v) in self._lanes
             )
-        self._exits[lid] = result
+        self._succ[lid] = result
+        return result
+
+    def predecessors(self, lane_id: int) -> tuple[int, ...]:
+        lid = int(lane_id)
+        cached = self._pred.get(lid)
+        if cached is not None:
+            return cached
+        lane = self._lanes.get(lid)
+        if lane is None:
+            result: tuple[int, ...] = ()
+        else:
+            result = tuple(
+                int(v) for v in lane.entry_lanes if int(v) in self._lanes
+            )
+        self._pred[lid] = result
         return result
 
 
 class _LaneIndex:
     """Bounding boxes and lazily shared single-lane paths for screening."""
 
-    __slots__ = ("ids", "paths", "minx", "maxx", "miny", "maxy", "_lane_data", "by_id")
+    __slots__ = (
+        "ids",
+        "paths",
+        "minx",
+        "maxx",
+        "miny",
+        "maxy",
+        "_lane_data",
+        "by_id",
+        "_flat",
+        "_flat_prepared",
+    )
 
     def __init__(
         self,
@@ -241,6 +317,7 @@ class _LaneIndex:
         miny: np.ndarray,
         maxy: np.ndarray,
         lane_data: _LaneData,
+        flat: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> None:
         self.ids = ids
         self.paths: list[LanePath | None] = [None] * len(ids)
@@ -250,6 +327,8 @@ class _LaneIndex:
         self.maxy = maxy
         self._lane_data = lane_data
         self.by_id = {int(lid): i for i, lid in enumerate(ids)}
+        self._flat: tuple[np.ndarray, np.ndarray] | None = flat
+        self._flat_prepared: tuple[Any, ...] | None = None
 
     def find(self, lane_id: int) -> int | None:
         return self.by_id.get(int(lane_id))
@@ -268,20 +347,59 @@ class _LaneIndex:
         return single
 
     def candidates(self, qx: float, qy: float, pad: float) -> np.ndarray:
-        mask = (
-            (qx >= self.minx - pad)
-            & (qx <= self.maxx + pad)
-            & (qy >= self.miny - pad)
-            & (qy <= self.maxy + pad)
+        return geometry.lane_index_candidates(
+            self.minx, self.maxx, self.miny, self.maxy, qx, qy, pad
         )
-        return np.flatnonzero(mask)
+
+    def flat_geometry(self) -> tuple[np.ndarray, np.ndarray]:
+        cached = self._flat
+        if cached is not None:
+            return cached
+        chunks: list[np.ndarray] = []
+        offsets = np.zeros(len(self.ids) + 1, dtype=np.int64)
+        count = 0
+        for i, lid in enumerate(self.ids):
+            pts = self._lane_data.raw_points(int(lid))
+            if pts is None:
+                offsets[i + 1] = count
+                continue
+            chunks.append(pts)
+            count += pts.shape[0]
+            offsets[i + 1] = count
+        if chunks:
+            flat = np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float64)
+        else:
+            flat = np.zeros((0, 2), dtype=np.float64)
+        result = (flat, offsets)
+        self._flat = result
+        return result
+
+    def flat_prepared(self) -> tuple[Any, ...]:
+        cached = self._flat_prepared
+        if cached is not None:
+            return cached
+        pts, offsets = self.flat_geometry()
+        tables = geometry.prepare_lane_index_flat(pts, offsets)
+        result = (pts, offsets, *tables)
+        self._flat_prepared = result
+        total = tables[7]
+        lengths = self._lane_data._len
+        for i, lid in enumerate(self.ids):
+            lengths.setdefault(int(lid), float(total[i]))
+        return result
 
 
 def _lane_data(ctx: ScenarioContext) -> _LaneData:
-    return ctx.memo(
+    cached = getattr(ctx, "_lane_paths_data", None)
+    if cached is not None:
+        return cached
+    data = ctx.memo(
         ("lane_paths.lane_data",),
         lambda: _LaneData(ctx.scenario.map.lanes),
     )
+    with contextlib.suppress(Exception):
+        ctx._lane_paths_data = data  # type: ignore[attr-defined]
+    return data
 
 
 _ARRAY_KEY_CACHE: dict[int, tuple[weakref.ref[Any], bytes]] = {}
@@ -353,13 +471,14 @@ def _follow_prepared(
         return None
     if follow_key is None:
         follow_key = _array_content_key(follow_pts)
-    key = ("lane_paths.follow_prepared", follow_key)
-    return ctx.memo(
-        key,
-        lambda: geometry.prepare_polyline(
-            follow_pts, assume_finite=True, need_bounds=False, need_headings=False
-        ),
+    cache = _lane_data(ctx)._follow_preps
+    if follow_key in cache:
+        return cache[follow_key]
+    result = geometry.prepare_polyline(
+        follow_pts, assume_finite=True, need_bounds=False, need_headings=False
     )
+    cache[follow_key] = result
+    return result
 
 
 def _follow_arclengths(
@@ -371,8 +490,12 @@ def _follow_arclengths(
         return None
     if follow_key is None:
         follow_key = _array_content_key(follow_pts)
-    key = ("lane_paths.follow_arclengths", follow_key)
-    return ctx.memo(key, lambda: geometry.polyline_arclengths(follow_pts, follow_pts)[0])
+    cache = _lane_data(ctx)._follow_s
+    if follow_key in cache:
+        return cache[follow_key]
+    result = geometry.polyline_arclengths(follow_pts, follow_pts)[0]
+    cache[follow_key] = result
+    return result
 
 
 def _clean_follow(follow: np.ndarray | None) -> np.ndarray | None:
@@ -434,37 +557,34 @@ def _choose_branch(
         return None
     if len(candidates) == 1:
         return int(candidates[0])
+    jx, jy = float(junction[0]), float(junction[1])
     if follow_key is None and follow_pts is not None:
         follow_key = _array_content_key(follow_pts)
     key = (
-        b"lane_paths.choose_branch\x00"
-        + (follow_key if follow_key is not None else b"")
-        + b"\x00"
-        + repr(
-            (
-                tuple(int(c) for c in candidates),
-                float(junction[0]),
-                float(junction[1]),
-                int(direction),
-                int(current_lane),
-            )
-        ).encode()
+        follow_key,
+        tuple(int(c) for c in candidates),
+        jx,
+        jy,
+        int(direction),
+        int(current_lane),
     )
-    return ctx.memo(
-        key,
-        lambda: _choose_branch_impl(
-            ctx,
-            candidates,
-            junction,
-            direction,
-            current_lane,
-            follow_pts,
-            follow_prep,
-            follow_s,
-            lane_data,
-            follow_key,
-        ),
+    cache = lane_data._branches
+    if key in cache:
+        return cache[key]
+    result = _choose_branch_impl(
+        ctx,
+        candidates,
+        junction,
+        direction,
+        current_lane,
+        follow_pts,
+        follow_prep,
+        follow_s,
+        lane_data,
+        follow_key,
     )
+    cache[key] = result
+    return result
 
 
 def _choose_branch_impl(
@@ -554,11 +674,15 @@ def _joined_path_compute(
     start_indices: list[int] = []
     count = 0
     last_pt: np.ndarray | None = None
+    raw_cache = data._raw
+    raw_points = data.raw_points
     for lid in lane_ids:
-        prep = data.get(int(lid))
-        if prep is None:
+        lid_i = int(lid)
+        pts = raw_cache.get(lid_i)
+        if pts is None:
+            pts = raw_points(lid_i)
+        if pts is None:
             continue
-        pts = prep.points
         if not chunks:
             ids.append(int(lid))
             start_indices.append(0)
@@ -566,10 +690,13 @@ def _joined_path_compute(
             count = len(pts)
             last_pt = pts[-1]
             continue
-        if last_pt is not None and math.hypot(
-            float(pts[0, 0]) - float(last_pt[0]),
-            float(pts[0, 1]) - float(last_pt[1]),
-        ) <= 1e-6:
+        if last_pt is not None:
+            ddx = float(pts[0, 0]) - float(last_pt[0])
+            ddy = float(pts[0, 1]) - float(last_pt[1])
+        else:
+            ddx = 1.0
+            ddy = 1.0
+        if ddx * ddx + ddy * ddy <= 1e-12:
             ids.append(int(lid))
             start_indices.append(count - 1)
             if len(pts) > 1:
@@ -584,7 +711,7 @@ def _joined_path_compute(
             last_pt = pts[-1]
     if not chunks:
         return LanePath(lane_ids=(), points=np.zeros((0, 2), dtype=np.float64), lane_start_s=())
-    points = np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float64).reshape(-1, 2)
+    points = np.concatenate(chunks, axis=0).reshape(-1, 2)
     prep = geometry.prepare_polyline(
         points, assume_finite=True, need_bounds=False, need_headings=False
     )
@@ -601,6 +728,7 @@ def lane_path(
     follow: np.ndarray | None = None,
     back_m: float = 120.0,
     ahead_m: float = 120.0,
+    follow_key: bytes | None = None,
 ) -> LanePath:
     """The path through ``lane_id``, continued both ways.
 
@@ -611,12 +739,15 @@ def lane_path(
     lanes = ctx.scenario.map.lanes
     start = int(lane_id)
     lane_data = _lane_data(ctx)
-    if start not in lanes or lane_data.get(start) is None:
+    if start not in lanes or lane_data.raw_points(start) is None:
         return LanePath(lane_ids=(), points=np.zeros((0, 2), dtype=np.float64), lane_start_s=())
-    follow_pts = _clean_follow(follow)
+    if follow_key is not None and follow is not None:
+        follow_pts = follow if isinstance(follow, np.ndarray) else np.asarray(follow, dtype=np.float64)
+    else:
+        follow_pts = _clean_follow(follow)
+        follow_key = _array_content_key(follow_pts) if follow_pts is not None else None
     back_val = float(back_m)
     ahead_val = float(ahead_m)
-    follow_key = _array_content_key(follow_pts) if follow_pts is not None else None
     key = (start, back_val, ahead_val, follow_key)
     cached = lane_data._paths.get(key)
     if cached is not None:
@@ -638,8 +769,6 @@ def _lane_path_impl(
     ahead_m: float,
     follow_key: bytes | None = None,
 ) -> LanePath:
-    lanes = ctx.scenario.map.lanes
-    get_lane = lane_data.get
     follow_prep = _follow_prepared(ctx, follow_pts, follow_key)
     follow_s = (
         _follow_arclengths(ctx, follow_pts, follow_key)
@@ -647,34 +776,48 @@ def _lane_path_impl(
         else None
     )
     visited: set[int] = {start}
+    successors = lane_data.successors
+    predecessors = lane_data.predecessors
+    raw_points = lane_data.raw_points
+    lane_length = lane_data.length
+    raw_cache = lane_data._raw
+    len_cache = lane_data._len
+    succ_cache = lane_data._succ
+    pred_cache = lane_data._pred
 
     # Forward continuation.
     fwd: list[int] = []
     cur = start
     remaining = max(0.0, float(ahead_m))
     while remaining > 1e-6:
-        lane = lanes.get(cur)
-        if lane is None:
+        succ_all = succ_cache.get(cur)
+        if succ_all is None:
+            succ_all = successors(cur)
+        if not succ_all:
             break
-        succ = []
-        for value in lane.exit_lanes:
-            nxt_id = int(value)
-            if nxt_id in lanes and nxt_id not in visited:
-                succ.append(nxt_id)
-        if not succ:
-            break
-        if len(succ) == 1:
-            nxt: int | None = succ[0]
+        if len(succ_all) == 1:
+            nxt: int | None = succ_all[0]
+            if nxt in visited:
+                break
         else:
-            cur_prep = get_lane(cur)
-            lane_end = cur_prep.points[-1] if cur_prep is not None else np.zeros(2)
-            nxt = _choose_branch(
-                ctx, succ, lane_end, +1, cur, follow_pts, follow_prep, follow_s, lane_data, follow_key
-            )
+            succ = [v for v in succ_all if v not in visited]
+            if not succ:
+                break
+            if len(succ) == 1:
+                nxt = succ[0]
+            else:
+                cur_pts = raw_cache.get(cur)
+                if cur_pts is None:
+                    cur_pts = raw_points(cur)
+                lane_end = cur_pts[-1] if cur_pts is not None else np.zeros(2)
+                nxt = _choose_branch(
+                    ctx, succ, lane_end, +1, cur, follow_pts, follow_prep, follow_s, lane_data, follow_key
+                )
         if nxt is None:
             break
-        nxt_prep = get_lane(nxt)
-        nlen = nxt_prep.total if nxt_prep is not None else 0.0
+        nlen = len_cache.get(nxt)
+        if nlen is None:
+            nlen = lane_length(nxt)
         fwd.append(nxt)
         visited.add(nxt)
         remaining -= nlen
@@ -684,36 +827,37 @@ def _lane_path_impl(
     back: list[int] = []
     cur = start
     remaining = max(0.0, float(back_m))
-    back_visited: set[int] = {start}
     while remaining > 1e-6:
-        lane = lanes.get(cur)
-        if lane is None:
+        pred_all = pred_cache.get(cur)
+        if pred_all is None:
+            pred_all = predecessors(cur)
+        if not pred_all:
             break
-        pred = []
-        for value in lane.entry_lanes:
-            nxt_id = int(value)
-            if (
-                nxt_id in lanes
-                and nxt_id not in back_visited
-                and nxt_id not in visited
-            ):
-                pred.append(nxt_id)
-        if not pred:
-            break
-        if len(pred) == 1:
-            nxt = pred[0]
+        if len(pred_all) == 1:
+            nxt = pred_all[0]
+            if nxt in visited:
+                break
         else:
-            cur_prep = get_lane(cur)
-            lane_start = cur_prep.points[0] if cur_prep is not None else np.zeros(2)
-            nxt = _choose_branch(
-                ctx, pred, lane_start, -1, cur, follow_pts, follow_prep, follow_s, lane_data, follow_key
-            )
+            pred = [v for v in pred_all if v not in visited]
+            if not pred:
+                break
+            if len(pred) == 1:
+                nxt = pred[0]
+            else:
+                cur_pts = raw_cache.get(cur)
+                if cur_pts is None:
+                    cur_pts = raw_points(cur)
+                lane_start = cur_pts[0] if cur_pts is not None else np.zeros(2)
+                nxt = _choose_branch(
+                    ctx, pred, lane_start, -1, cur, follow_pts, follow_prep, follow_s, lane_data, follow_key
+                )
         if nxt is None:
             break
-        nxt_prep = get_lane(nxt)
-        nlen = nxt_prep.total if nxt_prep is not None else 0.0
+        nlen = len_cache.get(nxt)
+        if nlen is None:
+            nlen = lane_length(nxt)
         back.append(nxt)
-        back_visited.add(nxt)
+        visited.add(nxt)
         remaining -= nlen
         cur = nxt
 
@@ -796,51 +940,61 @@ def _beside_range(
     base_prep = base._prepared()
     total = base_prep.total
     neighbor_pts = np.asarray(neighbor.points, dtype=np.float64)
-    events: list[float] = [0.0, total]
-    for v in base.lane_start_s:
-        if np.isfinite(v):
-            events.append(float(v))
-    event_points: list[np.ndarray] = []
     lane_data = _lane_data(ctx)
-    for lid in neighbor.lane_ids:
-        prep_l = lane_data.get(int(lid))
-        if prep_l is None:
-            continue
-        event_points.extend([prep_l.points[0], prep_l.points[-1]])
-    neighbor_start = neighbor_pts[0]
-    neighbor_end = neighbor_pts[-1]
-    event_points.extend([neighbor_start, neighbor_end])
-    if event_points:
-        events.extend(_event_s_on_base(base, event_points))
-    clipped_events = [
-        min(max(v, 0.0), total)
-        for v in events
-        if np.isfinite(v) and -1e-6 <= v <= total + 1e-6
-    ]
-    clipped_events.sort()
-    uniq: list[float] = []
-    for v in clipped_events:
-        if not uniq or abs(v - uniq[-1]) > 1e-4:
-            uniq.append(v)
-    pairs = [(a, b) for a, b in zip(uniq[:-1], uniq[1:], strict=True) if b - a > 1e-6]
-    mids = np.asarray([0.5 * (a + b) for a, b in pairs], dtype=np.float64)
-    valid_flags = geometry.prepared_relation_check_many(
-        base_prep,
-        mids,
-        neighbor._prepared(),
+    range_key = (
+        _path_key_parts(base),
+        _path_key_parts(neighbor),
         float(side_sign),
-        float(_SAME_DIRECTION_RAD),
-        float(_MIN_SEPARATION_M),
-        float(_MAX_SEPARATION_M),
     )
-    intervals: list[tuple[float, float]] = []
-    for (a, b), is_valid in zip(pairs, valid_flags.tolist(), strict=True):
-        if not is_valid:
-            continue
-        if intervals and abs(intervals[-1][1] - a) <= 1e-6:
-            intervals[-1] = (intervals[-1][0], b)
-        else:
-            intervals.append((a, b))
+    cached = lane_data._ranges.get(range_key)
+    if cached is None:
+        events: list[float] = [0.0, total]
+        for v in base.lane_start_s:
+            if np.isfinite(v):
+                events.append(float(v))
+        event_points: list[np.ndarray] = []
+        for lid in neighbor.lane_ids:
+            prep_l = lane_data.get(int(lid))
+            if prep_l is None:
+                continue
+            event_points.extend([prep_l.points[0], prep_l.points[-1]])
+        neighbor_start = neighbor_pts[0]
+        neighbor_end = neighbor_pts[-1]
+        event_points.extend([neighbor_start, neighbor_end])
+        if event_points:
+            events.extend(_event_s_on_base(base, event_points))
+        clipped_events = [
+            min(max(v, 0.0), total)
+            for v in events
+            if np.isfinite(v) and -1e-6 <= v <= total + 1e-6
+        ]
+        clipped_events.sort()
+        uniq: list[float] = []
+        for v in clipped_events:
+            if not uniq or abs(v - uniq[-1]) > 1e-4:
+                uniq.append(v)
+        pairs = [(a, b) for a, b in zip(uniq[:-1], uniq[1:], strict=True) if b - a > 1e-6]
+        mids = np.asarray([0.5 * (a + b) for a, b in pairs], dtype=np.float64)
+        valid_flags = geometry.prepared_relation_check_many(
+            base_prep,
+            mids,
+            neighbor._prepared(),
+            float(side_sign),
+            float(_SAME_DIRECTION_RAD),
+            float(_MIN_SEPARATION_M),
+            float(_MAX_SEPARATION_M),
+        )
+        intervals: list[tuple[float, float]] = []
+        for (a, b), is_valid in zip(pairs, valid_flags.tolist(), strict=True):
+            if not is_valid:
+                continue
+            if intervals and abs(intervals[-1][1] - a) <= 1e-6:
+                intervals[-1] = (intervals[-1][0], b)
+            else:
+                intervals.append((a, b))
+        cached = tuple(intervals)
+        lane_data._ranges[range_key] = cached
+    intervals = list(cached)
     chosen: tuple[float, float] | None = None
     for a, b in intervals:
         if a - 1e-4 <= sf <= b + 1e-4:
@@ -890,27 +1044,45 @@ def _lane_index(ctx: ScenarioContext) -> _LaneIndex:
         maxx_l: list[float] = []
         miny_l: list[float] = []
         maxy_l: list[float] = []
+        chunks: list[np.ndarray] = []
+        offsets = [0]
+        count = 0
+        lane_data = _lane_data(ctx)
+        raw_cache = lane_data._raw
         for lid, lane in ctx.scenario.map.lanes.items():
             raw = lane.centerline
-            pts = np.asarray(raw)
+            pts = np.asarray(raw, dtype=np.float64)
             if pts.ndim != 2 or pts.shape[1] != 2:
                 pts = pts.reshape(-1, 2)
             if pts.shape[0] < 2 or not np.isfinite(pts).all():
                 continue
+            pts = np.ascontiguousarray(pts)
             mins = pts.min(axis=0)
             maxs = pts.max(axis=0)
-            ids.append(int(lid))
+            lid_i = int(lid)
+            ids.append(lid_i)
+            raw_cache[lid_i] = pts
             minx_l.append(float(mins[0]))
             maxx_l.append(float(maxs[0]))
             miny_l.append(float(mins[1]))
             maxy_l.append(float(maxs[1]))
+            chunks.append(pts)
+            count += pts.shape[0]
+            offsets.append(count)
+        flat_pts = (
+            np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float64)
+            if chunks
+            else np.zeros((0, 2), dtype=np.float64)
+        )
+        flat = (flat_pts, np.asarray(offsets, dtype=np.int64))
         return _LaneIndex(
             ids,
             np.asarray(minx_l, dtype=np.float64),
             np.asarray(maxx_l, dtype=np.float64),
             np.asarray(miny_l, dtype=np.float64),
             np.asarray(maxy_l, dtype=np.float64),
-            _lane_data(ctx),
+            lane_data,
+            flat,
         )
 
     return ctx.memo(("lane_paths.lane_index",), build)
@@ -919,20 +1091,7 @@ def _lane_index(ctx: ScenarioContext) -> _LaneIndex:
 def _point_and_tangent_values(
     path: LanePath, s: float
 ) -> tuple[float, float, float, float] | None:
-    prep = path._prepared()
-    if prep.points.shape[0] < 2:
-        return None
-    px, py, tx, ty, valid = geometry.prepared_sample_values(prep, float(s))
-    if not valid:
-        return None
-    if not (
-        np.isfinite(px)
-        and np.isfinite(py)
-        and np.isfinite(tx)
-        and np.isfinite(ty)
-    ):
-        return None
-    return px, py, tx, ty
+    return geometry.prepared_point_tangent(path._prepared(), float(s))
 
 
 def _relation_at(
@@ -1023,7 +1182,7 @@ def _path_beside_rounded(
     key = (_path_key_parts(base), int(rounded_s), side, follow_key)
     if key in cache:
         return cache[key]
-    result = _path_beside_impl(ctx, base, float(s), side, follow_pts)
+    result = _path_beside_impl(ctx, base, float(s), side, follow_pts, follow_key)
     cache[key] = result
     return result
 
@@ -1034,6 +1193,7 @@ def _path_beside_impl(
     s: float,
     side: str,
     follow_pts: np.ndarray | None,
+    follow_key: bytes | None = None,
 ) -> Beside | None:
     side_sign = 1.0 if side == "left" else -1.0
     base_prep = base._prepared()
@@ -1046,10 +1206,8 @@ def _path_beside_impl(
     if base_values is None:
         return None
     bx, by, btx, bty = base_values
-    base_set = set(int(v) for v in base.lane_ids)
 
     # --- find candidate lanes alongside the queried position ------------
-    scored: list[tuple[float, int, int]] = []  # (separation, neighbor_rank, lane_id)
     pad = _MAX_SEPARATION_M + 0.5
     lane_index = _lane_index(ctx)
     base_lane = base.lane_at(sf)
@@ -1063,39 +1221,39 @@ def _path_beside_impl(
         if base_lane_obj is not None
         else ()
     )
-    listed_neighbors = {int(n.lane_id) for n in neighbor_entries}
-    for cand_i in lane_index.candidates(bx, by, pad).tolist():
-        lid_i = lane_index.ids[cand_i]
-        if lid_i in base_set:
-            continue
-        single = lane_index.path(cand_i)
-        if single is None:
-            continue
-        separation = geometry.prepared_beside_candidate(
-            single._prepared(),
-            bx,
-            by,
-            btx,
-            bty,
-            side_sign,
-            float(_SAME_DIRECTION_RAD),
-            float(_MIN_SEPARATION_M),
-            float(_MAX_SEPARATION_M),
-        )
-        if separation < 0.0:
-            continue
-        rank = 0 if lid_i in listed_neighbors else 1
-        scored.append((separation, rank, lid_i))
-    if not scored:
+    listed_neighbors = [int(n.lane_id) for n in neighbor_entries]
+    cand = lane_index.candidates(bx, by, pad)
+    if cand.size == 0:
         return None
-    best_sep = min(item[0] for item in scored)
-    tied = [item for item in scored if item[0] <= best_sep + _TIE_TOL_M]
-    tied.sort(key=lambda item: (item[0], item[1], item[2]))
-    chosen_lid = int(tied[0][2])
-
-    neighbor = lane_path(
-        ctx, chosen_lid, follow=follow_pts if follow_pts is not None else base_prep.points
+    seps = geometry.beside_candidates_many_flat(
+        lane_index.flat_prepared(),
+        cand,
+        bx,
+        by,
+        btx,
+        bty,
+        side_sign,
+        float(_SAME_DIRECTION_RAD),
+        float(_MIN_SEPARATION_M),
+        float(_MAX_SEPARATION_M),
     )
+    chosen_lid = geometry.beside_pick_candidate(
+        seps,
+        cand,
+        lane_index.ids,
+        base.lane_ids,
+        listed_neighbors,
+        float(_TIE_TOL_M),
+    )
+    if chosen_lid < 0:
+        return None
+
+    if follow_pts is not None:
+        neighbor = lane_path(
+            ctx, chosen_lid, follow=follow_pts, follow_key=follow_key
+        )
+    else:
+        neighbor = lane_path(ctx, chosen_lid, follow=base_prep.points)
     if neighbor.lane_ids is None or len(neighbor.points) < 2:
         return None
     ok, sep_at_query = _relation_at(base, neighbor, sf, side_sign)

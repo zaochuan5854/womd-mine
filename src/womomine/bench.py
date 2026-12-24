@@ -85,6 +85,105 @@ def warmup_kernels() -> float:
             prep, 0.5, 0.5, 1.0, 0.0, 1.0, 0.7, 0.5, 8.0
         )
         geometry.prepared_extended_locate(prep, q[0])
+        geometry.prepared_extended_locate_many(prep, q)
+        geometry.prepared_tangents(prep, np.array([0.2, 1.5], dtype=np.float64))
+        geometry.prepared_branch_score(prep, 1.0, pts)
+        geometry.project_polyline_many_within(pts, q, 5.0)
+        geometry.polyline_total_length(pts)
+        geometry.polyline_distances_multi(
+            pts, np.array([0, 3], dtype=np.int64), np.array([0], dtype=np.int64), 0.5, 0.5
+        )
+        flat_tables = geometry.prepare_lane_index_flat(
+            pts, np.array([0, pts.shape[0]], dtype=np.int64)
+        )
+        flat_all = (pts, np.array([0, pts.shape[0]], dtype=np.int64), *flat_tables)
+        geometry.lane_index_candidates(
+            np.array([0.0]), np.array([1.0]), np.array([0.0]), np.array([1.0]), 0.5, 0.5, 2.0
+        )
+        geometry.beside_candidates_many_flat(
+            flat_all,
+            np.array([0], dtype=np.int64),
+            0.5,
+            0.5,
+            1.0,
+            0.0,
+            1.0,
+            0.7,
+            0.5,
+            8.0,
+        )
+        geometry.min_ttc_steps(
+            np.ones(1, dtype=np.bool_),
+            np.ones(1, dtype=np.bool_),
+            np.zeros((1, 2)),
+            np.ones((1, 2)),
+            np.ones((1, 2)),
+            np.ones((1, 2)),
+            np.zeros(1),
+            np.zeros(1),
+            0,
+            0,
+            1.0,
+            0.5,
+            1.0,
+            0.5,
+            5.0,
+        )
+        geometry.beside_pick_candidate(
+            np.array([1.0], dtype=np.float64),
+            np.array([0], dtype=np.int64),
+            np.array([1], dtype=np.int64),
+            np.array([], dtype=np.int64),
+            np.array([], dtype=np.int64),
+            0.1,
+        )
+        geometry.prepared_point_tangent(prep, 0.5)
+        geometry.leader_directions(
+            np.ones((1, 1, 2), dtype=np.float64),
+            np.zeros((1, 1), dtype=np.float64),
+        )
+        geometry.leader_geometric_masks(
+            q.reshape(2, 1, 2),
+            np.ones((2, 1, 2), dtype=np.float64),
+            np.ones((2, 1), dtype=np.bool_),
+            np.ones((2, 1), dtype=np.bool_),
+            q[:1],
+            np.ones((1, 2), dtype=np.float64),
+            np.ones(1, dtype=np.bool_),
+            np.ones(1, dtype=np.float64),
+            0.5,
+            20.0,
+            3.0,
+            2.0,
+            1.0,
+            0.5,
+        )
+        kinematics.segment_dp_endpoints(np.array([[0.0, 1.0], [np.inf, 0.0]]))
+        spline_pref = tuple(np.zeros(5, dtype=np.float64) for _ in range(7))
+        kinematics.continuous_spline_solve(
+            np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64),
+            np.ones(4, dtype=np.bool_),
+            [[0, 3, False]],
+            spline_pref,
+        )
+        kinematics.segment_cost_matrix(4, spline_pref, 1.0, 0.5, 1.0)
+        kinematics.continuous_spline_fit(
+            np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64),
+            np.ones(4, dtype=np.bool_),
+            [[0, 3, False]],
+            spline_pref,
+        )
+        kinematics.continuous_spline_objective(
+            np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64),
+            np.ones(4, dtype=np.bool_),
+            [[0, 3, False]],
+            spline_pref,
+            1.0,
+            0.5,
+            10.0,
+            0.1,
+            0,
+        )
         geometry.extract_heading_swings(
             np.array([0.0, 0.1, 0.0], dtype=np.float64), 0.012, 0.015, 0
         )
@@ -107,6 +206,76 @@ def warmup_kernels() -> float:
             geometry.polygon_box_geometry(rings, np.array([2.0, 2.0]), 0.0, 0.5, 0.5)
             geometry.polygon_boxes_geometry(
                 rings, np.array([[2.0, 2.0]]), np.array([0.0]), 0.5, 0.5
+            )
+            geometry.polygon_boxes_area(
+                rings, np.array([[2.0, 2.0]]), np.array([0.0]), 0.5, 0.5
+            )
+            geometry.polygon_box_area(rings, np.array([2.0, 2.0]), 0.0, 0.5, 0.5)
+            geometry.polygon_boxes_geometry_limited(
+                rings,
+                np.array([[2.0, 2.0]]),
+                np.array([0.0]),
+                0.5,
+                0.5,
+                np.array([100.0]),
+            )
+            geometry.boundary_fraction(
+                np.array([[2.0, 2.0], [2.5, 2.0]], dtype=np.float64),
+                np.zeros(2, dtype=np.float64),
+                0,
+                1,
+                rings,
+                0.5,
+                0.5,
+                1e-4,
+                True,
+            )
+            geometry.condition_mask_series(
+                np.ones(1, dtype=np.bool_),
+                np.zeros(1, dtype=np.bool_),
+                np.ones(1, dtype=np.float64),
+                np.ones(1, dtype=np.float64),
+                np.zeros((1, 2), dtype=np.float64),
+                np.zeros((1, 2), dtype=np.float64),
+                False,
+                0.0,
+                False,
+                0.0,
+                0.0,
+                0.0,
+                30.0,
+                3.0,
+                0.1,
+                0.1,
+                True,
+            )
+            geometry.route_region_span(
+                np.array([[0.0, 0.0], [4.0, 0.0]], dtype=np.float64),
+                0.0,
+                4.0,
+                rings,
+                1.0,
+                0.5,
+                0.5,
+                1e-4,
+            )
+            geometry.free_motion_profile(
+                np.array([0.0, 5.0]),
+                np.zeros(2),
+                np.array([[0.0, 0.0], [5.0, 0.0]]),
+                np.array([0.0, 5.0]),
+                None,
+                False,
+                5.0,
+                8.9,
+                1.8,
+                1.0,
+                1.0,
+                2.0,
+                1.0,
+                0.1,
+                0.01,
+                2,
             )
             geometry.points_polygon_distances(rings, np.array([[2.0, 2.0]]))
             if hasattr(geometry, "points_polygon_nearest"):
