@@ -404,6 +404,22 @@ def test_pedestrian_waits_for_car_but_signal_wait_is_explained():
     )
 
 
+def _signal_short_pet_scene(*, red_until: int, delay: float = 3.0, opp_s0: float = 18.0):
+    b = synth.SceneBuilder(_map())
+    b.add_agent(synth.route(0, "straight"), synth.constant_speed(8.0), 0.0)
+    b.add_agent(
+        synth.route(1, "straight"),
+        synth.accelerate_from_rest(2.0, 8.0, delay=delay),
+        opp_s0,
+    )
+    red = np.full(91, 4, dtype=np.int8)
+    red[red_until:] = 6
+    b.set_signal(synth.cross_lane_ids(1)["incoming"], red)
+    scn = b.build()
+    except_reg = _region_at(scn, synth.crossing_conflict_point())
+    return scn, except_reg
+
+
 def test_short_pet_requires_actual_passage_and_is_not_signal_timed():
     # PET < 3 s and no behavioural change -> short_pet only.
     scn = _cross_scene(synth.constant_speed(5.0), synth.constant_speed(8.0), oy=-31.0)
@@ -416,20 +432,6 @@ def test_short_pet_requires_actual_passage_and_is_not_signal_timed():
     _, a2 = _assess(scn2)
     assert a2.evidence == []
 
-    # Opponent stopped on recorded red then launched: arrival is signal-timed.
-    b = synth.SceneBuilder(_map())
-    b.add_agent(synth.route(0, "straight"), synth.constant_speed(8.0), 0.0)
-    b.add_agent(synth.route(1, "straight"), synth.accelerate_from_rest(2.0, 8.0, delay=0.5), -12.0)
-    red = np.full(91, 4, dtype=np.int8)
-    red[20:] = 6
-    b.set_signal(synth.cross_lane_ids(1)["incoming"], red)
-    scn3 = b.build()
-    reg = _region_at(scn3, synth.crossing_conflict_point())
-    _, a3 = _assess(scn3, region=reg)
-    assert a3.eligibility_rejection is None
-    assert Evidence.SHORT_PET not in a3.evidence
-    assert a3.rejected.get(Evidence.SHORT_PET) is evidence.RejectionReason.SIGNAL
-
     # Opponent never actually enters the region -> no same-place PET.
     scn4 = _cross_scene(synth.constant_speed(5.0), synth.stop_and_wait(4.0, 1.5), oy=-12.0)
     ctx4 = _ctx(scn4)
@@ -441,6 +443,79 @@ def test_short_pet_requires_actual_passage_and_is_not_signal_timed():
     assert a4.opponent_interval.start_basis == "predicted"
     assert Evidence.SHORT_PET not in a4.evidence
     assert a4.rejected.get(Evidence.SHORT_PET) is evidence.RejectionReason.INFERRED_ONLY
+
+
+def test_short_pet_is_signal_timed_only_when_later_side_held_until_exit():
+    # Subject passes first (exit step ~45); opponent is held by recorded red
+    # until step 40 (within 0.5 s of the subject's exit) and then enters.
+    scn, reg = _signal_short_pet_scene(red_until=35)
+    _, a = _assess(scn, region=reg)
+    assert a.pet is not None and 0.0 < a.pet < 3.0
+    assert Evidence.SHORT_PET not in a.evidence
+    assert a.rejected.get(Evidence.SHORT_PET) is evidence.RejectionReason.SIGNAL
+
+    # The 0.5 s margin is a threshold: a slightly shorter margin no longer
+    # explains the same PET because the red stopped/deceleration ended before
+    # the first side's exit minus the margin.
+    cfg = evidence.EvidenceConfig(short_pet_signal_margin_s=0.45)
+    _, a_short = _assess(scn, region=reg, config=cfg)
+    assert Evidence.SHORT_PET in a_short.evidence
+
+
+def test_short_pet_not_signal_timed_by_early_red_first_side_red_or_stop_sign():
+    # Existing case: opponent launched while red was still recorded, but its
+    # red-caused stop/deceleration ended at step ~15, long before the subject
+    # left the region (~step 45).  The gap is not signal-timed.
+    b = synth.SceneBuilder(_map())
+    b.add_agent(synth.route(0, "straight"), synth.constant_speed(8.0), 0.0)
+    b.add_agent(synth.route(1, "straight"), synth.accelerate_from_rest(2.0, 8.0, delay=0.5), -12.0)
+    red = np.full(91, 4, dtype=np.int8)
+    red[20:] = 6
+    b.set_signal(synth.cross_lane_ids(1)["incoming"], red)
+    scn = b.build()
+    reg = _region_at(scn, synth.crossing_conflict_point())
+    _, a = _assess(scn, region=reg)
+    assert a.eligibility_rejection is None
+    assert Evidence.SHORT_PET in a.evidence
+    assert a.rejected.get(Evidence.SHORT_PET) is None
+
+    # Red on the side that passed first does not explain the PET.
+    b2 = synth.SceneBuilder(_map())
+    b2.add_agent(
+        synth.route(0, "straight"),
+        synth.stop_then_go(6.0, 2.0, 0.5, 2.0, 6.0),
+        14.0,
+    )
+    b2.add_agent(synth.route(1, "straight"), synth.constant_speed(7.0), -30.0)
+    red2 = np.full(91, 4, dtype=np.int8)
+    red2[30:] = 6
+    b2.set_signal(synth.cross_lane_ids(0)["incoming"], red2)
+    scn2 = b2.build()
+    reg2 = _region_at(scn2, synth.crossing_conflict_point())
+    a2 = evidence.assess_opponent(
+        _ctx(scn2),
+        0,
+        1,
+        reg2,
+        subject_route=np.asarray(synth.route(0, "straight"), dtype=np.float64)
+        - scn2.origin[:2],
+        opponent_route=np.asarray(synth.route(1, "straight"), dtype=np.float64)
+        - scn2.origin[:2],
+    )
+    assert a2.pet is not None and 0.0 < a2.pet < 3.0
+    assert Evidence.SHORT_PET in a2.evidence
+    assert a2.rejected.get(Evidence.SHORT_PET) is None
+
+    # A stop sign on the later side does not explain a short PET either.
+    b3 = synth.SceneBuilder(_map(with_stop_signs=True))
+    b3.add_agent(synth.route(0, "straight"), synth.constant_speed(8.0), 0.0)
+    b3.add_agent(synth.route(1, "straight"), synth.accelerate_from_rest(2.0, 8.0, delay=3.0), 18.0)
+    scn3 = b3.build()
+    reg3 = _region_at(scn3, synth.crossing_conflict_point())
+    _, a3 = _assess(scn3, region=reg3)
+    assert a3.pet is not None and 0.0 < a3.pet < 3.0
+    assert Evidence.SHORT_PET in a3.evidence
+    assert a3.rejected.get(Evidence.SHORT_PET) is not evidence.RejectionReason.STOP_SIGN
 
 
 def test_passed_before_and_outcome_use_actual_passage():
