@@ -214,7 +214,20 @@ def required_decel(speed, distance, arrival_time) -> float
 def explained_by_leader(scenario, agent, interval, ...) -> bool  # 同一経路の前車による減速か
 ```
 
-### 相手ごとの証拠判定（`evidence.py`）
+### 相手ごとの証拠判定（`evidence/`）
+
+公開名（`assess_opponent`、`summarize`、`EvidenceConfig`、`DEFAULT_CONFIG`、
+`EventSummary`、`OpponentAssessment`、`PassageInterval`、`RejectionReason`）は
+`womomine.evidence` から使う。中は問いごとに分ける。
+
+| モジュール | 答える問い |
+|---|---|
+| `types.py` | 型、閾値、棄却理由 |
+| `passage.py` | いつ領域に入り、いつ出たか。通過順とPET、中断 |
+| `causes.py` | 減速・停止を、信号、停止標識、発進の途中、前車、別の相手で説明できるか |
+| `difficulty.py` | 必要減速度、最小TTC、最大減速度 |
+| `assess.py` | 上の層を順に呼び、相手ごとの証拠をまとめる |
+| `summary.py` | 証拠のある相手だけを残してイベントの値にまとめる |
 
 ```
 assess_opponent(ctx, subject, opponent, region, *,
