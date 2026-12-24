@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-from womomine import geometry, regions
+from womomine import agent_facts, geometry, lane_paths, regions, route_extension
 from womomine.context import ScenarioContext
 from womomine.encounter import Encounter, OpponentCandidate
 from womomine.events import Event, EventType, IntentSource, NearMiss
@@ -292,6 +292,116 @@ def candidate_for_opponent(
     return None
 
 
+def route_heading_difference_deg(
+    route: np.ndarray,
+    other_route: np.ndarray,
+    point: np.ndarray,
+) -> float | None:
+    """Angle (0..180) between two routes where they pass ``point``.
+
+    Vehicles are "oncoming" or "same direction" by how they head where they
+    meet, not by their average heading over the scene.
+    """
+    angles = []
+    for candidate in (route, other_route):
+        pts = geometry.route_points(candidate)
+        if pts is None or pts.shape[0] < 2:
+            return None
+        s_val, _dist = geometry.polyline_project(pts, np.asarray(point, dtype=np.float64))
+        if not np.isfinite(s_val):
+            return None
+        tangent = geometry.polyline_tangent(pts, float(s_val))
+        angles.append(float(np.arctan2(tangent[1], tangent[0])))
+    return abs(float(np.degrees(float(geometry.wrap_angle(angles[0] - angles[1])))))
+
+
+def lightweight_route_options(
+    ctx: ScenarioContext,
+    agent: int,
+    extension_m: float,
+    *,
+    back_m: float = 80.0,
+    ahead_m: float = 120.0,
+) -> list[RouteOption]:
+    """Observed route continued along the nearest compatible lane.
+
+    Shared lightweight continuation for detectors that only need one plausible
+    continuation (B4 opponents, C1 subject/opponent routes), built from the
+    existing ``lane_paths`` geometry index and ``route_extension`` rather than
+    the full HMM ``regions.agent_routes`` branch search.
+    """
+
+    def compute() -> list[RouteOption]:
+        facts = agent_facts.agent_facts(ctx)
+        steps = np.flatnonzero(facts.valid_xy[int(agent)])
+        if steps.size == 0:
+            return []
+        pts = geometry.route_points(
+            np.asarray(facts.xy[int(agent), steps], dtype=np.float64)
+        )
+        if pts is None or pts.shape[0] == 0:
+            return []
+        if pts.shape[0] < 2:
+            return [RouteOption(pts, ())]
+        last_t = int(steps[-1])
+        heading = float(ctx.interp.heading[int(agent), last_t])
+        if not np.isfinite(heading):
+            delta = pts[-1] - pts[-2]
+            if float(np.hypot(delta[0], delta[1])) > 1e-9:
+                heading = float(np.arctan2(delta[1], delta[0]))
+        if not np.isfinite(heading):
+            return [RouteOption(pts, ())]
+        lane_id = lane_paths.nearest_lane_id(ctx, pts[-1], heading)
+        if lane_id >= 0 and lane_id in ctx.scenario.map.lanes:
+            path = lane_paths.lane_path(
+                ctx,
+                int(lane_id),
+                follow=None,
+                back_m=float(back_m),
+                ahead_m=float(ahead_m),
+            )
+            if path.lane_ids and path.points.shape[0] >= 2:
+                s_val, dist = geometry.polyline_project(path.points, pts[-1])
+                if np.isfinite(s_val) and np.isfinite(dist) and float(dist) <= 4.0:
+                    extended = route_extension.extend_along(
+                        pts,
+                        float(heading),
+                        np.asarray(path.points, dtype=np.float64),
+                        float(extension_m),
+                    )
+                    cleaned = geometry.route_points(extended)
+                    if cleaned is not None and cleaned.shape[0] >= 2:
+                        return [
+                            RouteOption(
+                                cleaned,
+                                tuple(int(v) for v in path.lane_ids),
+                            )
+                        ]
+        straight = route_extension.straight_on(
+            pts, float(heading), float(extension_m)
+        )
+        cleaned = geometry.route_points(straight)
+        return [
+            RouteOption(
+                cleaned if cleaned is not None and cleaned.shape[0] >= 2 else pts,
+                (),
+            )
+        ]
+
+    return list(
+        ctx.memo(
+            (
+                "detector_support.route.v1",
+                int(agent),
+                float(extension_m),
+                float(back_m),
+                float(ahead_m),
+            ),
+            compute,
+        )
+    )
+
+
 def minimal_encounter(
     encounter_type: EventType,
     subject: int,
@@ -319,9 +429,11 @@ __all__ = [
     "candidate_for_opponent",
     "excluded_doubts",
     "intersection_is_straight",
+    "lightweight_route_options",
     "minimal_encounter",
     "near_miss_values",
     "observed_points",
+    "route_heading_difference_deg",
     "window_steps",
     "within_threshold",
 ]

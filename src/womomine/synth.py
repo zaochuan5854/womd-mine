@@ -655,18 +655,28 @@ def build_two_lane_road_map() -> MapData:
     )
 
 
-def build_two_way_road_map() -> MapData:
-    """Straight two-way road: East-bound y=-OFFSET, West-bound y=+OFFSET."""
-    left_pts = np.array([[-ARM_LENGTH, -OFFSET], [ARM_LENGTH, -OFFSET]])
-    right_pts = np.array([[ARM_LENGTH, +OFFSET], [-ARM_LENGTH, +OFFSET]])
+def build_two_way_road_map(
+    *,
+    lane_offset: float = OFFSET,
+    road_half_width: float = 2.0 * OFFSET,
+    xs: tuple[float, float] = (-ARM_LENGTH, ARM_LENGTH),
+) -> MapData:
+    """Straight two-way road: East-bound lane on -y and West-bound on +y.
+
+    Lane 1 runs from ``xs[0]`` to ``xs[1]`` at ``y=-lane_offset``; lane 2 runs
+    the opposite way at ``y=+lane_offset``.  Road edges are at
+    ``y=+-road_half_width``.
+    """
+    x0, x1 = float(xs[0]), float(xs[1])
+    east = np.array([[x0, -lane_offset], [x1, -lane_offset]], dtype=np.float32)
+    west = np.array([[x1, +lane_offset], [x0, +lane_offset]], dtype=np.float32)
     lanes = {
-        1: _make_lane(1, left_pts),
-        2: _make_lane(2, right_pts),
+        1: _make_lane(1, east),
+        2: _make_lane(2, west),
     }
-    half_road = OFFSET + LANE_WIDTH / 2.0
     edges = [
-        np.array([[-ARM_LENGTH, +half_road], [ARM_LENGTH, +half_road]], dtype=np.float32),
-        np.array([[-ARM_LENGTH, -half_road], [ARM_LENGTH, -half_road]], dtype=np.float32),
+        np.array([[x0, -road_half_width], [x1, -road_half_width]], dtype=np.float32),
+        np.array([[x0, +road_half_width], [x1, +road_half_width]], dtype=np.float32),
     ]
     return MapData(
         lanes=lanes,
@@ -687,6 +697,31 @@ def build_shoulder_road_map(shoulder_half_width_m: float = 5.5) -> MapData:
         np.array([[-ARM_LENGTH, -edge_y], [ARM_LENGTH, -edge_y]], dtype=np.float32),
     ]
     return m
+def swerve_route(
+    *,
+    y0: float = -OFFSET,
+    shift: float = 2.5,
+    x_peak: float = 0.0,
+    half_span: float = 10.0,
+    x0: float = -ARM_LENGTH,
+    x1: float = ARM_LENGTH,
+) -> np.ndarray:
+    """Straight route that moves sideways by ``shift`` at ``x_peak`` and returns."""
+    xa = float(x_peak) - float(half_span)
+    xb = float(x_peak) + float(half_span)
+    xs_left = np.linspace(float(x0), xa, 15)
+    xs_mid = np.linspace(xa, xb, 41)
+    t = (xs_mid - xa) / max(1e-9, 2.0 * float(half_span))
+    ys_mid = float(y0) + float(shift) * (np.sin(np.pi * t) ** 2)
+    xs_right = np.linspace(xb, float(x1), 15)
+    points = np.vstack(
+        [
+            np.column_stack([xs_left, np.full_like(xs_left, float(y0))]),
+            np.column_stack([xs_mid, ys_mid]),
+            np.column_stack([xs_right, np.full_like(xs_right, float(y0))]),
+        ]
+    )
+    return _dedupe_points(points)
 
 
 def _smoothstep(t: np.ndarray) -> np.ndarray:
