@@ -891,6 +891,7 @@ def classify_signal_control(
     accepted_oncoming_gap: bool = False,
     other_lane_has_signal: bool = False,
     opposing_through_go: bool | None = None,
+    opposing_recorded: bool = False,
 ) -> SignalClassification:
     """Classify signal control and evidence source per event_spec 3.6.
 
@@ -927,6 +928,11 @@ def classify_signal_control(
         green: the imputed data agrees with recorded colors (~89 %) but does not
         reproduce arrow versus round signals, so an imputed green alone cannot
         separate protected from permissive turns.
+    opposing_recorded:
+        ``opposing_through_go`` comes from recorded, not imputed, data. A
+        recorded red for opposing through traffic makes a left turn protected
+        even on a round green (split phasing), because nobody has to be
+        yielded to.
 
     Yellow states inherit the closest previous known non-yellow state, or the
     next one when yellow starts the series. When a range contains a change
@@ -958,6 +964,7 @@ def classify_signal_control(
         elif t_decision < 0:
             raise ValueError(f"invalid t_decision {t_decision}")
 
+    no_oncoming = is_left_turn and opposing_through_go is False and opposing_recorded
     decisive: tuple[int, SignalSource | None, bool] | None = None
     if raw_states:
         effective = _resolve_effective_states(raw_states, raw_sources)
@@ -990,13 +997,17 @@ def classify_signal_control(
             and source is SignalSource.IMPUTED
             and state_value in (_ARROW_GO, _GO)
         ):
-            if opposing_through_go is True or accepted_oncoming_gap or waited_beyond_stop_line:
+            if no_oncoming:
+                control = SignalControl.PROTECTED
+            elif opposing_through_go is True or accepted_oncoming_gap or waited_beyond_stop_line:
                 control = SignalControl.PERMISSIVE
             elif opposing_through_go is False:
                 control = SignalControl.PROTECTED
             else:
                 control = SignalControl.AMBIGUOUS
             return SignalClassification(control, source, state_enum)
+        if state_value == _GO and no_oncoming:
+            return SignalClassification(SignalControl.PROTECTED, source, state_enum)
         if state_value == _ARROW_GO:
             return SignalClassification(SignalControl.PROTECTED, source, state_enum)
         if state_value == _GO:
@@ -1009,6 +1020,8 @@ def classify_signal_control(
         return SignalClassification(SignalControl.AMBIGUOUS, source, state_enum)
 
     # No usable recorded/imputed state: infer from trajectory / signal presence.
+    if no_oncoming and not waited_before_stop_line:
+        return SignalClassification(SignalControl.PROTECTED, SignalSource.INFERRED, None)
     control = _infer_control(
         is_left_turn=is_left_turn,
         waited_before_stop_line=waited_before_stop_line,

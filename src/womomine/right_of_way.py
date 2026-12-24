@@ -41,6 +41,8 @@ class RightOfWayConfig:
     opposing_min_angle_deg: float = 150.0
     opposing_connector_near_m: float = 10.0
     moving_speed_mps: float = 1.0
+    # Oncoming traffic this close in time to the turn shares its signal phase.
+    gap_window_s: float = 3.0
 
 
 DEFAULT_CONFIG = RightOfWayConfig()
@@ -227,14 +229,14 @@ def _opposing_through_go(
     t_ref: int,
     connector_ids: list[int],
     approach_ids: list[int],
-) -> bool | None:
-    """Whether opposing straight traffic is recorded/imputed green or red."""
+) -> tuple[bool | None, bool]:
+    """Whether opposing straight traffic has green, and whether that is recorded."""
     if turn.direction is not TurnDirection.LEFT:
-        return None
+        return None, False
     view = ctx.signal_view
     candidates = list(dict.fromkeys([*approach_ids, *connector_ids]))
     if not candidates:
-        return None
+        return None, False
     recorded: list[int] = []
     imputed: list[int] = []
     for lid in candidates:
@@ -250,15 +252,12 @@ def _opposing_through_go(
             imputed.append(value)
     stop_states = {int(SignalState.STOP), int(SignalState.ARROW_STOP)}
     go_states = {int(SignalState.GO), int(SignalState.ARROW_GO)}
-    if any(v in stop_states for v in recorded):
-        return False
-    if any(v in go_states for v in recorded):
-        return True
-    if any(v in stop_states for v in imputed):
-        return False
-    if any(v in go_states for v in imputed):
-        return True
-    return None
+    for values, is_recorded in ((recorded, True), (imputed, False)):
+        if any(v in stop_states for v in values):
+            return False, is_recorded
+        if any(v in go_states for v in values):
+            return True, is_recorded
+    return None, False
 
 
 def _subject_signal_lane(
@@ -446,55 +445,27 @@ def _waiting_flags(
 
 
 def _accepted_oncoming_gap(
-    ctx: ScenarioContext,
-    turn: Turn,
-    connector_ids: list[int],
-    approach_ids: list[int],
-    config: RightOfWayConfig,
+    ctx: ScenarioContext, turn: Turn, connector_ids: list[int], config: RightOfWayConfig
 ) -> bool:
-    if turn.direction is not TurnDirection.LEFT:
+    """Whether opposing through traffic crossed the junction around the turn.
+
+    Vehicles merely approaching do not count: they may be heading for a red.
+    """
+    if turn.direction is not TurnDirection.LEFT or turn.t_enter is None or not connector_ids:
         return False
-    if turn.stage is TurnStage.WAITING or turn.t_enter is None:
+    if turn.stage is TurnStage.WAITING:
         return False
-    opposing_connectors = set(connector_ids)
-    opposing_approaches = set(approach_ids)
-    if not opposing_connectors and not opposing_approaches:
-        return False
-    subject_end = turn.t_exit if turn.t_exit is not None else turn.t_enter
-    scenario = ctx.scenario
+    margin = int(round(config.gap_window_s / DT))
+    turn_end = turn.t_exit if turn.t_exit is not None else turn.t_enter
+    window = slice(max(0, turn.t_enter - margin), min(N_STEPS, turn_end + margin + 1))
     interp = ctx.interp
-    agents = scenario.agents
-    for other in range(len(agents.ids)):
-        if other == int(turn.agent):
+    for other in np.flatnonzero(ctx.scenario.agents.types == int(AgentType.VEHICLE)):
+        if int(other) == turn.agent:
             continue
-        if int(agents.types[other]) != int(AgentType.VEHICLE):
-            continue
-        valid = np.asarray(interp.valid[other], dtype=bool)
-        steps = np.flatnonzero(valid & np.isfinite(interp.xy[other]).all(axis=1))
-        if steps.size == 0:
-            continue
-        track = ctx.lane_track(other)
-        speeds = kinematics.speed(interp.vel[other], valid)
-        lane_ids = np.asarray(track.lane_id, dtype=np.int64)
-        for t in steps.tolist():
-            t = int(t)
-            lid = int(lane_ids[t])
-            if lid < 0:
-                continue
-            sp = float(speeds[t]) if np.isfinite(speeds[t]) else 0.0
-            if sp < config.moving_speed_mps:
-                continue
-            if lid in opposing_connectors and t <= subject_end + 1:
-                return True
-        # Also accept a visible oncoming vehicle still on the opposing approach
-        # that is moving toward the intersection during the observation.
-        for t in steps.tolist():
-            t = int(t)
-            lid = int(lane_ids[t])
-            if lid in opposing_approaches:
-                sp = float(speeds[t]) if np.isfinite(speeds[t]) else 0.0
-                if sp >= config.moving_speed_mps:
-                    return True
+        crossing = np.isin(ctx.lane_track(int(other)).lane_id[window], connector_ids)
+        moving = kinematics.speed(interp.vel[other], interp.valid[other])[window]
+        if np.any(crossing & (moving >= config.moving_speed_mps)):
+            return True
     return False
 
 
@@ -530,15 +501,11 @@ def turn_signal_control(
 
     subject_lane, states, sources = _subject_signal_lane(ctx, turn, t_start_i, t_end_i, t_dec_i)
     connector_ids, approach_ids = _opposing_through_lanes(ctx, turn, cfg)
-    opposing_through_go = _opposing_through_go(ctx, turn, ref_step, connector_ids, approach_ids)
-    waited_before, waited_beyond = _waiting_flags(ctx, turn, t_start_i, ref_step, cfg)
-    # A recorded red for opposing through traffic means there is no oncoming
-    # flow to take a gap in (spec 3.6: recorded red wins over imputed green).
-    accepted_gap = (
-        False
-        if opposing_through_go is False
-        else _accepted_oncoming_gap(ctx, turn, connector_ids, approach_ids, cfg)
+    opposing_go, opposing_recorded = _opposing_through_go(
+        ctx, turn, ref_step, connector_ids, approach_ids
     )
+    waited_before, waited_beyond = _waiting_flags(ctx, turn, t_start_i, ref_step, cfg)
+    accepted_gap = _accepted_oncoming_gap(ctx, turn, connector_ids, cfg)
     other_lane = _other_lane_has_signal(ctx, turn, subject_lane, ref_step)
 
     if subject_lane is None or states is None:
@@ -552,7 +519,8 @@ def turn_signal_control(
             waited_beyond_stop_line=waited_beyond,
             accepted_oncoming_gap=accepted_gap,
             other_lane_has_signal=other_lane,
-            opposing_through_go=opposing_through_go,
+            opposing_through_go=opposing_go,
+            opposing_recorded=opposing_recorded,
         )
     return classify_signal_control(
         states,
@@ -565,5 +533,6 @@ def turn_signal_control(
         waited_beyond_stop_line=waited_beyond,
         accepted_oncoming_gap=accepted_gap,
         other_lane_has_signal=other_lane,
-        opposing_through_go=opposing_through_go,
+        opposing_through_go=opposing_go,
+        opposing_recorded=opposing_recorded,
     )

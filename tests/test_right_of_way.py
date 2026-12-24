@@ -15,6 +15,7 @@ from womomine.signals import (
     SignalControl,
     SignalSource,
     SignalState,
+    classify_signal_control,
 )
 
 
@@ -108,14 +109,6 @@ def test_opposing_through_recorded_green_keeps_imputed_green_permissive():
     assert res.source is SignalSource.IMPUTED
 
 
-@pytest.mark.xfail(
-    reason=(
-        "signals.classify_signal_control only consults opposing_through_go for "
-        "imputed subject greens; a recorded GO stays PERMISSIVE even when the "
-        "opposing through lane is recorded STOP (spec 3.6 says PROTECTED)."
-    ),
-    strict=False,
-)
 def test_recorded_green_subject_with_recorded_red_opposing_is_protected():
     scn = _left_scene(
         "rec_go_opp_red",
@@ -165,3 +158,25 @@ def test_unknown_signal_without_wait_or_traffic_is_uncontrolled():
     res = turn_signal_control(ctx, turn, t_start=0, t_decision=20)
     assert res.control is SignalControl.UNCONTROLLED
     assert res.source is SignalSource.INFERRED
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"), [(True, SignalControl.PROTECTED), (False, SignalControl.PERMISSIVE)]
+)
+def test_only_a_recorded_opposing_red_overrides_a_recorded_round_green(recorded, expected):
+    result = classify_signal_control(
+        [int(SignalState.GO)] * 91,
+        t_decision=20,
+        is_left_turn=True,
+        opposing_through_go=False,
+        opposing_recorded=recorded,
+    )
+    assert result.control is expected
+
+
+def test_left_turn_against_recorded_opposing_red_without_own_signal_is_protected():
+    result = classify_signal_control(
+        None, is_left_turn=True, opposing_through_go=False, opposing_recorded=True
+    )
+    assert result.control is SignalControl.PROTECTED
+    assert result.source is SignalSource.INFERRED
