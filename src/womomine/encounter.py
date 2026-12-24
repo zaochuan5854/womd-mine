@@ -119,13 +119,16 @@ def _d1_tag(summary: EventSummary, config: EvidenceConfig) -> bool:
         return True
     if summary.min_ttc is not None and summary.min_ttc < config.d1_ttc_s - 1e-09:
         return True
-    if (
-        summary.subject_max_decel is not None
-        and summary.subject_max_decel <= -config.d1_decel_mps2 + 1e-09
-    ):
-        return True
-    for opponent in summary.opponents:
-        if opponent.max_decel is not None and opponent.max_decel <= -config.d1_decel_mps2 + 1e-09:
+    for assessment in summary.assessments:
+        if (
+            assessment.subject_evidence_max_decel is not None
+            and assessment.subject_evidence_max_decel <= -config.d1_decel_mps2 + 1e-09
+        ):
+            return True
+        if (
+            assessment.opponent_evidence_max_decel is not None
+            and assessment.opponent_evidence_max_decel <= -config.d1_decel_mps2 + 1e-09
+        ):
             return True
     return False
 

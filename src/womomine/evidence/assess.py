@@ -152,6 +152,8 @@ def assess_opponent(
     finding = braked(motion_s, timing, other_s, cfg)
     if finding.accepted:
         result.evidence.append(Evidence.SUBJECT_DECEL)
+        if finding.value is not None:
+            result.subject_evidence_max_decel = -float(finding.value)
         for a, _b in finding.runs:
             result.t_decision_candidates.append(int(a))
     elif finding.rejection is not None:
@@ -166,6 +168,8 @@ def assess_opponent(
     finding = braked(motion_o, timing, zeros, cfg)
     if finding.accepted:
         result.evidence.append(Evidence.OPPONENT_DECEL)
+        if finding.value is not None:
+            result.opponent_evidence_max_decel = -float(finding.value)
     elif finding.rejection is not None:
         result.rejected[Evidence.OPPONENT_DECEL] = finding.rejection
 
