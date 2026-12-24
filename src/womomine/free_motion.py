@@ -33,6 +33,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from womomine import geometry
 from womomine.context import ScenarioContext
 from womomine.types import AgentType
 
@@ -218,6 +219,16 @@ def curve_speed(route: np.ndarray, s: np.ndarray) -> np.ndarray:
     return _speed_cap(s_grid, kappa, s_arr, CONFIG.lateral_accel_mps2)
 
 
+def _curvature_cached(
+    ctx: ScenarioContext, route: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    memo = getattr(ctx, "memo", None)
+    if callable(memo):
+        key = ("free_motion.curvature_profile", route)
+        return memo(key, lambda: curvature_profile(route, CONFIG))
+    return curvature_profile(route, CONFIG)
+
+
 def _project_arclength(pts: np.ndarray, cum: np.ndarray, xy: np.ndarray) -> float:
     if pts.shape[0] < 2 or not np.isfinite(xy).all():
         return 0.0
@@ -311,79 +322,24 @@ def free_motion(
         )
 
     # Curvature of the bend ahead, queried from the vehicle's start on the route.
-    s_grid, kappa, pts, cum = curvature_profile(route, cfg)
-    total_route = float(cum[-1]) if cum.size else 0.0
-    s_start = 0.0
-    if pos is not None and pts.shape[0] >= 2:
-        dx0 = float(pts[0, 0]) - float(pos[0])
-        dy0 = float(pts[0, 1]) - float(pos[1])
-        if dx0 * dx0 + dy0 * dy0 > 1e-12:
-            s_start = _project_arclength(pts, cum, pos)
-    remaining = max(0.0, total_route - s_start)
-
+    s_grid, kappa, pts, cum = _curvature_cached(ctx, route)
     dx = cfg.profile_step_m
-    max_dist = max(v0, target) * float(horizon_s) + 2.0
-    lookahead = target * target / (2.0 * a_dec) + 2.0 if a_dec > 0 else 0.0
-    grid_end = max(max_dist, min(remaining, max_dist + lookahead))
-    n_grid = max(3, int(math.ceil(grid_end / dx)) + 1)
-    x = np.arange(n_grid, dtype=np.float64) * dx
-    grid_end = float(x[-1])
-
-    # Curve cap along the grid; beyond the end of the route no bend is known.
-    cap_world = _speed_cap(s_grid, kappa, s_start + x, a_lat)
-    if remaining < grid_end:
-        cap_world[s_start + x > total_route] = np.inf
-    cap = np.minimum(cap_world, target)
-
-    # Backward pass: largest speed from which every future cap can still be
-    # met with the usual braking deceleration.
-    weighted = cap * cap + 2.0 * a_dec * x
-    suffix_min = np.minimum.accumulate(weighted[::-1])[::-1]
-    v_ceiling = np.sqrt(np.maximum(suffix_min - 2.0 * a_dec * x, 0.0))
-
-    # Forward pass: start from the observed speed, accelerate at most by a_acc,
-    # and never decelerate faster than a_dec when the ceiling is already lower.
-    v_profile = np.empty(n_grid, dtype=np.float64)
-    prev = v0
-    v_profile[0] = prev
-    ceil_list = v_ceiling.tolist()
-    for i in range(1, n_grid):
-        ceiling = ceil_list[i]
-        if prev > ceiling:
-            sq = prev * prev - 2.0 * a_dec * dx
-            decel_speed = math.sqrt(sq) if sq > 0.0 else 0.0
-            prev = decel_speed if decel_speed > ceiling else ceiling
-        else:
-            sq = prev * prev + 2.0 * a_acc * dx
-            accel_speed = math.sqrt(sq)
-            prev = accel_speed if accel_speed < ceiling else ceiling
-        v_profile[i] = prev
-
-    # Each grid interval has a constant acceleration (linear speed in time),
-    # so motion between nodes is integrated exactly.  Sampling in time then
-    # stays accurate even at the very start of a stopped vehicle's launch.
-    speeds = v_profile[:-1] + v_profile[1:]
-    dt_seg = np.divide(
-        2.0 * dx,
-        speeds,
-        out=np.full(speeds.shape, 1e12, dtype=np.float64),
-        where=speeds > 1e-12,
+    s_out, v_out, curve_limited = geometry.free_motion_profile(
+        s_grid,
+        kappa,
+        pts,
+        cum,
+        pos,
+        pos is not None and pts.shape[0] >= 2,
+        v0,
+        target,
+        a_lat,
+        a_dec,
+        a_acc,
+        dx,
+        float(horizon_s),
+        cfg.dt,
+        cfg.curve_tolerance_mps,
+        n_out,
     )
-    t_nodes = np.empty(n_grid, dtype=np.float64)
-    t_nodes[0] = 0.0
-    np.cumsum(dt_seg, out=t_nodes[1:])
-    times = np.arange(n_out, dtype=np.float64) * cfg.dt
-    seg = np.searchsorted(t_nodes, times, side="right") - 1
-    seg = np.clip(seg, 0, n_grid - 2)
-    local_t = times - t_nodes[seg]
-    v_lo = v_profile[seg]
-    v_hi = v_profile[seg + 1]
-    accel_seg = (v_hi * v_hi - v_lo * v_lo) / (2.0 * dx)
-    s_out = x[seg] + v_lo * local_t + 0.5 * accel_seg * local_t * local_t
-    v_out = v_lo + accel_seg * local_t
-
-    # Without bends, on the same grid, so that both profiles are rounded alike.
-    straight_sq = np.minimum(target * target, v0 * v0 + 2.0 * a_acc * x)
-    v_free = np.sqrt(np.interp(s_out, x, straight_sq))
-    curve_limited = v_out < v_free - cfg.curve_tolerance_mps
     return FreeMotion(t0=t0, s=s_out, v=v_out, curve_limited=curve_limited)

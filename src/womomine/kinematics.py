@@ -279,3 +279,160 @@ def oriented_box_vertices(
     rear_right = center + np.stack([-fx - lx, -fy - ly], axis=-1)
     front_right = center + np.stack([fx - lx, fy - ly], axis=-1)
     return np.stack([front_left, rear_left, rear_right, front_right], axis=-2)
+
+
+def segment_dp_endpoints(costs: Any) -> list[int]:
+    """Breakpoints chosen by the penalised segment dynamic program."""
+    matrix = np.ascontiguousarray(np.asarray(costs, dtype=np.float64))
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("costs must be a square matrix")
+    m = matrix.shape[0]
+    if m == 0:
+        return []
+    if m == 1:
+        return [0]
+    out = np.empty(m, dtype=np.int64)
+    count = int(kernels.dp_segment_endpoints(matrix, out))
+    return [int(v) for v in out[:count]]
+
+
+def continuous_spline_solve(
+    y: Any,
+    active_mask: Any,
+    segments: Any,
+    pref: tuple[np.ndarray, ...],
+) -> tuple[np.ndarray, float]:
+    """Solve the continuous-spline weights from segment lists and prefix sums."""
+    seg_rows = list(segments)
+    n_seg = len(seg_rows)
+    seg_a = np.empty(n_seg, dtype=np.int64)
+    seg_b = np.empty(n_seg, dtype=np.int64)
+    seg_stop = np.empty(n_seg, dtype=np.bool_)
+    for r, seg in enumerate(seg_rows):
+        seg_a[r] = int(seg[0])
+        seg_b[r] = int(seg[1])
+        seg_stop[r] = bool(seg[2])
+    z = np.zeros(n_seg + 1, dtype=np.float64)
+    sse = kernels.continuous_spline_solve(
+        np.ascontiguousarray(y, dtype=np.float64),
+        np.ascontiguousarray(active_mask, dtype=np.bool_),
+        seg_a,
+        seg_b,
+        seg_stop,
+        pref[0],
+        pref[1],
+        pref[2],
+        pref[3],
+        pref[4],
+        pref[5],
+        z,
+    )
+    return z, float(sse)
+
+
+def segment_cost_matrix(
+    m: int,
+    pref: tuple[np.ndarray, ...],
+    penalty: float,
+    outlier_cost: float,
+    max_slope: float,
+) -> np.ndarray:
+    """Penalised robust segment cost matrix, filled by a compiled kernel."""
+    p_w, p_wy, p_wyy, p_wk, p_wkk, p_wky, p_ign = pref
+    costs = np.full((m, m), np.inf, dtype=np.float64)
+    if m > 1:
+        kernels.segment_cost_matrix_kernel(
+            np.ascontiguousarray(p_w, dtype=np.float64),
+            np.ascontiguousarray(p_wy, dtype=np.float64),
+            np.ascontiguousarray(p_wyy, dtype=np.float64),
+            np.ascontiguousarray(p_wk, dtype=np.float64),
+            np.ascontiguousarray(p_wkk, dtype=np.float64),
+            np.ascontiguousarray(p_wky, dtype=np.float64),
+            np.ascontiguousarray(p_ign, dtype=np.float64),
+            float(penalty),
+            float(outlier_cost),
+            float(max_slope),
+            costs,
+        )
+    return costs
+
+
+def continuous_spline_objective(
+    y: Any,
+    active_mask: Any,
+    segments: Any,
+    pref: tuple[np.ndarray, ...],
+    penalty: float,
+    outlier_cost: float,
+    max_accel: float,
+    dt: float,
+    ignored_count: int = 0,
+) -> float:
+    """Continuous-spline objective used to compare boundary placements."""
+    seg_rows = list(segments)
+    n_seg = len(seg_rows)
+    seg_a = np.empty(n_seg, dtype=np.int64)
+    seg_b = np.empty(n_seg, dtype=np.int64)
+    seg_stop = np.empty(n_seg, dtype=np.bool_)
+    for r, seg in enumerate(seg_rows):
+        seg_a[r] = int(seg[0])
+        seg_b[r] = int(seg[1])
+        seg_stop[r] = bool(seg[2])
+    return float(
+        kernels.continuous_spline_objective_kernel(
+            np.ascontiguousarray(y, dtype=np.float64),
+            np.ascontiguousarray(active_mask, dtype=np.bool_),
+            seg_a,
+            seg_b,
+            seg_stop,
+            np.ascontiguousarray(pref[0], dtype=np.float64),
+            np.ascontiguousarray(pref[1], dtype=np.float64),
+            np.ascontiguousarray(pref[2], dtype=np.float64),
+            np.ascontiguousarray(pref[3], dtype=np.float64),
+            np.ascontiguousarray(pref[4], dtype=np.float64),
+            np.ascontiguousarray(pref[5], dtype=np.float64),
+            float(penalty),
+            float(outlier_cost),
+            float(max_accel),
+            float(dt),
+            int(ignored_count),
+        )
+    )
+
+
+def continuous_spline_fit(
+    y: Any,
+    active_mask: Any,
+    segments: Any,
+    pref: tuple[np.ndarray, ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Solve the continuous spline and predict every sample."""
+    seg_rows = list(segments)
+    n_seg = len(seg_rows)
+    seg_a = np.empty(n_seg, dtype=np.int64)
+    seg_b = np.empty(n_seg, dtype=np.int64)
+    seg_stop = np.empty(n_seg, dtype=np.bool_)
+    for r, seg in enumerate(seg_rows):
+        seg_a[r] = int(seg[0])
+        seg_b[r] = int(seg[1])
+        seg_stop[r] = bool(seg[2])
+    y_arr = np.ascontiguousarray(y, dtype=np.float64)
+    active_arr = np.ascontiguousarray(active_mask, dtype=np.bool_)
+    z = np.zeros(n_seg + 1, dtype=np.float64)
+    pred = np.zeros(y_arr.shape[0], dtype=np.float64)
+    kernels.continuous_spline_fit_kernel(
+        y_arr,
+        active_arr,
+        seg_a,
+        seg_b,
+        seg_stop,
+        np.ascontiguousarray(pref[0], dtype=np.float64),
+        np.ascontiguousarray(pref[1], dtype=np.float64),
+        np.ascontiguousarray(pref[2], dtype=np.float64),
+        np.ascontiguousarray(pref[3], dtype=np.float64),
+        np.ascontiguousarray(pref[4], dtype=np.float64),
+        np.ascontiguousarray(pref[5], dtype=np.float64),
+        z,
+        pred,
+    )
+    return z, pred

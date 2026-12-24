@@ -220,14 +220,13 @@ def _candidate_agents(
 ) -> list[int]:
     found: list[int] = []
     seen: set[int] = set()
-    for t in _window_steps(change):
-        neighbours = lane_order.neighbours_in_lane(
-            ctx,
-            subject,
-            int(change.to_lane),
-            t,
-            route=change.route,
-        )
+    for neighbours in lane_order.neighbours_in_lane_range(
+        ctx,
+        subject,
+        int(change.to_lane),
+        _window_steps(change),
+        route=change.route,
+    ):
         for vehicle in (neighbours.ahead, neighbours.behind):
             if not _within_threshold(vehicle, config):
                 continue
