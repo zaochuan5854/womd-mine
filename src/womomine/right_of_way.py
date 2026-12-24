@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 from shapely.geometry import LineString
 
-from womomine import kinematics
+from womomine import geometry, kinematics
 from womomine.context import ScenarioContext
 from womomine.lanes import TurnType
 from womomine.maneuvers.turns import Turn, TurnDirection, TurnStage
@@ -474,22 +474,40 @@ def turn_signal_control(
     turn: Turn,
     *,
     t_start: int,
-    t_decision: int | None,
     config: RightOfWayConfig | None = None,
 ) -> SignalClassification:
-    """Control in force when the subject made its choice.
+    """Control in force when the subject's front crossed the stop line.
 
-    ``t_decision`` is ``None`` for subjects still waiting at the end; the state
-    during the wait then counts. Later signal changes never overwrite it. This
-    function collects the inputs (subject lane, opposing through lanes, waiting
-    position) and leaves the rules to ``signals.classify_signal_control``.
+    The state is read at ``turn.t_enter``.  If the stop line lies at the route
+    start (already crossed when observation begins), ``turn.t_first`` is used.
+    If the stop line was never crossed during observation, the latest known
+    state during the wait counts, as before.  Later signal changes after the
+    crossing never overwrite it.  The opposing-through green/red check uses the
+    same step.  This function collects the inputs (subject lane, opposing
+    through lanes, waiting position) and leaves the rules to
+    ``signals.classify_signal_control``.
     """
     cfg = DEFAULT_CONFIG if config is None else config
     t_start_i = int(np.clip(int(t_start), 0, N_STEPS - 1))
     last_valid = _last_valid_step(ctx, turn.agent)
-    if t_decision is not None:
-        t_dec_i: int | None = int(np.clip(int(t_decision), 0, N_STEPS - 1))
+    crossed_at_start = (
+        turn.t_enter is None
+        and turn.stop_line_xy is not None
+        and geometry.polyline_project(
+            np.asarray(turn.route, dtype=np.float64),
+            np.asarray(turn.stop_line_xy, dtype=np.float64).reshape(2),
+        )[0]
+        <= 1e-6
+    )
+    if turn.t_enter is not None:
+        t_dec_i: int | None = int(np.clip(int(turn.t_enter), 0, N_STEPS - 1))
         ref_step = t_dec_i
+        t_start_i = min(t_start_i, t_dec_i)
+        t_end_i = max(t_start_i, t_dec_i)
+    elif crossed_at_start:
+        t_dec_i = int(np.clip(int(turn.t_first), 0, N_STEPS - 1))
+        ref_step = t_dec_i
+        t_start_i = min(t_start_i, t_dec_i)
         t_end_i = max(t_start_i, t_dec_i)
     else:
         t_dec_i = None
@@ -499,12 +517,17 @@ def turn_signal_control(
         if t_start_i > t_end_i:
             t_start_i = t_end_i
 
+    wait_end = turn.t_exit if turn.t_exit is not None else last_valid
+    wait_end = max(raw_t_start := int(np.clip(int(t_start), 0, N_STEPS - 1)), int(wait_end))
     subject_lane, states, sources = _subject_signal_lane(ctx, turn, t_start_i, t_end_i, t_dec_i)
     connector_ids, approach_ids = _opposing_through_lanes(ctx, turn, cfg)
     opposing_go, opposing_recorded = _opposing_through_go(
         ctx, turn, ref_step, connector_ids, approach_ids
     )
-    waited_before, waited_beyond = _waiting_flags(ctx, turn, t_start_i, ref_step, cfg)
+    # The color is read at the crossing step, but trajectory inference from
+    # waiting (used when no signal is recorded) still covers the wait up to the
+    # end of the turn, including waiting past the stop line.
+    waited_before, waited_beyond = _waiting_flags(ctx, turn, raw_t_start, wait_end, cfg)
     accepted_gap = _accepted_oncoming_gap(ctx, turn, connector_ids, cfg)
     other_lane = _other_lane_has_signal(ctx, turn, subject_lane, ref_step)
 

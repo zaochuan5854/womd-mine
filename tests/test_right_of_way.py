@@ -56,18 +56,102 @@ def _left_scene(
     return b.build()
 
 
-def test_signal_is_decided_at_t_decision_not_overwritten_later():
-    states = np.full(91, int(SignalState.GO), dtype=np.int8)
-    states[40:] = int(SignalState.STOP)
-    scn = _left_scene("decision", signal_lanes={1: states})
+def test_signal_is_decision_at_stop_line_crossing_not_overwritten_later():
+    scn = _left_scene("decision_base", signal_lanes={1: int(SignalState.GO)})
     ctx = ScenarioContext(scn, load_signals=False)
     turn = find_turns(ctx, 0)[0]
-    early = turn_signal_control(ctx, turn, t_start=0, t_decision=20)
-    assert early.control is SignalControl.PERMISSIVE
-    assert early.source is SignalSource.RECORDED
-    late = turn_signal_control(ctx, turn, t_start=0, t_decision=50)
-    assert late.control is SignalControl.RED
-    assert late.state is SignalState.STOP
+    assert turn.t_enter is not None
+    cross = int(turn.t_enter)
+
+    # Red that starts after the front has crossed does not overwrite the
+    # green in force when it crossed.
+    green_then_red = np.full(91, int(SignalState.GO), dtype=np.int8)
+    green_then_red[cross + 1 :] = int(SignalState.STOP)
+    scn_later = _left_scene("decision_later", signal_lanes={1: green_then_red})
+    ctx_later = ScenarioContext(scn_later, load_signals=False)
+    turn_later = find_turns(ctx_later, 0)[0]
+    assert turn_later.t_enter == cross
+    later = turn_signal_control(ctx_later, turn_later, t_start=0)
+    assert later.control is SignalControl.PERMISSIVE
+    assert later.source is SignalSource.RECORDED
+
+    # The state at the crossing step itself is decisive.
+    red_at_cross = np.full(91, int(SignalState.GO), dtype=np.int8)
+    red_at_cross[cross:] = int(SignalState.STOP)
+    scn_red = _left_scene("decision_red", signal_lanes={1: red_at_cross})
+    ctx_red = ScenarioContext(scn_red, load_signals=False)
+    turn_red = find_turns(ctx_red, 0)[0]
+    assert turn_red.t_enter == cross
+    red = turn_signal_control(ctx_red, turn_red, t_start=0)
+    assert red.control is SignalControl.RED
+    assert red.state is SignalState.STOP
+
+    # Red that ended before crossing also does not count; the state at the
+    # crossing step is green.
+    red_then_green = np.full(91, int(SignalState.STOP), dtype=np.int8)
+    red_then_green[cross:] = int(SignalState.GO)
+    scn_early_red = _left_scene("decision_early_red", signal_lanes={1: red_then_green})
+    ctx_early_red = ScenarioContext(scn_early_red, load_signals=False)
+    turn_early_red = find_turns(ctx_early_red, 0)[0]
+    assert turn_early_red.t_enter == cross
+    early_red = turn_signal_control(ctx_early_red, turn_early_red, t_start=0)
+    assert early_red.control is SignalControl.PERMISSIVE
+
+
+def test_signal_uses_first_step_when_stop_line_is_at_route_start():
+    def build(states):
+        b = synth.SceneBuilder(
+            synth.build_cross_intersection_map(with_stop_signs=False),
+            scenario_id="already_crossed",
+        )
+        # Start with the body front already at the stop line (route start).
+        b.add_agent(synth.route(0, "left"), synth.constant_speed(7.0), 25.0)
+        b.add_agent(synth.route(2, "straight"), synth.constant_speed(8.0), 0.0)
+        b.set_signal(1, states)
+        return b.build()
+
+    green_then_red = np.full(91, int(SignalState.GO), dtype=np.int8)
+    green_then_red[5:] = int(SignalState.STOP)
+    ctx = ScenarioContext(build(green_then_red), load_signals=False)
+    turn = find_turns(ctx, 0)[0]
+    assert turn.t_enter is None and turn.t_first == 0
+    assert turn.stop_line_xy is not None
+    from womomine import geometry
+
+    assert geometry.polyline_project(turn.route, turn.stop_line_xy)[0] <= 1e-6
+    res = turn_signal_control(ctx, turn, t_start=0)
+    assert res.control is SignalControl.PERMISSIVE
+
+    # A red already in force at the first observed step is the crossing color.
+    red_at_first = np.full(91, int(SignalState.STOP), dtype=np.int8)
+    red_at_first[5:] = int(SignalState.GO)
+    ctx_red = ScenarioContext(build(red_at_first), load_signals=False)
+    turn_red = find_turns(ctx_red, 0)[0]
+    res_red = turn_signal_control(ctx_red, turn_red, t_start=0)
+    assert res_red.control is SignalControl.RED
+
+
+def test_waiting_without_crossing_uses_signal_during_wait():
+    # Not crossing the stop line at all: the latest known state while waiting
+    # decides, so a change from green to red during the wait yields red.
+    b = synth.SceneBuilder(
+        synth.build_cross_intersection_map(with_stop_signs=False),
+        scenario_id="wait_signal",
+    )
+    # Stop 5 m before the line (s=25) and never move again.
+    plan = synth.stop_and_wait(6.0, 2.0)
+    b.add_agent(synth.route(0, "left"), plan, 11.0)
+    b.add_agent(synth.route(2, "straight"), synth.constant_speed(8.0), 0.0)
+    states = np.full(91, int(SignalState.GO), dtype=np.int8)
+    states[30:] = int(SignalState.STOP)
+    b.set_signal(1, states)
+    ctx = ScenarioContext(b.build(), load_signals=False)
+    left_turns = [t for t in find_turns(ctx, 0) if t.direction.value == "left"]
+    assert len(left_turns) == 1
+    turn = left_turns[0]
+    assert turn.t_enter is None
+    res = turn_signal_control(ctx, turn, t_start=0)
+    assert res.control is SignalControl.RED
 
 
 def test_recorded_signal_beats_imputed_for_subject_lane():
@@ -75,7 +159,7 @@ def test_recorded_signal_beats_imputed_for_subject_lane():
     imputed = _imputed("recorded_wins", {1: int(SignalState.GO)})
     ctx = ScenarioContext(scn, load_signals=False, imputed_signals=imputed)
     turn = find_turns(ctx, 0)[0]
-    res = turn_signal_control(ctx, turn, t_start=0, t_decision=20)
+    res = turn_signal_control(ctx, turn, t_start=0)
     assert res.control is SignalControl.RED
     assert res.source is SignalSource.RECORDED
 
@@ -89,7 +173,7 @@ def test_opposing_through_recorded_red_makes_left_turn_protected():
     imputed = _imputed("opp_red", {1: int(SignalState.GO)})
     ctx = ScenarioContext(scn, load_signals=False, imputed_signals=imputed)
     turn = find_turns(ctx, 0)[0]
-    res = turn_signal_control(ctx, turn, t_start=0, t_decision=20)
+    res = turn_signal_control(ctx, turn, t_start=0)
     assert res.control is SignalControl.PROTECTED
     assert res.source is SignalSource.IMPUTED
     assert res.state is SignalState.GO
@@ -104,9 +188,47 @@ def test_opposing_through_recorded_green_keeps_imputed_green_permissive():
     imputed = _imputed("opp_green", {1: int(SignalState.GO)})
     ctx = ScenarioContext(scn, load_signals=False, imputed_signals=imputed)
     turn = find_turns(ctx, 0)[0]
-    res = turn_signal_control(ctx, turn, t_start=0, t_decision=20)
+    res = turn_signal_control(ctx, turn, t_start=0)
     assert res.control is SignalControl.PERMISSIVE
     assert res.source is SignalSource.IMPUTED
+
+
+def test_opposing_through_state_is_read_at_stop_line_crossing():
+    base = _left_scene(
+        "opp_time_base",
+        signal_lanes={1: int(SignalState.GO), 3: int(SignalState.GO)},
+        with_oncoming=True,
+    )
+    ctx_base = ScenarioContext(base, load_signals=False)
+    turn_base = find_turns(ctx_base, 0)[0]
+    assert turn_base.t_enter is not None
+    cross = int(turn_base.t_enter)
+    imputed = _imputed("opp_time", {1: int(SignalState.GO)})
+
+    # Opposing recorded red in force at the crossing step -> protected.
+    red_at_cross = np.full(91, int(SignalState.GO), dtype=np.int8)
+    red_at_cross[cross:] = int(SignalState.STOP)
+    scn_red = _left_scene(
+        "opp_time",
+        signal_lanes={3: red_at_cross},
+        with_oncoming=True,
+    )
+    ctx_red = ScenarioContext(scn_red, load_signals=False, imputed_signals=imputed)
+    res_red = turn_signal_control(ctx_red, find_turns(ctx_red, 0)[0], t_start=0)
+    assert res_red.control is SignalControl.PROTECTED
+
+    # Opposing recorded green at the crossing step but red later -> permissive;
+    # the later red does not overwrite the state at the crossing.
+    green_at_cross = np.full(91, int(SignalState.STOP), dtype=np.int8)
+    green_at_cross[cross:] = int(SignalState.GO)
+    scn_green = _left_scene(
+        "opp_time_green",
+        signal_lanes={3: green_at_cross},
+        with_oncoming=True,
+    )
+    ctx_green = ScenarioContext(scn_green, load_signals=False, imputed_signals=imputed)
+    res_green = turn_signal_control(ctx_green, find_turns(ctx_green, 0)[0], t_start=0)
+    assert res_green.control is SignalControl.PERMISSIVE
 
 
 def test_recorded_green_subject_with_recorded_red_opposing_is_protected():
@@ -116,7 +238,7 @@ def test_recorded_green_subject_with_recorded_red_opposing_is_protected():
     )
     ctx = ScenarioContext(scn, load_signals=False)
     turn = find_turns(ctx, 0)[0]
-    res = turn_signal_control(ctx, turn, t_start=0, t_decision=20)
+    res = turn_signal_control(ctx, turn, t_start=0)
     assert res.control is SignalControl.PROTECTED
 
 
@@ -125,7 +247,7 @@ def test_waiting_at_stop_line_without_signal_is_ambiguous():
     ctx = ScenarioContext(scn, load_signals=False)
     left_turns = [t for t in find_turns(ctx, 0) if t.direction.value == "left"]
     assert len(left_turns) == 1
-    res = turn_signal_control(ctx, left_turns[0], t_start=0, t_decision=None)
+    res = turn_signal_control(ctx, left_turns[0], t_start=0)
     assert res.control is SignalControl.AMBIGUOUS
     assert res.source is SignalSource.INFERRED
 
@@ -137,7 +259,7 @@ def test_waiting_beyond_stop_line_without_signal_is_permissive():
     scn = b.build()
     ctx = ScenarioContext(scn, load_signals=False)
     turn = find_turns(ctx, 0)[0]
-    res = turn_signal_control(ctx, turn, t_start=0, t_decision=None)
+    res = turn_signal_control(ctx, turn, t_start=0)
     assert res.control is SignalControl.PERMISSIVE
     assert res.source is SignalSource.INFERRED
 
@@ -146,7 +268,7 @@ def test_accepted_oncoming_gap_without_signal_is_permissive():
     scn = _left_scene("gap", with_oncoming=True)
     ctx = ScenarioContext(scn, load_signals=False)
     turn = find_turns(ctx, 0)[0]
-    res = turn_signal_control(ctx, turn, t_start=0, t_decision=20)
+    res = turn_signal_control(ctx, turn, t_start=0)
     assert res.control is SignalControl.PERMISSIVE
     assert res.source is SignalSource.INFERRED
 
@@ -155,7 +277,7 @@ def test_unknown_signal_without_wait_or_traffic_is_uncontrolled():
     scn = _left_scene("uncontrolled")
     ctx = ScenarioContext(scn, load_signals=False)
     turn = find_turns(ctx, 0)[0]
-    res = turn_signal_control(ctx, turn, t_start=0, t_decision=20)
+    res = turn_signal_control(ctx, turn, t_start=0)
     assert res.control is SignalControl.UNCONTROLLED
     assert res.source is SignalSource.INFERRED
 

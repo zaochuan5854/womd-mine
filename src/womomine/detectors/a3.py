@@ -750,7 +750,6 @@ def _compute_run(
                 ctx,
                 turn,
                 t_start=int(summary.t_start) if summary.t_start is not None else 0,
-                t_decision=summary.t_decision,
             )
             events.append(build_event(ctx, assessed, signal))
         else:
