@@ -518,7 +518,8 @@ def turn_signal_control(
             t_start_i = t_end_i
 
     wait_end = turn.t_exit if turn.t_exit is not None else last_valid
-    wait_end = max(raw_t_start := int(np.clip(int(t_start), 0, N_STEPS - 1)), int(wait_end))
+    wait_start = int(np.clip(int(t_start), 0, N_STEPS - 1))
+    wait_end = max(wait_start, int(wait_end))
     subject_lane, states, sources = _subject_signal_lane(ctx, turn, t_start_i, t_end_i, t_dec_i)
     connector_ids, approach_ids = _opposing_through_lanes(ctx, turn, cfg)
     opposing_go, opposing_recorded = _opposing_through_go(
@@ -527,7 +528,7 @@ def turn_signal_control(
     # The color is read at the crossing step, but trajectory inference from
     # waiting (used when no signal is recorded) still covers the wait up to the
     # end of the turn, including waiting past the stop line.
-    waited_before, waited_beyond = _waiting_flags(ctx, turn, raw_t_start, wait_end, cfg)
+    waited_before, waited_beyond = _waiting_flags(ctx, turn, wait_start, wait_end, cfg)
     accepted_gap = _accepted_oncoming_gap(ctx, turn, connector_ids, cfg)
     other_lane = _other_lane_has_signal(ctx, turn, subject_lane, ref_step)
 
