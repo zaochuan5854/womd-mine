@@ -21,6 +21,7 @@ class PairTiming:
     window: np.ndarray  # (91,) conflict_runs extended by the reaction grace
     opponent_first: bool | None
     pet: float | None  # seconds
+    gave_up_step: int | None  # subject had started into the region and turned back
     rejection: RejectionReason | None  # why this pair is no conflict at all
 
 
