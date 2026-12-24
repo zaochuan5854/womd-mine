@@ -1016,12 +1016,23 @@ def deduplicate_events(
             groups.append((label, ev.region, [polygon]))
         labelled.append(replace(ev, region=label))
     result = _deduplicate_labelled(labelled)
-    return link_interactions(
+    restored = (
         replace(ev, region=originals[ev.region])
         if isinstance(ev.region, str) and ev.region in originals
         else ev
         for ev in result
     )
+    return link_interactions(_best_of_same_id(restored))
+
+
+def _best_of_same_id(events: Iterable[Event]) -> list[Event]:
+    """Keep the highest score among events equal in everything but the region."""
+    best: dict[str, Event] = {}
+    for ev in events:
+        held = best.get(ev.event_id)
+        if held is None or (ev.score or 0.0) > (held.score or 0.0):
+            best[ev.event_id] = ev
+    return list(best.values())
 
 
 def link_interactions(events: Iterable[Event]) -> list[Event]:

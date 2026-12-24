@@ -109,19 +109,18 @@ _TRACK_LEAD_STEPS = 10
 
 
 def _track_jumps_in_conflict(ctx: ScenarioContext, assessment: OpponentAssessment) -> bool:
-    """Whether either track leaps between just before the conflict and its last passage."""
+    """Whether either track leaps from just before the conflict onwards.
+
+    Leaps after the passage count too: routes and manoeuvres are read from the
+    whole later track, so they decide where the two were thought to meet.
+    """
     if not assessment.conflict_runs:
         return False
     first = int(assessment.conflict_runs[0][0]) - _TRACK_LEAD_STEPS
-    last = float(assessment.conflict_runs[-1][1])
-    for interval in (assessment.subject_interval, assessment.opponent_interval):
-        end = None if interval is None else interval.end
-        last = max(last, np.inf if end is None else end)
-    for agent in (assessment.subject, assessment.opponent):
-        jumps = track_jumps(ctx, agent)
-        if bool(np.any((jumps >= first) & (jumps <= last + 1))):
-            return True
-    return False
+    return any(
+        bool(np.any(track_jumps(ctx, agent) >= first))
+        for agent in (assessment.subject, assessment.opponent)
+    )
 
 
 def _score(ctx: ScenarioContext, encounter: Encounter, assessment: OpponentAssessment) -> float:

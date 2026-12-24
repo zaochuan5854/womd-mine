@@ -68,12 +68,19 @@ def test_leap_in_the_conflict_lowers_the_score_but_keeps_the_event():
         clean.score * DEFAULT_SCORE_CONFIG.track_jump_factor, abs=0.02
     )
 
-    # After both have passed the leap no longer concerns this event.
+    # The later track decides the route, so a leap after the passage counts too.
     late = copy.deepcopy(scn)
     late.agents.xy[1, 85:] += [0.0, 30.0]
-    after = _event(late)
-    assert after.track_jump is False
-    assert after.score == pytest.approx(clean.score)
+    assert _event(late).track_jump is True
+
+
+def test_leap_long_before_the_conflict_is_ignored():
+    scn = _cross_scene(synth.constant_speed(5.0), synth.constant_speed(8.0), oy=-70.0)
+    scn.agents.xy[1, 0] += [0.0, -30.0]
+    ctx = _ctx(scn)
+    assessed = assess(ctx, _cross_encounter(scn))
+    assert assessed.assessments[0].conflict_runs[0][0] > 11
+    assert build_event(ctx, assessed).track_jump is False
 
 
 def test_the_flag_is_not_part_of_the_event_identity():

@@ -497,3 +497,18 @@ def test_dedup_opponent_score_takes_max():
     # Order of merging does not change the maximum.
     merged2 = deduplicate_events([high, low])
     assert merged2[0].opponents[0].score == 0.8
+
+
+def test_events_equal_except_for_a_distant_region_are_reported_once():
+    near = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
+    far = [[100.0, 0.0], [102.0, 0.0], [102.0, 2.0], [100.0, 2.0]]
+    low, high = (
+        make_event(
+            region=region,
+            opponents=[Opponent(id=2, object_type="vehicle", score=score)],
+        )
+        for region, score in ((near, 0.2), (far, 0.6))
+    )
+    assert low.event_id == high.event_id
+    kept = deduplicate_events([low, high])
+    assert [e.score for e in kept] == [0.6]
