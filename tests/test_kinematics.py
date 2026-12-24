@@ -230,3 +230,26 @@ def test_oriented_box_vertices_orientation_and_broadcast():
     heading = np.zeros((2, 3))
     out = kinematics.oriented_box_vertices(xy, heading, 4.0, 2.0)
     assert out.shape == (2, 3,4, 2)
+
+
+def test_along_track_speed_projects_on_direction_and_ignores_stop_jitter():
+    t = np.arange(91) * 0.1
+    xy = np.zeros((91, 2), dtype=np.float64)
+    xy[:, 0] = 5.0 * t
+    xy[:, 1] = 0.02 * np.sin(np.arange(91))  # lateral jitter
+    v = kinematics.along_track_speed(xy)
+    assert v.shape == (91,)
+    np.testing.assert_allclose(v[5:-5], 5.0, atol=0.05)
+
+    rng = np.random.default_rng(3)
+    stopped = rng.normal(0.0, 0.01, size=(91, 2))
+    vs = kinematics.along_track_speed(stopped)
+    assert np.all(np.isfinite(vs))
+    assert float(np.max(np.abs(vs))) == 0.0
+
+    xy_nan = xy.copy()
+    xy_nan[20] = np.nan
+    v2 = kinematics.along_track_speed(xy_nan)
+    assert np.isnan(v2[20])
+    assert np.all(np.isfinite(v2[:20]))
+    assert np.all(np.isfinite(v2[21:]))
