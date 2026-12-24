@@ -4,7 +4,8 @@ Both approaches of the pair carry a stop sign, the intersection has no
 signal, and the vehicles come from different approaches whose routes overlap.
 The pair qualifies when their stop-line arrival times differ by at most three
 seconds, or when the later vehicle arrives while the earlier one is still
-waiting at its stop line.
+waiting at its stop line.  Arrivals outside the observation count unless they
+rule this out (see ``junction_pairs``).
 
 This detector decides only who meets whom.  Pass facts (approach, route,
 control, stop-line times) come from ``maneuvers.junction_passes``; regions come
@@ -18,7 +19,6 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from womomine import regions
 from womomine.context import ScenarioContext
 from womomine.encounter import (
     Encounter,
@@ -31,6 +31,12 @@ from womomine.encounter import (
 from womomine.events import Event, EventType, NearMiss
 from womomine.evidence import DEFAULT_CONFIG as EVIDENCE_CONFIG
 from womomine.evidence import EvidenceConfig
+from womomine.junction_pairs import (
+    arrival_gap_s,
+    different_approaches,
+    is_stop_sign_order,
+    meeting_region,
+)
 from womomine.maneuvers.junction_passes import DEFAULT_CONFIG as JUNCTION_CONFIG
 from womomine.maneuvers.junction_passes import (
     JunctionPass,
@@ -39,8 +45,6 @@ from womomine.maneuvers.junction_passes import (
 )
 from womomine.signals import SignalClassification, SignalControl, SignalSource
 from womomine.types import AgentType
-
-STEPS_PER_SECOND = 10.0
 
 
 @dataclass(frozen=True)
@@ -72,78 +76,6 @@ class _Analysis:
     near_misses: list[NearMiss]
 
 
-def _angle_diff_deg(a: float | None, b: float | None) -> float | None:
-    if a is None or b is None:
-        return None
-    diff = (float(a) - float(b) + np.pi) % (2.0 * np.pi) - np.pi
-    return float(abs(np.degrees(diff)))
-
-
-def _same_exit_lane(a: JunctionPass, b: JunctionPass) -> bool:
-    if a.exit_lane is None or b.exit_lane is None:
-        return False
-    return int(a.exit_lane) == int(b.exit_lane)
-
-
-def _pair_region(
-    ctx: ScenarioContext,
-    subject: int,
-    subject_pass: JunctionPass,
-    opponent: int,
-    opponent_pass: JunctionPass,
-) -> np.ndarray | None:
-    if _same_exit_lane(subject_pass, opponent_pass):
-        return regions.joining_region(
-            ctx,
-            subject,
-            subject_pass.route,
-            opponent,
-            opponent_pass.route,
-            known_join=True,
-        )
-    return regions.crossing_region(
-        ctx,
-        subject,
-        subject_pass.route,
-        opponent,
-        opponent_pass.route,
-    )
-
-
-def _arrival_gap_s(subject_pass: JunctionPass, opponent_pass: JunctionPass) -> float | None:
-    if subject_pass.t_arrive is None or opponent_pass.t_arrive is None:
-        return None
-    return abs(int(subject_pass.t_arrive) - int(opponent_pass.t_arrive)) / STEPS_PER_SECOND
-
-
-def _waiting_at(earlier: JunctionPass, later_arrival: int) -> bool:
-    if earlier.t_arrive is None:
-        return False
-    if earlier.t_depart is not None and int(earlier.t_depart) < int(later_arrival):
-        return False
-    if earlier.t_exit is not None and int(earlier.t_exit) <= int(later_arrival):
-        return False
-    if earlier.arrived_by_stop:
-        return True
-    return not (earlier.t_enter is not None and int(earlier.t_enter) <= int(later_arrival))
-
-
-def _arrival_condition_met(
-    subject_pass: JunctionPass, opponent_pass: JunctionPass, config: A4Config
-) -> bool:
-    if subject_pass.t_arrive is not None and opponent_pass.t_arrive is not None:
-        diff_s = _arrival_gap_s(subject_pass, opponent_pass)
-        if diff_s is not None and diff_s <= config.arrival_window_s + 1e-9:
-            return True
-        earlier, later = (
-            (subject_pass, opponent_pass)
-            if int(subject_pass.t_arrive) <= int(opponent_pass.t_arrive)
-            else (opponent_pass, subject_pass)
-        )
-        return _waiting_at(earlier, int(later.t_arrive))
-    return False
-
-
 def _no_signal(p: JunctionPass) -> bool:
     return not p.has_signal and not p.intersection_has_signal
 
@@ -157,7 +89,7 @@ def _uncontrolled_signal() -> SignalClassification:
 
 
 def _timing_values(a: JunctionPass, b: JunctionPass) -> dict[str, float | int | None]:
-    diff_s = _arrival_gap_s(a, b)
+    diff_s = arrival_gap_s(a, b)
     return {
         "subject_arrive": a.t_arrive,
         "opponent_arrive": b.t_arrive,
@@ -206,25 +138,14 @@ def _analyze(ctx: ScenarioContext, config: A4Config) -> _Analysis:
                 for opponent_pass in passes_for(opponent):
                     if not opponent_pass.has_stop_sign or not _no_signal(opponent_pass):
                         continue
-                    if opponent_pass.intersection != subject_pass.intersection:
-                        continue
-                    angle = _angle_diff_deg(
-                        subject_pass.approach_heading, opponent_pass.approach_heading
-                    )
-                    if angle is None or angle < config.min_approach_angle_deg:
-                        continue
-                    if (
-                        subject_pass.approach_lane is not None
-                        and opponent_pass.approach_lane is not None
-                        and int(subject_pass.approach_lane) == int(opponent_pass.approach_lane)
+                    if not different_approaches(
+                        subject_pass, opponent_pass, config.min_approach_angle_deg
                     ):
                         continue
-                    region = _pair_region(
-                        ctx, subject, subject_pass, opponent, opponent_pass
-                    )
+                    region = meeting_region(ctx, subject_pass, opponent_pass)
                     if region is None:
                         continue
-                    if _arrival_condition_met(subject_pass, opponent_pass, config):
+                    if is_stop_sign_order(subject_pass, opponent_pass, config.arrival_window_s):
                         candidates.append(
                             OpponentCandidate(
                                 agent=int(opponent),

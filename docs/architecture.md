@@ -145,6 +145,7 @@ class Conflict:
 | 空間 | `regions` | 2者の通り道はどこで重なるか | 反応したか、どちらが優先か |
 | 並び | `lane_order` | その道筋で、すぐ前とすぐ後ろにいるのは誰か | 相手として数えるか |
 | 動作 | `maneuvers.turns`、`.lane_changes`、`.merges`、`.junction_passes` | その車両は何をしたか（交差点では進入レーン・接続レーン・出るレーン・向き・停止線・延長経路・到着/発進/進入/退出時刻・進入路の制御まで） | 相手の有無、影響、理由 |
+| 動作 | `junction_pairs` | 2台の交差点通過は、別の進入路か、どこで会うか、A4の到着条件に当たるか | 反応したか、どちらが優先か |
 | 道筋 | `lane_paths` | 途切れない1本の中心線はどれか。隣は別のレーンか、分岐・合流か | 車両が何をしたか |
 | 道筋 | `route_extension` | 観測された軌跡を、選ばれたレーンへ段差なくどう続けるか | どのレーンへ進むか |
 | 動き | `heading_swings` | 道筋に対して向きがいつ振れ、いつ平行に戻ったか | それが車線変更か |
@@ -221,6 +222,7 @@ class JunctionPass:
     control: ApproachControl  # signal / stop_sign / none
     has_stop_sign: bool; has_signal: bool; intersection_has_signal: bool
     doubts: tuple[str, ...]; arrived_by_stop: bool
+    arrive_bounds: tuple[float, float]  # 到着が観測範囲の外なら、その範囲
 
 def find_junction_passes(ctx, agent, config=None) -> list[JunctionPass]
 ```

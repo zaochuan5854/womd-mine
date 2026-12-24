@@ -85,12 +85,13 @@ class JunctionPassConfig:
       speed state and ``turns`` waiting rule.
     * ``stop_speed_mps=0.5``: below this fitted/observed speed a vehicle is
       stopped (measurement noise of a standing vehicle is below about 0.2 m/s).
-    * ``arrival_before_line_m=4.0`` / ``arrival_after_line_m=2.5``: the vehicle
-      centre must stop within this band of the stop line to count as arriving.
-      A car stopped behind another in a queue is at least about one car length
-      (4.5 m) back, so it is not mistaken for arrival at the line.
-    * ``depart_rise_mps=0.05``: a speed increase above this after a stop marks
-      the launch step.
+    * ``arrival_before_line_m=4.0``: the vehicle front must stop at most this far
+      before the stop line to count as arriving.  In training data 90% of the
+      last stops before a stop line are within 3.9 m.  A second vehicle in a
+      queue is at least one car length further back, and the head-of-queue
+      check excludes it as well.
+    * ``arrival_after_line_m=2.5``: the vehicle centre may be at most this far
+      past the line (vehicles often creep over it before stopping).
     * ``queue_min_gap_m=0.5`` / ``queue_lateral_m=2.0`` / ``queue_heading_cos=0.5``
       / ``queue_past_line_m=1.0``: another vehicle blocks the head-of-queue
       check while it is closer to the stop line by more than the minimum gap,
@@ -118,7 +119,6 @@ class JunctionPassConfig:
     stop_speed_mps: float = 0.5
     arrival_before_line_m: float = 4.0
     arrival_after_line_m: float = 2.5
-    depart_rise_mps: float = 0.05
     queue_min_gap_m: float = 0.5
     queue_lateral_m: float = 2.0
     queue_heading_cos: float = 0.5
@@ -145,6 +145,11 @@ class JunctionPass:
 
     ``t_arrive``, ``t_depart``, ``t_enter`` and ``t_exit`` are step indices
     (0..90); ``None`` means not observed / not applicable.
+
+    ``arrive_bounds`` is the step range that contains the arrival.  Both ends
+    equal ``t_arrive`` when it was observed.  A vehicle first seen past the
+    line arrived no later than that step; one that never got there arrives
+    after its last observed step.
     """
 
     agent: int
@@ -169,6 +174,7 @@ class JunctionPass:
     intersection_has_signal: bool
     doubts: tuple[str, ...] = ()
     arrived_by_stop: bool = False
+    arrive_bounds: tuple[float, float] = (float("-inf"), float("inf"))
 
     @property
     def signal_partial(self) -> bool:
@@ -981,16 +987,17 @@ def _arrival_and_departure(
     xy = np.asarray(interp.xy[agent, steps], dtype=np.float64).reshape(-1, 2)
     # Longitudinal coordinate: positive before the stop line, negative past it.
     d_center = (stop[None, :] - xy) @ fwd
+    half = 0.5 * float(geometry.agent_size(ctx.scenario.agents, int(agent))[0])
+    before_line_m = half + config.arrival_before_line_m
     speeds = speed[steps]
     finite_speed = np.isfinite(speeds)
     near = (
         finite_speed
-        & (d_center <= config.arrival_before_line_m)
+        & (d_center <= before_line_m)
         & (d_center >= -config.arrival_after_line_m)
     )
     stopped = near & finite_speed & (speeds < config.stop_speed_mps)
     t_arrive: int | None = None
-    stop_start: int | None = None
     for a_idx, b_idx in geometry.true_runs(stopped):
         for k in range(int(a_idx), int(b_idx) + 1):
             step = int(steps[k])
@@ -1005,28 +1012,15 @@ def _arrival_and_departure(
             ):
                 continue
             t_arrive = step
-            stop_start = step
-            int(steps[int(b_idx)])
             break
         if t_arrive is not None:
             break
     if t_arrive is not None:
-        # Departure: first rise after the arrival stop.
-        t_depart: int | None = None
-        start_idx = int(np.searchsorted(steps, stop_start, side="left"))
-        for k in range(max(0, start_idx), len(steps) - 1):
-            t_here = int(steps[k])
-            t_next = int(steps[k + 1])
-            if t_next != t_here + 1:
-                continue
-            v0 = speeds[k]
-            v1 = speeds[k + 1]
-            if not (np.isfinite(v0) and np.isfinite(v1)):
-                continue
-            if v1 > v0 + config.depart_rise_mps and v0 <= config.stop_speed_mps + 0.25:
-                t_depart = t_here
-                break
-        return t_arrive, t_depart, True
+        # Departure: end of the last stop at the line.  Creeping forward and
+        # stopping again is still waiting.
+        last_stop = int(np.flatnonzero(stopped)[-1])
+        moves_on = last_stop + 1 < len(steps)
+        return t_arrive, int(steps[last_stop]) if moves_on else None, True
 
     # Rolling pass without a full stop: the slowest moment before the line,
     # or the front crossing the line when there was no slowdown.
@@ -1036,7 +1030,7 @@ def _arrival_and_departure(
     for k, step in enumerate(steps.tolist()):
         if not bool(finite_speed[k]):
             continue
-        if float(d_center[k]) < 0.0 or float(d_center[k]) > config.arrival_before_line_m:
+        if float(d_center[k]) < 0.0 or float(d_center[k]) > before_line_m:
             continue
         if _blocked_by_ahead(
             ctx,
@@ -1059,6 +1053,28 @@ def _arrival_and_departure(
     if (max_val - min_val) >= max(0.5, config.stop_speed_mps) or min_val < config.wait_speed_mps - 0.5:
         return min_step, None, False
     return int(t_enter), None, False
+
+
+def _arrive_bounds(
+    ctx: ScenarioContext,
+    agent: int,
+    stop_line_xy: np.ndarray | None,
+    approach_heading: float | None,
+    t_arrive: int | None,
+) -> tuple[float, float]:
+    """Step range that contains the arrival (see ``JunctionPass``)."""
+    if t_arrive is not None:
+        return float(t_arrive), float(t_arrive)
+    steps = np.flatnonzero(_valid_finite(ctx, agent))
+    if steps.size == 0 or stop_line_xy is None or approach_heading is None:
+        return float("-inf"), float("inf")
+    first, last = int(steps[0]), int(steps[-1])
+    half = 0.5 * float(geometry.agent_size(ctx.scenario.agents, int(agent))[0])
+    fwd = np.array([np.cos(approach_heading), np.sin(approach_heading)])
+    to_line = float((np.asarray(stop_line_xy) - ctx.interp.xy[agent, first]) @ fwd)
+    if to_line - half <= 0.0:
+        return float("-inf"), float(first)
+    return float(last + 1), float("inf")
 
 
 def _heading_change_deg(
@@ -1281,6 +1297,9 @@ def _make_pass(
         intersection_has_signal=bool(intersection_has_signal),
         doubts=tuple(doubts),
         arrived_by_stop=bool(arrived_by_stop),
+        arrive_bounds=_arrive_bounds(
+            ctx, int(agent), stop_line_xy, approach_heading, t_arrive
+        ),
     )
 
 
