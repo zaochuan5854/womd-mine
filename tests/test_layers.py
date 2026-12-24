@@ -1,0 +1,61 @@
+"""The responsibilities in docs/architecture.md, checked as import directions."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[1] / "src" / "womomine"
+
+FACTS = {"maneuvers", "lane_order", "regions"}
+JUDGEMENTS = {"evidence", "encounter", "right_of_way", "detectors"}
+
+# Module (or package) -> womomine modules it must not import.
+FORBIDDEN: dict[str, set[str]] = {
+    "geometry": FACTS | JUDGEMENTS | {"lanes", "signals", "context", "behavior", "events"},
+    "maneuvers": JUDGEMENTS | {"behavior"},
+    "lane_order": JUDGEMENTS | {"maneuvers", "behavior"},
+    "regions": JUDGEMENTS | {"maneuvers", "behavior"},
+    "right_of_way": {"evidence", "encounter", "detectors", "regions"},
+    "evidence": FACTS | {"right_of_way", "encounter", "detectors"},
+    "encounter": FACTS | {"right_of_way", "detectors"},
+    # Detectors choose who meets whom; motion and reactions are not theirs to judge.
+    "detectors": {"behavior"},
+}
+
+
+def _files(module: str) -> list[Path]:
+    package = SRC / module
+    return sorted(package.rglob("*.py")) if package.is_dir() else [SRC / f"{module}.py"]
+
+
+def _imports(path: Path) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+        else:
+            continue
+        found |= {n.split(".")[1] for n in names if n.startswith("womomine.")}
+    return found
+
+
+@pytest.mark.parametrize("module", sorted(FORBIDDEN))
+def test_module_only_uses_lower_layers(module: str) -> None:
+    for path in _files(module):
+        assert not _imports(path) & FORBIDDEN[module], path
+
+
+def test_detectors_do_not_import_each_other() -> None:
+    names = {p.stem for p in (SRC / "detectors").glob("*.py") if p.stem != "__init__"}
+    for path in (SRC / "detectors").glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                parts = node.module.split(".")
+                imported = set(parts[2:3]) | {alias.name for alias in node.names}
+                if parts[:2] == ["womomine", "detectors"]:
+                    assert not imported & (names - {path.stem}), path
