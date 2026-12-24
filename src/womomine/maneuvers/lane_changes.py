@@ -32,6 +32,8 @@ class LaneChange:
     lane_width_m: float
     route: np.ndarray  # observed path, extended along the target lane
     left_censored: bool  # movement was already under way when first observed
+    # Names of checks that fell slightly short; empty for a clear case.
+    doubts: tuple[str, ...]
 
 
 def find_lane_changes(ctx: ScenarioContext, agent: int) -> list[LaneChange]:

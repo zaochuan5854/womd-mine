@@ -40,7 +40,10 @@ class Merge:
     approach_lane: int  # which of ``site.approach_lanes`` it came from
     t_first: int  # first step observed on that approach
     t_merge: int | None  # body centre reaches the downstream lane
+    entered_by_lane_change: bool  # moved into approach_lane shortly before the merge
     route: np.ndarray  # observed path, extended along the downstream lane
+    # Names of checks that fell slightly short; empty for a clear case.
+    doubts: tuple[str, ...]
 
 
 def find_merge_sites(ctx: ScenarioContext) -> list[MergeSite]:

@@ -7,16 +7,27 @@ All regions are (P,2) polygons accepted by ``evidence.assess_opponent``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from womomine.context import ScenarioContext
 
 
-def agent_route(ctx: ScenarioContext, agent: int) -> np.ndarray | None:
-    """Observed path of an agent, extended along its lane (or straight ahead).
+@dataclass(frozen=True)
+class AgentRoute:
+    points: np.ndarray  # (P,2)
+    observed_length: float  # arclength of the part that was really driven
+    lane_ids: tuple[int, ...]  # lanes of the extension; empty when straight ahead
+
+
+def agent_routes(ctx: ScenarioContext, agent: int) -> list[AgentRoute]:
+    """Observed path of an agent with every plausible extension (lanes or straight).
 
     Meant for opponents. A maneuver already carries the better ``route`` of its
-    own agent. ``None`` when the agent never moves enough to have a direction.
+    own agent. Several routes mean the observation does not tell which way the
+    agent goes; the caller sees that instead of one silent guess. Empty when the
+    agent never moves enough to have a direction.
     """
     raise NotImplementedError
 

@@ -19,6 +19,7 @@ class TurnDirection(StrEnum):
 class TurnStage(StrEnum):
     COMPLETED = "completed"  # left the junction on the exit road
     IN_PROGRESS = "in_progress"  # observation ended after the turn had begun
+    ABORTED = "aborted"  # began to turn, then gave up and went another way or back
     WAITING = "waiting"  # never began to turn; only from a dedicated turn lane
 
 
@@ -42,6 +43,8 @@ class Turn:
     # Observed path from t_first, extended along lanes to 15 m past the turn.
     route: np.ndarray
     observed_length: float  # arclength of the observed part of ``route``
+    # Names of checks that fell slightly short; empty for a clear case.
+    doubts: tuple[str, ...]
 
 
 def find_turns(ctx: ScenarioContext, agent: int) -> list[Turn]:
@@ -49,7 +52,7 @@ def find_turns(ctx: ScenarioContext, agent: int) -> list[Turn]:
 
     A turn needs both a matching connector lane and an actual heading change;
     curved roads, lane changes and driveway exits are not turns. An agent that
-    waits in a lane with several possible exits yields nothing, because its
-    intent is unknown (spec ch. 4).
+    waits in a lane with several possible exits is returned once per possible
+    turn with the doubt ``"intent_unknown"`` (spec ch. 4 keeps it out of events).
     """
     raise NotImplementedError

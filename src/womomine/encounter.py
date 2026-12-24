@@ -37,6 +37,9 @@ class Encounter:
     route: np.ndarray
     candidates: tuple[OpponentCandidate, ...]
     intent_source: IntentSource
+    # Agents that are no opponents of this event type but may be the real reason
+    # for the subject's motion, e.g. a pedestrian (A3) while assessing an A1.
+    bystanders: tuple[OpponentCandidate, ...] = ()
     evidence_config: EvidenceConfig = DEFAULT_CONFIG
 
 
@@ -52,7 +55,10 @@ class AssessedEncounter:
 
 
 def assess(ctx: ScenarioContext, encounter: Encounter) -> AssessedEncounter:
-    """Assess every candidate, telling each about the others, and summarise."""
+    """Assess every candidate against the others and the bystanders, and summarise.
+
+    Bystanders only explain motion away; they never become opponents.
+    """
     raise NotImplementedError
 
 
