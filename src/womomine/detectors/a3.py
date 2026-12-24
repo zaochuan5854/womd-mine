@@ -463,6 +463,31 @@ def _mostly_in_crosswalk(scenario: object, poly: Polygon, cfg: A3Config) -> bool
     return False
 
 
+def _region_before_stop_line(
+    turn: Turn, route_s: np.ndarray, poly: Polygon
+) -> bool:
+    """Whether every part of the region lies at or before the stop line.
+
+    ``turn.stop_line_xy`` is unknown for some inferred turns; then the region
+    keeps its previous qualification.  Positions are compared along the
+    subject's route, matching the spec's "between the stop line and ...".
+    """
+    if turn.stop_line_xy is None or route_s.shape[0] < 2:
+        return False
+    stop_xy = np.asarray(turn.stop_line_xy, dtype=np.float64).reshape(2)
+    s_stop, _stop_dist = geometry.polyline_project(route_s, stop_xy)
+    if not np.isfinite(s_stop):
+        return False
+    coords = np.asarray(poly.exterior.coords, dtype=np.float64).reshape(-1, 2)
+    if coords.shape[0] == 0:
+        return False
+    s_coords, _dist = geometry.polyline_arclengths(route_s, coords)
+    finite = np.isfinite(s_coords)
+    if not np.any(finite):
+        return False
+    return bool(float(np.max(s_coords[finite])) <= s_stop + 1e-6)
+
+
 def _roadway_places(
     ctx: ScenarioContext,
     subject: int,
@@ -501,6 +526,11 @@ def _roadway_places(
             if region is None:
                 continue
             poly = _polygon(region)
+            # A conflict region entirely before the stop line is not between
+            # the stop line and the turn; this also applies to right-hook
+            # cyclists in the roadway.
+            if _region_before_stop_line(turn, route_s, poly):
+                continue
             if not right_hook:
                 if _mostly_in_crosswalk(scenario, poly, cfg):
                     continue
