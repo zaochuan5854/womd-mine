@@ -1,6 +1,8 @@
 """When a road user slowed, waited and set off, as a few straight speed segments.
 
-Single acceleration samples in WOMD are too noisy to say that somebody braked.
+Single acceleration samples in WOMD are too noisy to say that somebody braked,
+and the recorded velocity is noisier than the positions, so speed is taken from
+the positions. A tracking jump is not a change of speed.
 The speed curve of the whole track is therefore described by a small number of
 straight segments, and a change of speed is read from the segments. Why the
 speed changed is for ``evidence`` to decide.
@@ -32,6 +34,7 @@ class SpeedPhase:
     v_end: float
     accel: float  # m/s^2, slope of the segment
     rms_error: float  # m/s, how far the samples lie from the segment
+    ignored_samples: int  # tracking jumps inside the segment, left out of the fit
     start_observed: bool  # False: the phase was under way when first observed
     end_observed: bool  # False: observation ended during the phase
 

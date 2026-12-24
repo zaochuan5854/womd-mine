@@ -11,7 +11,7 @@
 | 順 | 対象 | 状態 |
 |---|---|---|
 | 1 | `geometry`、`kinematics`、証拠の層のうち通過の幾何（`evidence/passage.py`） | 完了。669 → 325 ms/シーン（00020の80シーン、A1・A3・B2の合計） |
-| 2 | `lanes`、`conflict`、`maneuvers/turns`、`maneuvers/merges`、`regions`、`geometry.swept_path`、検出器をまたぐ計算の使い回し | 着手 |
+| 2 | `lanes`、`conflict`、`maneuvers/turns`、`maneuvers/merges`、`regions`、`geometry.swept_path`、検出器をまたぐ計算の使い回し | 完了。259 → 172 ms/シーン（00047の60シーン、A1・A3・B2の合計） |
 | 3 | `lane_paths`、`lane_order`、`maneuvers/lane_changes` | レビュー後 |
 | 4 | `behavior`、証拠の判定規則、検出器 | 仕様1.7への改修と合否の確認が終わってから |
 
