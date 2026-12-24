@@ -79,8 +79,6 @@ def assess_opponent(
     )
     result.opponent_slow_intervals = behavior.slow_intervals(interp, opponent, _bcfg(cfg))
     result.opponent_decel_intervals = behavior.decel_intervals(interp, opponent, _bcfg(cfg))
-    result.subject_max_decel = max_decel_value(motion_s.accel, valid_s)
-    result.max_decel = max_decel_value(motion_o.accel, motion_o.valid)
 
     timing = pair_timing(
         ctx,
@@ -93,6 +91,8 @@ def assess_opponent(
     )
     result.subject_interval = timing.subject
     result.opponent_interval = timing.opponent
+    result.subject_max_decel = max_decel_value(motion_s.accel, valid_s & timing.window)
+    result.max_decel = max_decel_value(motion_o.accel, motion_o.valid & timing.window)
     if timing.rejection == RejectionReason.NO_PATH_OVERLAP:
         result.eligibility_rejection = RejectionReason.NO_PATH_OVERLAP
         for ev in Evidence:
