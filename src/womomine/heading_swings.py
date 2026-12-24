@@ -66,10 +66,12 @@ class HeadingSwing:
     end_observed: bool  # False: observation ended before it was parallel again
 
 
-def _heading_and_speed(
+def _agent_facts(
     ctx: ScenarioContext, agent: int, config: HeadingSwingConfig
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    def compute() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """One memo entry per agent: xy, heading, finite, valid, first_observed."""
+
+    def compute() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
         interp = ctx.interp
         idx = int(agent)
         valid = np.asarray(interp.valid[idx], dtype=bool)
@@ -79,40 +81,27 @@ def _heading_and_speed(
         speed = np.linalg.norm(vel, axis=-1)
         finite = valid & np.isfinite(xy).all(axis=-1) & np.isfinite(heading) & np.isfinite(speed)
         finite &= speed >= config.min_speed_mps
-        return xy, heading, finite
-
-    return ctx.memo(("heading_swings.heading_and_speed", int(agent), config), compute)
-
-
-def _observed_info(ctx: ScenarioContext, agent: int) -> tuple[np.ndarray, int]:
-    def compute() -> tuple[np.ndarray, int]:
-        interp = ctx.interp
-        idx = int(agent)
-        observed = np.asarray(interp.valid[idx], dtype=bool) & np.isfinite(
-            np.asarray(interp.xy[idx], dtype=np.float64)
-        ).all(axis=-1)
+        observed = valid & np.isfinite(xy).all(axis=-1)
         obs_steps = np.flatnonzero(observed)
         first_obs = int(obs_steps[0]) if obs_steps.size else 0
-        return observed, first_obs
+        return xy, heading, finite, valid, first_obs
 
-    return ctx.memo(("heading_swings.observed", int(agent)), compute)
-
-
-def _turn_data(ctx: ScenarioContext, agent: int) -> tuple[np.ndarray, np.ndarray]:
-    def compute() -> tuple[np.ndarray, np.ndarray]:
-        interp = ctx.interp
-        idx = int(agent)
-        valid = np.asarray(interp.valid[idx], dtype=bool)
-        heading = np.asarray(interp.heading[idx], dtype=np.float64)
-        return valid, heading
-
-    return ctx.memo(("heading_swings.turn_data", int(agent)), compute)
+    return ctx.memo(
+        ("heading_swings.agent_facts", int(agent), float(config.min_speed_mps)),
+        compute,
+    )
 
 
 def _relative_angle(
-    ctx: ScenarioContext, agent: int, path: LanePath, config: HeadingSwingConfig
+    ctx: ScenarioContext,
+    agent: int,
+    path: LanePath,
+    config: HeadingSwingConfig,
+    facts: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int] | None = None,
 ) -> np.ndarray:
-    xy, heading, finite = _heading_and_speed(ctx, agent, config)
+    if facts is None:
+        facts = _agent_facts(ctx, agent, config)
+    xy, heading, finite = facts[0], facts[1], facts[2]
     window = max(1, int(round(config.smoothing_s / config.dt)))
     if window % 2 == 0:
         window += 1
@@ -141,18 +130,14 @@ def relative_heading(
 
 
 def _own_heading_turn(
-    ctx: ScenarioContext,
-    agent: int,
+    valid: np.ndarray,
+    heading: np.ndarray,
     t0: int,
     t1: int,
     side_sign: float,
-    config: HeadingSwingConfig,
 ) -> float:
     if t1 <= t0:
         return 0.0
-    if t1 <= t0:
-        return 0.0
-    valid, heading = _turn_data(ctx, agent)
     return geometry.heading_turn_delta(
         valid, heading, int(t0), int(t1), float(side_sign), len(heading)
     )
@@ -172,12 +157,20 @@ def heading_swings(
     key = (
         "heading_swings.heading_swings",
         int(agent),
-        path.lane_ids,
-        path.lane_start_s,
         _path_key_parts(path),
         config,
     )
     return ctx.memo(key, lambda: _heading_swings_impl(ctx, agent, path, config))
+
+
+def heading_swings_direct(
+    ctx: ScenarioContext,
+    agent: int,
+    path: LanePath,
+    config: HeadingSwingConfig = DEFAULT_CONFIG,
+) -> tuple[HeadingSwing, ...]:
+    """Same swings without caching (for a caller that visits each path once)."""
+    return _heading_swings_impl(ctx, agent, path, config)
 
 
 def _heading_swings_impl(
@@ -186,16 +179,18 @@ def _heading_swings_impl(
     path: LanePath,
     config: HeadingSwingConfig,
 ) -> tuple[HeadingSwing, ...]:
-    angle = _relative_angle(ctx, agent, path, config)
+    facts = _agent_facts(ctx, agent, config)
+    angle = _relative_angle(ctx, agent, path, config, facts)
     n = len(angle)
     if n < 2:
         return ()
-    _observed, first_obs = _observed_info(ctx, agent)
+    first_obs = int(facts[4])
+    valid_turn, heading_turn = facts[3], facts[1]
     raw = geometry.extract_heading_swings(
         angle,
         float(config.min_swing_rad),
         float(config.parallel_rad),
-        int(first_obs),
+        first_obs,
     )
     swings: list[HeadingSwing] = []
     for (
@@ -212,7 +207,7 @@ def _heading_swings_impl(
     ) in raw:
         side = "left" if side_code == 1 else "right"
         own_turn = _own_heading_turn(
-            ctx, agent, t_start, t_peak, float(side_code), config
+            valid_turn, heading_turn, t_start, t_peak, float(side_code)
         )
         swings.append(
             HeadingSwing(

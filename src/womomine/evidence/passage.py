@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -566,6 +567,20 @@ def condition_mask(
     return cond
 
 
+def _route_body_polygon(
+    ctx: Any, points: np.ndarray, half_width: float
+) -> Any:
+    """Cached swept corridor for a route, or ``None`` for a degenerate path."""
+    if ctx is None:
+        return geometry.swept_path(points, 0.0, half_width, quad_segs=16)
+    key = ("evidence.path_polygon", points, float(half_width))
+    return _memo(
+        ctx,
+        key,
+        lambda: geometry.swept_path(points, 0.0, half_width, quad_segs=16),
+    )
+
+
 def paths_overlap(
     agents: Any,
     subject: int,
@@ -573,6 +588,8 @@ def paths_overlap(
     subject_route: np.ndarray | None,
     opponent_route: np.ndarray | None,
     cfg: EvidenceConfig,
+    *,
+    ctx: Any = None,
 ) -> bool | None:
     if subject_route is None or opponent_route is None:
         return None
@@ -590,10 +607,37 @@ def paths_overlap(
             or float(np.max(b_pts[:, 1])) + hb < float(np.min(a_pts[:, 1])) - ha
         ):
             return False
-    a = LineString(a_pts).buffer(0.5 * ws, cap_style="flat")
-    b = LineString(b_pts).buffer(0.5 * wo, cap_style="flat")
-    if not a.intersects(b):
-        return False
+        if (
+            LineString(a_pts).distance(LineString(b_pts)) > 0.5 * (ws + wo) + 1e-9
+        ):
+            return False
+        # A proper interior crossing lies at least one body half-width from
+        # every path end: both buffers then contain the same disk around the
+        # crossing, whose area is far above the overlap threshold.
+        r_safe = 0.99 * min(ha, hb)
+        if r_safe >= 0.02 and math.pi * r_safe * r_safe > cfg.path_overlap_min_area_m2:
+            la = LineString(a_pts)
+            lb = LineString(b_pts)
+            inter = la.intersection(lb)
+            if not inter.is_empty and inter.geom_type in ("Point", "MultiPoint"):
+                pts = [inter] if inter.geom_type == "Point" else list(inter.geoms)
+                margin = min(ha, hb) + 1e-3
+                la_len = float(la.length)
+                lb_len = float(lb.length)
+                for pt in pts:
+                    da = float(la.project(pt))
+                    db = float(lb.project(pt))
+                    if (
+                        margin < da < la_len - margin
+                        and margin < db < lb_len - margin
+                    ):
+                        return True
+    a = _route_body_polygon(ctx, a_pts, 0.5 * ws)
+    b = _route_body_polygon(ctx, b_pts, 0.5 * wo)
+    if a is None:
+        a = LineString(a_pts).buffer(0.5 * ws, cap_style="flat")
+    if b is None:
+        b = LineString(b_pts).buffer(0.5 * wo, cap_style="flat")
     return float(a.intersection(b).area) > cfg.path_overlap_min_area_m2
 
 

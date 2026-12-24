@@ -297,6 +297,53 @@ def neighbours_in_lane(
     )
 
 
+def neighbours_in_lane_range(
+    ctx: ScenarioContext,
+    agent: int,
+    lane_id: int,
+    steps: Any,
+    config: LaneOrderConfig = DEFAULT_CONFIG,
+    *,
+    route: np.ndarray | None = None,
+) -> list[LaneNeighbours]:
+    """``neighbours_in_lane`` for each step of a window, sharing the path."""
+    idx = int(agent)
+    step_list = [int(t) for t in steps]
+    key = (
+        "lane_order.neighbours_in_lane_range",
+        idx,
+        int(lane_id),
+        tuple(step_list),
+        config,
+        route,
+    )
+    return ctx.memo(
+        key,
+        lambda: _neighbours_in_lane_range_impl(
+            ctx, idx, int(lane_id), step_list, config, route
+        ),
+    )
+
+
+def _motion_headings(
+    interp: object, agent: int, times: np.ndarray
+) -> np.ndarray:
+    """``_motion_heading`` at each step as float array (NaN where None)."""
+    if times.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    vel = np.asarray(interp.vel[agent, times], dtype=np.float64)
+    heading = np.asarray(interp.heading[agent, times], dtype=np.float64)
+    finite_vel = np.isfinite(vel).all(axis=1)
+    speed = np.hypot(vel[:, 0], vel[:, 1])
+    use_vel = finite_vel & (speed > 0.5)
+    out = np.full(times.size, np.nan, dtype=np.float64)
+    if np.any(use_vel):
+        out[use_vel] = np.arctan2(vel[use_vel, 1], vel[use_vel, 0])
+    use_heading = (~use_vel) & np.isfinite(heading)
+    out[use_heading] = heading[use_heading]
+    return out
+
+
 def _neighbours_in_lane_impl(
     ctx: ScenarioContext,
     idx: int,
@@ -305,14 +352,39 @@ def _neighbours_in_lane_impl(
     config: LaneOrderConfig,
     route: np.ndarray | None,
 ) -> LaneNeighbours:
+    return _neighbours_in_lane_range_impl(ctx, idx, lane_id, [step], config, route)[0]
+
+
+def _neighbours_in_lane_range_impl(
+    ctx: ScenarioContext,
+    idx: int,
+    lane_id: int,
+    steps: list[int],
+    config: LaneOrderConfig,
+    route: np.ndarray | None,
+) -> list[LaneNeighbours]:
     scenario = ctx.scenario
     n = len(scenario.agents.ids)
     interp = ctx.interp
-    if not bool(interp.valid[idx, step]):
-        return LaneNeighbours(None, None)
-    agent_xy = np.asarray(interp.xy[idx, step], dtype=np.float64)
-    if not np.isfinite(agent_xy).all():
-        return LaneNeighbours(None, None)
+    out = [LaneNeighbours(None, None) for _ in steps]
+    if not steps or not (0 <= idx < n):
+        return out
+    step_arr = np.asarray(steps, dtype=np.int64)
+    in_range = (step_arr >= 0) & (step_arr < N_STEPS)
+    agent_xy = np.full((len(steps), 2), np.nan, dtype=np.float64)
+    agent_valid = np.zeros(len(steps), dtype=bool)
+    if np.any(in_range):
+        idx_ok = np.flatnonzero(in_range)
+        sub = step_arr[idx_ok]
+        valid_here = np.asarray(interp.valid[idx, sub], dtype=bool)
+        xy_here = np.asarray(interp.xy[idx, sub], dtype=np.float64)
+        finite_xy = np.isfinite(xy_here).all(axis=1)
+        keep = valid_here & finite_xy
+        chosen = idx_ok[keep]
+        agent_xy[chosen] = xy_here[keep]
+        agent_valid[chosen] = True
+    if not np.any(agent_valid):
+        return out
 
     forward = lane_path(
         ctx,
@@ -322,18 +394,42 @@ def _neighbours_in_lane_impl(
         ahead_m=float(config.chain_max_ahead_m),
     )
     if not forward.lane_ids:
-        return LaneNeighbours(None, None)
-    forward_total = _path_length(forward)
-    agent_pos = _position_on_forward(agent_xy, forward)
-    if agent_pos is None:
-        return LaneNeighbours(None, None)
-    agent_coord, agent_lane_heading = agent_pos
+        return out
+
+    forward_prep = forward._prepared()
+    agent_s = np.full(len(steps), np.nan, dtype=np.float64)
+    agent_lane_heading = np.full(len(steps), np.nan, dtype=np.float64)
+    agent_ok = np.zeros(len(steps), dtype=bool)
+    if forward_prep.points.shape[0] >= 2 and forward_prep.finite and forward_prep.locate_valid:
+        valid_idx = np.flatnonzero(agent_valid)
+        s_vals, _d, h_vals, positions_ok = geometry.prepared_extended_locate_many(
+            forward_prep, agent_xy[valid_idx]
+        )
+        agent_s[valid_idx] = s_vals
+        agent_lane_heading[valid_idx] = h_vals
+        agent_ok[valid_idx] = positions_ok
+    if not np.any(agent_ok):
+        return out
+
     agent_length, agent_width = agent_size(scenario.agents, idx)
-    agent_heading = _motion_heading(interp, idx, step)
-    agent_half = _body_half_extent(agent_length, agent_width, agent_heading, agent_lane_heading)
-    agent_front = agent_coord + agent_half
-    agent_rear = agent_coord - agent_half
-    agent_speed = _speed_at(interp, idx, step)
+    agent_headings = _motion_headings(interp, idx, step_arr)
+    agent_half = np.full(len(steps), 0.5 * agent_length, dtype=np.float64)
+    for j in np.flatnonzero(agent_ok):
+        heading = None
+        if np.isfinite(agent_headings[j]):
+            heading = float(agent_headings[j])
+        agent_half[j] = _body_half_extent(
+            agent_length, agent_width, heading, float(agent_lane_heading[j])
+        )
+    agent_front = agent_s + agent_half
+    agent_rear = agent_s - agent_half
+    agent_speed = np.array(
+        [
+            _speed_at(interp, idx, int(t)) if bool(agent_ok[j]) else None
+            for j, t in enumerate(steps)
+        ],
+        dtype=object,
+    )
 
     cache: dict[int, LanePath | None] = {}
     forward_index: dict[int, tuple[int, float]] = {
@@ -349,62 +445,222 @@ def _neighbours_in_lane_impl(
     ]
     for clid in chain_lanes:
         _single_path(ctx, int(clid), cache)
-    _ = forward_total
+    chain_info: list[tuple[int, object, float]] = []
+    for clid in chain_lanes:
+        single = cache.get(int(clid))
+        if single is None:
+            continue
+        offset = (
+            float(forward_index[int(clid)][1])
+            if int(clid) in forward_index
+            else float(back_offsets[int(clid)])
+        )
+        chain_info.append((int(clid), single._prepared(), offset))
+    corridor = config.lane_corridor_fraction * config.fallback_lane_width_m
+    cos_gate = float(np.cos(config.heading_align_rad))
+    pad = corridor + 0.3 + 1e-6
+    custom_track = getattr(ctx, "_match_lanes_fn", None) is not None
+    if chain_info:
+        chain_minx = np.asarray(
+            [float(prep.minx) for _c, prep, _o in chain_info], dtype=np.float64
+        )
+        chain_maxx = np.asarray(
+            [float(prep.maxx) for _c, prep, _o in chain_info], dtype=np.float64
+        )
+        chain_miny = np.asarray(
+            [float(prep.miny) for _c, prep, _o in chain_info], dtype=np.float64
+        )
+        chain_maxy = np.asarray(
+            [float(prep.maxy) for _c, prep, _o in chain_info], dtype=np.float64
+        )
 
-    ahead: tuple[float, int, float, float] | None = None
-    behind: tuple[float, int, float, float] | None = None
+    ahead_gap = np.full(len(steps), np.inf, dtype=np.float64)
+    ahead_other = np.full(len(steps), -1, dtype=np.int64)
+    behind_gap = np.full(len(steps), np.inf, dtype=np.float64)
+    behind_other = np.full(len(steps), -1, dtype=np.int64)
+    candidate_steps = np.flatnonzero(agent_ok)
+
     for other in range(n):
         if other == idx:
             continue
         if int(scenario.agents.types[other]) != int(AgentType.VEHICLE):
             continue
-        pos = _vehicle_position_on_chain(
-            ctx,
-            other,
-            step,
-            forward,
-            forward_index,
-            back_offsets,
-            cache,
-            config,
-        )
-        if pos is None:
+        sub_steps = step_arr[candidate_steps]
+        valid_o = np.asarray(interp.valid[other, sub_steps], dtype=bool)
+        if not np.any(valid_o):
             continue
-        coord, other_lane_heading = pos
-        length, width = agent_size(scenario.agents, other)
-        other_heading = _motion_heading(interp, other, step)
-        half = _body_half_extent(length, width, other_heading, other_lane_heading)
-        if coord >= agent_coord:
-            gap = (coord - half) - agent_front
-            if (
-                ahead is None
-                or gap < ahead[0] - 1e-12
-                or (abs(gap - ahead[0]) <= 1e-12 and other < ahead[1])
-            ):
-                ahead = (float(gap), other, float(coord), float(half))
-        else:
-            gap = agent_rear - (coord + half)
-            if (
-                behind is None
-                or gap < behind[0] - 1e-12
-                or (abs(gap - behind[0]) <= 1e-12 and other < behind[1])
-            ):
-                behind = (float(gap), other, float(coord), float(half))
+        xy_o = np.asarray(interp.xy[other, sub_steps], dtype=np.float64)
+        valid_o &= np.isfinite(xy_o).all(axis=1)
+        if not np.any(valid_o):
+            continue
+        if not custom_track and chain_info:
+            xyv = xy_o[valid_o]
+            near = np.any(
+                (
+                    (xyv[:, 0, None] >= chain_minx[None, :] - 6.0)
+                    & (xyv[:, 0, None] <= chain_maxx[None, :] + 6.0)
+                    & (xyv[:, 1, None] >= chain_miny[None, :] - 6.0)
+                    & (xyv[:, 1, None] <= chain_maxy[None, :] + 6.0)
+                ),
+                axis=1,
+            )
+            if not np.any(near):
+                continue
+        track = ctx.lane_track(other)
+        lane_arr = getattr(track, "lane_id", None)
+        lids = np.full(sub_steps.size, -1, dtype=np.int64)
+        if lane_arr is not None:
+            for k, t in enumerate(sub_steps.tolist()):
+                if t < len(lane_arr):
+                    lids[k] = int(lane_arr[t])
+        coords = np.full(candidate_steps.size, np.nan, dtype=np.float64)
+        lane_headings = np.full(candidate_steps.size, np.nan, dtype=np.float64)
+        pos_ok = np.zeros(candidate_steps.size, dtype=bool)
+        locals_ok = np.flatnonzero(valid_o)
+        # Positions assigned to lanes on the chain.
+        fwd_rows = np.array(
+            [
+                k
+                for k in locals_ok.tolist()
+                if lids[k] >= 0 and int(lids[k]) in forward_index
+            ],
+            dtype=np.int64,
+        )
+        if fwd_rows.size and forward_prep.points.shape[0] >= 2 and forward_prep.finite and forward_prep.locate_valid:
+            s_v, _d, h_v, ok_v = geometry.prepared_extended_locate_many(
+                forward_prep, xy_o[fwd_rows]
+            )
+            coords[fwd_rows[ok_v]] = s_v[ok_v]
+            lane_headings[fwd_rows[ok_v]] = h_v[ok_v]
+            pos_ok[fwd_rows[ok_v]] = True
+        back_rows = [
+            k
+            for k in locals_ok.tolist()
+            if lids[k] >= 0
+            and int(lids[k]) not in forward_index
+            and int(lids[k]) in back_offsets
+        ]
+        if back_rows:
+            grouped: dict[int, list[int]] = {}
+            for k in back_rows:
+                grouped.setdefault(int(lids[k]), []).append(k)
+            for lid_b, rows in grouped.items():
+                single = cache.get(int(lid_b))
+                if single is None:
+                    continue
+                prep = single._prepared()
+                if prep.points.shape[0] < 2 or not prep.finite or not prep.locate_valid:
+                    continue
+                row_idx = np.asarray(rows, dtype=np.int64)
+                s_v, _d, h_v, ok_v = geometry.prepared_extended_locate_many(
+                    prep, xy_o[row_idx]
+                )
+                good_rows = row_idx[ok_v]
+                coords[good_rows] = back_offsets[int(lid_b)] + s_v[ok_v]
+                lane_headings[good_rows] = h_v[ok_v]
+                pos_ok[good_rows] = True
+        # Missing lane assignment: geometric fallback within a narrow corridor.
+        other_headings = _motion_headings(interp, other, sub_steps)
+        fallback_rows = np.array(
+            [k for k in locals_ok.tolist() if lids[k] < 0], dtype=np.int64
+        )
+        for k in fallback_rows.tolist():
+            if not np.isfinite(other_headings[k]):
+                continue
+            heading = float(other_headings[k])
+            bx, by = float(xy_o[k, 0]), float(xy_o[k, 1])
+            best: tuple[float, float, float] | None = None
+            for clid, sprep, offset in chain_info:
+                if (
+                    bx < sprep.minx - pad
+                    or bx > sprep.maxx + pad
+                    or by < sprep.miny - pad
+                    or by > sprep.maxy + pad
+                ):
+                    continue
+                loc_ext = geometry.prepared_extended_locate(sprep, xy_o[k])
+                if loc_ext is None:
+                    continue
+                s_val, d_val, lane_heading = loc_ext
+                total_len = sprep.total
+                if s_val < -0.3 or s_val > total_len + 0.3:
+                    continue
+                dist = abs(float(d_val))
+                if dist > corridor:
+                    continue
+                dh = abs(float(wrap_angle(heading - lane_heading)))
+                if np.cos(dh) < cos_gate:
+                    continue
+                coord = offset + float(s_val)
+                if best is None or dist < best[0]:
+                    best = (dist, float(coord), float(lane_heading))
+            if best is not None:
+                coords[k], lane_headings[k] = best[1], best[2]
+                pos_ok[k] = True
+        if not np.any(pos_ok):
+            continue
+        other_length, other_width = agent_size(scenario.agents, other)
+        lanes_here = np.flatnonzero(pos_ok)
+        for k in lanes_here.tolist():
+            coord = float(coords[k])
+            other_lane_heading = float(lane_headings[k])
+            other_heading = (
+                float(other_headings[k]) if np.isfinite(other_headings[k]) else None
+            )
+            half = _body_half_extent(
+                other_length, other_width, other_heading, other_lane_heading
+            )
+            j = int(candidate_steps[k])
+            if coord >= float(agent_s[j]):
+                gap = (coord - half) - float(agent_front[j])
+                if (
+                    int(ahead_other[j]) < 0
+                    or gap < float(ahead_gap[j]) - 1e-12
+                    or (
+                        abs(gap - float(ahead_gap[j])) <= 1e-12
+                        and other < int(ahead_other[j])
+                    )
+                ):
+                    ahead_gap[j] = gap
+                    ahead_other[j] = other
+            else:
+                gap = float(agent_rear[j]) - (coord + half)
+                if (
+                    int(behind_other[j]) < 0
+                    or gap < float(behind_gap[j]) - 1e-12
+                    or (
+                        abs(gap - float(behind_gap[j])) <= 1e-12
+                        and other < int(behind_other[j])
+                    )
+                ):
+                    behind_gap[j] = gap
+                    behind_other[j] = other
 
-    ahead_vehicle: AdjacentVehicle | None = None
-    if ahead is not None:
-        gap, other, _c, _h = ahead
-        headway = _headway(gap, agent_speed, config.standing_speed_mps)
-        ahead_vehicle = AdjacentVehicle(agent=int(other), gap_m=gap, headway_s=headway)
-
-    behind_vehicle: AdjacentVehicle | None = None
-    if behind is not None:
-        gap, other, _c, _h = behind
-        speed = _speed_at(interp, other, step)
-        headway = _headway(gap, speed, config.standing_speed_mps)
-        behind_vehicle = AdjacentVehicle(agent=int(other), gap_m=gap, headway_s=headway)
-
-    return LaneNeighbours(ahead=ahead_vehicle, behind=behind_vehicle)
+    for j in range(len(steps)):
+        if not bool(agent_ok[j]):
+            continue
+        ahead_vehicle: AdjacentVehicle | None = None
+        if int(ahead_other[j]) >= 0:
+            gap = float(ahead_gap[j])
+            speed = agent_speed[j]
+            headway = _headway(
+                gap,
+                None if speed is None else float(speed),
+                config.standing_speed_mps,
+            )
+            ahead_vehicle = AdjacentVehicle(
+                agent=int(ahead_other[j]), gap_m=gap, headway_s=headway
+            )
+        behind_vehicle: AdjacentVehicle | None = None
+        if int(behind_other[j]) >= 0:
+            gap = float(behind_gap[j])
+            speed = _speed_at(interp, int(behind_other[j]), int(steps[j]))
+            headway = _headway(gap, speed, config.standing_speed_mps)
+            behind_vehicle = AdjacentVehicle(
+                agent=int(behind_other[j]), gap_m=gap, headway_s=headway
+            )
+        out[j] = LaneNeighbours(ahead=ahead_vehicle, behind=behind_vehicle)
+    return out
 
 
 def _speed_at(interp: object, agent: int, t: int) -> float | None:

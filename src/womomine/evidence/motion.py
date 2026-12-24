@@ -74,6 +74,40 @@ def _wait_speed_threshold(agent_type: int, cfg: EvidenceConfig) -> float:
     return cfg.slow_speed_mps
 
 
+# Only these config values enter agent_motion's motion, the signal/stop-sign
+# masks and the leader masks.  Keeping the key to them lets near-miss
+# relaxations of unrelated thresholds reuse the same motion.
+_AGENT_MOTION_CONFIG_FIELDS = (
+    "dt",
+    "slow_speed_mps",
+    "signal_release_grace_s",
+    "stop_line_tolerance_m",
+    "stop_sign_normal_wait_s",
+    "stop_sign_near_m",
+    "leader_same_direction_rad",
+    "leader_lateral_m",
+    "leader_same_lane_tight_m",
+    "leader_max_gap_m",
+    "leader_max_headway_s",
+    "leader_route_lateral_m",
+    "leader_route_max_angle_rad",
+    "leader_min_ahead_m",
+    "leader_speed_margin_mps",
+)
+
+# Values free_profile reads from cfg (pedestrian walk/launch parameters and dt).
+_FREE_PROFILE_CONFIG_FIELDS = (
+    "dt",
+    "walk_stopped_mps",
+    "pedestrian_default_speed_mps",
+    "pedestrian_free_accel_mps2",
+)
+
+
+def _config_values(cfg: EvidenceConfig, names: tuple[str, ...]) -> tuple[float, ...]:
+    return tuple(float(getattr(cfg, name)) for name in names)
+
+
 def phase_profile(ctx: Any, agent: int) -> PhaseProfile:
     """Fitted speed-phase profile of ``agent``, cached per scene."""
     key = ("evidence.phase_profile", int(agent))
@@ -160,7 +194,7 @@ def free_profile(
         t0,
         round(horizon_s, 3),
         int(ctx.scenario.agents.types[agent]),
-        cfg,
+        _config_values(cfg, _FREE_PROFILE_CONFIG_FIELDS),
     )
 
     def compute() -> FreeProfile | None:
@@ -447,10 +481,9 @@ def _leader_masks(
     scenario = ctx.scenario
     agents = scenario.agents
     interp = ctx.interp
-    n_agents = len(agents.ids)
-    agent_i = int(agent)
     lead_masks: dict[int, np.ndarray] = {}
     same_lane_masks: dict[int, np.ndarray] = {}
+    agent_i = int(agent)
     valid = (
         np.asarray(interp.valid[agent_i], dtype=bool)
         & np.isfinite(interp.xy[agent_i]).all(axis=-1)
@@ -458,31 +491,16 @@ def _leader_masks(
     steps = np.flatnonzero(valid)
     if steps.size == 0:
         return (lead_masks, same_lane_masks)
-    # Directions for all agents at these steps, vectorised once.
+    # Positions for all agents at the observed steps, to screen the few that
+    # can matter; directions are then computed for those only.
     xy_all = np.asarray(interp.xy[:, steps, :], dtype=np.float64)
-    vel_all = np.asarray(interp.vel[:, steps, :], dtype=np.float64)
-    heading_all = np.asarray(interp.heading[:, steps], dtype=np.float64)
     valid_all = np.asarray(interp.valid[:, steps], dtype=bool) & np.isfinite(xy_all).all(axis=2)
-    vel_finite = np.isfinite(vel_all).all(axis=2)
-    vel_norm = np.linalg.norm(np.where(vel_finite[..., None], vel_all, 0.0), axis=2)
-    use_vel = vel_finite & (vel_norm >= 0.3)
-    heading_finite = np.isfinite(heading_all)
-    dirs_all = np.zeros((n_agents, steps.size, 2), dtype=np.float64)
-    safe_norm = np.where(use_vel, vel_norm, 1.0)
-    vel_dir = vel_all / safe_norm[..., None]
-    cos_h = np.cos(heading_all)
-    sin_h = np.sin(heading_all)
-    head_dir = np.stack([cos_h, sin_h], axis=-1)
-    dirs_all = np.where(use_vel[..., None], vel_dir, head_dir)
-    dir_ok_all = use_vel | heading_finite
-    dirs_all = np.where(dir_ok_all[..., None], dirs_all, 0.0)
     xy_a = xy_all[agent_i]
-    dirs_a = dirs_all[agent_i]
-    dir_ok_a = dir_ok_all[agent_i]
     speed_a = np.asarray(profile.speed[steps], dtype=np.float64)
     speed_a = np.where(np.isfinite(speed_a), np.maximum(speed_a, 0.0), 0.0)
     route_s_a = None
     route_bbox = None
+    route_prep = None
     if route_pts is not None and route_pts.shape[0] >= 2:
         s_arr, _ = route_projection(ctx, agent_i, route_pts)
         route_s_a = s_arr[steps]
@@ -492,6 +510,9 @@ def _leader_masks(
             float(np.max(route_pts[:, 0])) + margin,
             float(np.min(route_pts[:, 1])) - margin,
             float(np.max(route_pts[:, 1])) + margin,
+        )
+        route_prep = geometry.prepare_polyline(
+            route_pts, assume_finite=True, need_bounds=False, need_headings=False
         )
     lane_a = None
     track_fn = getattr(ctx, "lane_track", None)
@@ -517,78 +538,118 @@ def _leader_masks(
         & (xy_all[:, :, 1] >= ymin)
         & (xy_all[:, :, 1] <= ymax)
     )
-    candidates = np.flatnonzero(np.any(in_box, axis=1)).tolist()
-    for other in candidates:
-        if other == agent_i:
-            continue
-        if int(agents.types[other]) != int(AgentType.VEHICLE):
-            continue
-        ok = valid_all[other]
-        if not np.any(ok):
-            continue
-        xy_o = xy_all[other]
-        dirs_o = dirs_all[other]
-        dir_ok_o = dir_ok_all[other]
-        lane_o = None
-        if lane_a is not None and callable(track_fn):
+    n_agents = len(agents.ids)
+    types = np.asarray(agents.types, dtype=np.int64)
+    candidate_mask = (
+        np.any(in_box, axis=1)
+        & (types == int(AgentType.VEHICLE))
+        & (np.arange(n_agents) != agent_i)
+    )
+    candidates = np.flatnonzero(candidate_mask)
+    if candidates.size == 0:
+        return (lead_masks, same_lane_masks)
+    n_cand = int(candidates.size)
+    n_steps = int(steps.size)
+    sel = np.concatenate((np.asarray([agent_i], dtype=np.int64), candidates))
+    vel_sel = np.asarray(interp.vel[sel][:, steps, :], dtype=np.float64)
+    heading_sel = np.asarray(interp.heading[sel][:, steps], dtype=np.float64)
+    vel_finite = np.isfinite(vel_sel).all(axis=2)
+    vel_norm = np.linalg.norm(np.where(vel_finite[..., None], vel_sel, 0.0), axis=2)
+    use_vel = vel_finite & (vel_norm >= 0.3)
+    heading_finite = np.isfinite(heading_sel)
+    safe_norm = np.where(use_vel, vel_norm, 1.0)
+    vel_dir = vel_sel / safe_norm[..., None]
+    head_dir = np.stack([np.cos(heading_sel), np.sin(heading_sel)], axis=-1)
+    dirs_sel = np.where(use_vel[..., None], vel_dir, head_dir)
+    dir_ok_sel = use_vel | heading_finite
+    dirs_sel = np.where(dir_ok_sel[..., None], dirs_sel, 0.0)
+    dirs_a = dirs_sel[0]
+    dir_ok_a = dir_ok_sel[0]
+    ok_c = valid_all[candidates]
+    dirs_c = dirs_sel[1:]
+    dir_ok_c = dir_ok_sel[1:]
+    xy_c = xy_all[candidates]
+    matched = np.zeros((n_cand, n_steps), dtype=bool)
+    route_same = np.zeros((n_cand, n_steps), dtype=bool)
+
+    if route_pts is not None and route_s_a is not None and route_prep is not None:
+        rows, cols = np.nonzero(ok_c)
+        if rows.size:
+            s_flat, d_flat, _seg = geometry.project_polyline_many(
+                route_pts, xy_c[rows, cols]
+            )
+            gap = s_flat - route_s_a[cols]
+            safe_sp = np.where(speed_a > 0.5, speed_a, 1.0)
+            ahead = (
+                dir_ok_c[rows, cols]
+                & np.isfinite(gap)
+                & (gap > cfg.leader_min_ahead_m)
+                & (d_flat <= cfg.leader_route_lateral_m)
+                & (
+                    (gap <= cfg.leader_max_gap_m)
+                    | (gap / safe_sp[cols] <= cfg.leader_max_headway_s)
+                )
+            )
+            ahead_rows = np.flatnonzero(ahead)
+            if ahead_rows.size:
+                idx = ahead_rows
+                tx, ty, tan_valid = geometry.prepared_tangents(route_prep, s_flat[idx])
+                dot = tx * dirs_c[rows[idx], cols[idx], 0] + ty * dirs_c[
+                    rows[idx], cols[idx], 1
+                ]
+                angle = np.arccos(np.clip(dot, -1.0, 1.0))
+                good = tan_valid & (angle <= cfg.leader_route_max_angle_rad)
+                taken = idx[good]
+                matched[rows[taken], cols[taken]] = True
+                tight = d_flat[taken] <= cfg.leader_same_lane_tight_m
+                tight_rows = taken[tight]
+                route_same[rows[tight_rows], cols[tight_rows]] = True
+
+    lane_c = np.full((n_cand, n_steps), -1, dtype=np.int64)
+    if lane_a is not None and callable(track_fn):
+        lane_a_steps = lane_a[steps]
+        for ci, other in enumerate(candidates.tolist()):
             try:
                 lane_o = np.asarray(
                     getattr(track_fn(other), "lane_id", np.full(N_STEPS, -1)),
                     dtype=np.int64,
                 )
+                lane_c[ci] = lane_o[steps]
             except Exception:
-                lane_o = None
-        has_lane = np.zeros(steps.size, dtype=bool)
-        same_lane = np.zeros(steps.size, dtype=bool)
-        if lane_a is not None and lane_o is not None:
-            has_lane = ok & (lane_a[steps] >= 0) & (lane_o[steps] >= 0)
-            same_lane = has_lane & (lane_a[steps] == lane_o[steps])
-        matched = np.zeros(steps.size, dtype=bool)
-        route_same_lane = np.zeros(steps.size, dtype=bool)
-        if route_pts is not None and route_s_a is not None:
-            s_o, d_o, _seg = geometry.project_polyline_many(route_pts, xy_o)
-            gap = s_o - route_s_a
-            safe_sp = np.where(speed_a > 0.5, speed_a, 1.0)
-            ahead = (
-                ok
-                & dir_ok_o
-                & np.isfinite(gap)
-                & (gap > cfg.leader_min_ahead_m)
-                & (d_o <= cfg.leader_route_lateral_m)
-                & ((gap <= cfg.leader_max_gap_m) | (gap / safe_sp <= cfg.leader_max_headway_s))
-            )
-            if np.any(ahead):
-                for k in np.flatnonzero(ahead).tolist():
-                    tangent = geometry.polyline_tangent(route_pts, float(s_o[k]))
-                    if tangent is None:
-                        continue
-                    dot = float(np.clip(np.dot(tangent, dirs_o[k]), -1.0, 1.0))
-                    if float(np.arccos(dot)) <= cfg.leader_route_max_angle_rad:
-                        matched[k] = True
-                        if d_o[k] <= cfg.leader_same_lane_tight_m:
-                            route_same_lane[k] = True
-        rel = xy_o - xy_a
-        lon = rel[:, 0] * dirs_a[:, 0] + rel[:, 1] * dirs_a[:, 1]
-        lat = np.abs(dirs_a[:, 0] * rel[:, 1] - dirs_a[:, 1] * rel[:, 0])
-        dot = np.sum(dirs_a * dirs_o, axis=1)
-        angle = np.arccos(np.clip(dot, -1.0, 1.0))
-        same_dir = ok & dir_ok_a & dir_ok_o & (angle < cfg.leader_same_direction_rad)
-        safe_sp = np.where(speed_a > 0.5, speed_a, 1.0)
-        headway = np.where(lon > 0.0, lon / safe_sp, np.inf)
-        straight_ok = (
-            same_dir
-            & (lon > 0.0)
-            & (lat <= cfg.leader_lateral_m)
-            & ((lon <= cfg.leader_max_gap_m) | (headway <= cfg.leader_max_headway_s))
+                continue
+        has_lane = ok_c & (lane_a_steps[None, :] >= 0) & (lane_c >= 0)
+        same_lane = has_lane & (lane_a_steps[None, :] == lane_c)
+    else:
+        has_lane = np.zeros((n_cand, n_steps), dtype=bool)
+        same_lane = np.zeros((n_cand, n_steps), dtype=bool)
+    rel = xy_c - xy_a[None, :, :]
+    lon = rel[:, :, 0] * dirs_a[None, :, 0] + rel[:, :, 1] * dirs_a[None, :, 1]
+    lat = np.abs(
+        dirs_a[None, :, 0] * rel[:, :, 1] - dirs_a[None, :, 1] * rel[:, :, 0]
+    )
+    dot = np.sum(dirs_a[None, :, :] * dirs_c, axis=2)
+    angle = np.arccos(np.clip(dot, -1.0, 1.0))
+    same_dir = ok_c & dir_ok_a[None, :] & dir_ok_c & (angle < cfg.leader_same_direction_rad)
+    safe_sp = np.where(speed_a > 0.5, speed_a, 1.0)
+    headway = np.where(lon > 0.0, lon / safe_sp[None, :], np.inf)
+    straight_ok = (
+        same_dir
+        & (lon > 0.0)
+        & (lat <= cfg.leader_lateral_m)
+        & (
+            (lon <= cfg.leader_max_gap_m)
+            | (headway <= cfg.leader_max_headway_s)
         )
-        tight = lat <= cfg.leader_same_lane_tight_m
-        allowed = same_lane | (~has_lane) | tight
-        straight = straight_ok & allowed
-        matched |= straight
-        same_lane_mask = matched & (
-            same_lane | route_same_lane | (~has_lane & straight) | (tight & straight)
-        )
-        if not np.any(matched):
+    )
+    tight = lat <= cfg.leader_same_lane_tight_m
+    allowed = same_lane | (~has_lane) | tight
+    straight = straight_ok & allowed
+    matched |= straight
+    same_lane_mask = matched & (
+        same_lane | route_same | (~has_lane & straight) | (tight & straight)
+    )
+    for ci, other in enumerate(candidates.tolist()):
+        if not np.any(matched[ci]):
             continue
         other_profile = phase_profile(ctx, other)
         other_speed = other_profile.speed[steps]
@@ -599,13 +660,13 @@ def _leader_masks(
         slow_or_slowing = other_low | (
             other_slowing & finite_other & (other_speed <= speed_a + cfg.leader_speed_margin_mps)
         )
-        explain_steps = matched & (closing | slow_or_slowing)
+        explain_steps = matched[ci] & (closing | slow_or_slowing)
         if not np.any(explain_steps):
             continue
         out = np.zeros(N_STEPS, dtype=bool)
         out_same = np.zeros(N_STEPS, dtype=bool)
         out[steps[explain_steps]] = True
-        out_same[steps[explain_steps & same_lane_mask]] = True
+        out_same[steps[explain_steps & same_lane_mask[ci]]] = True
         lead_masks[int(other)] = out
         same_lane_masks[int(other)] = out_same
     return (lead_masks, same_lane_masks)
@@ -620,7 +681,7 @@ def agent_motion(
         "evidence.agent_motion",
         int(agent),
         None if route_pts is None else route_pts,
-        config,
+        _config_values(config, _AGENT_MOTION_CONFIG_FIELDS),
     )
 
     def compute() -> AgentMotion:

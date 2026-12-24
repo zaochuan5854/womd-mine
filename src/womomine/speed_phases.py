@@ -305,29 +305,7 @@ def _dp_endpoints(
     if m <= 1:
         return [0] if m == 1 else []
     costs = _segment_cost_matrix(m, pref, penalty, outlier_cost, max_slope, dt)
-    best = np.full(m, np.inf)
-    back = np.zeros(m, dtype=np.int64)
-    best[1] = costs[0, 1]
-    for j in range(2, m):
-        cand = costs[1:j, j] + best[1:j]
-        arg = int(cand.argmin())
-        split_cost = float(cand[arg])
-        base_cost = float(costs[0, j])
-        if base_cost <= split_cost:
-            best[j] = base_cost
-        else:
-            best[j] = split_cost
-            back[j] = arg + 1
-    if not np.isfinite(best[m - 1]):
-        return [0, m - 1]
-    endpoints = [m - 1]
-    cur = m - 1
-    while back[cur] > 0:
-        cur = int(back[cur])
-        endpoints.append(cur)
-    endpoints.append(0)
-    endpoints.reverse()
-    return endpoints
+    return [int(v) for v in kinematics.segment_dp_endpoints(costs)]
 
 
 def _wline_stats(
@@ -509,96 +487,8 @@ def _solve_continuous_spline(
     Returns knot values (zero at stops) and the active-sample SSE.
     """
     n_seg = len(segments)
-    n_knots = n_seg + 1
-    knots = [int(segments[0][0])] + [int(seg[1]) for seg in segments]
-    fixed = [False] * n_knots
-    for r, seg in enumerate(segments):
-        if bool(seg[2]):
-            fixed[r] = True
-            fixed[r + 1] = True
-    free_map = [-1] * n_knots
-    n_free = 0
-    for q in range(n_knots):
-        if not fixed[q]:
-            free_map[q] = n_free
-            n_free += 1
-    z = np.zeros(n_knots, dtype=np.float64)
-    syy_total = float(pref[2][y.size])
-    if n_free == 0:
-        return z, syy_total
-    diag = [0.0] * n_free
-    off = [0.0] * max(n_free - 1, 0)
-    rhs = [0.0] * n_free
-
-    def _range_sum(pref_arr: np.ndarray, lo: int, hi: int) -> float:
-        # sum over indices lo..hi inclusive
-        if hi < lo:
-            return 0.0
-        return float(pref_arr[hi + 1] - pref_arr[lo])
-
-    p_w, p_wy, p_wyy, p_wk, p_wkk, p_wky, _ = pref
-    for r, seg in enumerate(segments):
-        a, b, is_stop = int(seg[0]), int(seg[1]), bool(seg[2])
-        if is_stop or b <= a:
-            continue
-        f0 = free_map[r]
-        f1 = free_map[r + 1]
-        if f0 < 0 and f1 < 0:
-            continue
-        if b - a >= 2:
-            lo = a + 1
-            hi = b - 1
-            n = _range_sum(p_w, lo, hi)
-            if n > 0.0:
-                s1 = _range_sum(p_wk, lo, hi)
-                s2 = _range_sum(p_wkk, lo, hi)
-                sy = _range_sum(p_wy, lo, hi)
-                sty = _range_sum(p_wky, lo, hi)
-                d = float(b - a)
-                inv = 1.0 / d
-                inv2 = inv * inv
-                c00 = (b * b * n - 2.0 * b * s1 + s2) * inv2
-                c11 = (s2 - 2.0 * a * s1 + a * a * n) * inv2
-                c01 = ((a + b) * s1 - s2 - a * b * n) * inv2
-                r0 = (b * sy - sty) * inv
-                r1 = (sty - a * sy) * inv
-                if f0 >= 0:
-                    diag[f0] += c00
-                    rhs[f0] += r0
-                if f1 >= 0:
-                    diag[f1] += c11
-                    rhs[f1] += r1
-                if f0 >= 0 and f1 >= 0:
-                    lo_f = f0 if f0 < f1 else f1
-                    off[lo_f] += c01
-    for q in range(n_knots):
-        k = knots[q]
-        fq = free_map[q]
-        if fq >= 0 and bool(active_mask[k]):
-            diag[fq] += 1.0
-            rhs[fq] += float(y[k])
-    n = n_free
-    b_diag = diag[:]
-    d = rhs[:]
-    for i in range(1, n):
-        denom = b_diag[i - 1]
-        w = off[i - 1] / denom if denom != 0.0 else 0.0
-        b_diag[i] -= w * off[i - 1]
-        d[i] -= w * d[i - 1]
-    sol = [0.0] * n
-    if b_diag[n - 1] != 0.0:
-        sol[n - 1] = d[n - 1] / b_diag[n - 1]
-    for i in range(n - 2, -1, -1):
-        sol[i] = (d[i] - off[i] * sol[i + 1]) / b_diag[i] if b_diag[i] != 0.0 else 0.0
-    dot = 0.0
-    for q in range(n_knots):
-        fq = free_map[q]
-        if fq >= 0:
-            val = sol[fq]
-            z[q] = val
-            dot += val * rhs[fq]
-    sse = max(syy_total - dot, 0.0)
-    return z, sse
+    z, sse = kinematics.continuous_spline_solve(y, active_mask, segments, pref)
+    return z, float(sse)
 
 
 def _continuous_fit(
@@ -687,19 +577,26 @@ def _fit_run(
         segments = _prepare_segments(
             y, active_mask, endpoints, stop_floor, pref
         )
-        segments = _merge_similar_segments(
+        merged_segments = _merge_similar_segments(
             segments, pref, sigma, dt, steady_z, merge_z
         )
-        segments = _prepare_segments(
-            y,
-            active_mask,
-            [int(segments[0][0])] + [int(seg[1]) for seg in segments],
-            stop_floor,
-            pref,
-        )
-        segments = _merge_similar_segments(
-            segments, pref, sigma, dt, steady_z, merge_z
-        )
+        if len(merged_segments) != len(segments) or any(
+            int(a[0]) != int(b[0]) or int(a[1]) != int(b[1]) or bool(a[2]) != bool(b[2])
+            for a, b in zip(merged_segments, segments, strict=True)
+        ):
+            segments = _prepare_segments(
+                y,
+                active_mask,
+                [int(seg[0]) for seg in merged_segments]
+                + [int(merged_segments[-1][1])],
+                stop_floor,
+                pref,
+            )
+            segments = _merge_similar_segments(
+                segments, pref, sigma, dt, steady_z, merge_z
+            )
+        else:
+            segments = merged_segments
         if refine and len(segments) > 1:
             segments = _refine_segments(
                 y,

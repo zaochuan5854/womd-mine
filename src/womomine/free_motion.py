@@ -218,6 +218,16 @@ def curve_speed(route: np.ndarray, s: np.ndarray) -> np.ndarray:
     return _speed_cap(s_grid, kappa, s_arr, CONFIG.lateral_accel_mps2)
 
 
+def _curvature_cached(
+    ctx: ScenarioContext, route: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    memo = getattr(ctx, "memo", None)
+    if callable(memo):
+        key = ("free_motion.curvature_profile", route)
+        return memo(key, lambda: curvature_profile(route, CONFIG))
+    return curvature_profile(route, CONFIG)
+
+
 def _project_arclength(pts: np.ndarray, cum: np.ndarray, xy: np.ndarray) -> float:
     if pts.shape[0] < 2 or not np.isfinite(xy).all():
         return 0.0
@@ -311,7 +321,7 @@ def free_motion(
         )
 
     # Curvature of the bend ahead, queried from the vehicle's start on the route.
-    s_grid, kappa, pts, cum = curvature_profile(route, cfg)
+    s_grid, kappa, pts, cum = _curvature_cached(ctx, route)
     total_route = float(cum[-1]) if cum.size else 0.0
     s_start = 0.0
     if pos is not None and pts.shape[0] >= 2:

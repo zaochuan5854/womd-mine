@@ -279,3 +279,52 @@ def oriented_box_vertices(
     rear_right = center + np.stack([-fx - lx, -fy - ly], axis=-1)
     front_right = center + np.stack([fx - lx, fy - ly], axis=-1)
     return np.stack([front_left, rear_left, rear_right, front_right], axis=-2)
+
+
+def segment_dp_endpoints(costs: Any) -> list[int]:
+    """Breakpoints chosen by the penalised segment dynamic program."""
+    matrix = np.ascontiguousarray(np.asarray(costs, dtype=np.float64))
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("costs must be a square matrix")
+    m = matrix.shape[0]
+    if m == 0:
+        return []
+    if m == 1:
+        return [0]
+    out = np.empty(m, dtype=np.int64)
+    count = int(kernels.dp_segment_endpoints(matrix, out))
+    return [int(v) for v in out[:count]]
+
+
+def continuous_spline_solve(
+    y: Any,
+    active_mask: Any,
+    segments: Any,
+    pref: tuple[np.ndarray, ...],
+) -> tuple[np.ndarray, float]:
+    """Solve the continuous-spline weights from segment lists and prefix sums."""
+    seg_rows = list(segments)
+    n_seg = len(seg_rows)
+    seg_a = np.empty(n_seg, dtype=np.int64)
+    seg_b = np.empty(n_seg, dtype=np.int64)
+    seg_stop = np.empty(n_seg, dtype=np.bool_)
+    for r, seg in enumerate(seg_rows):
+        seg_a[r] = int(seg[0])
+        seg_b[r] = int(seg[1])
+        seg_stop[r] = bool(seg[2])
+    z = np.zeros(n_seg + 1, dtype=np.float64)
+    sse = kernels.continuous_spline_solve(
+        np.ascontiguousarray(y, dtype=np.float64),
+        np.ascontiguousarray(active_mask, dtype=np.bool_),
+        seg_a,
+        seg_b,
+        seg_stop,
+        pref[0],
+        pref[1],
+        pref[2],
+        pref[3],
+        pref[4],
+        pref[5],
+        z,
+    )
+    return z, float(sse)

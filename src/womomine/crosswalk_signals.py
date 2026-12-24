@@ -71,10 +71,16 @@ DEFAULT_CONFIG = CrosswalkSignalConfig()
 class _Branch:
     lane_id: int
     points: np.ndarray  # (P, 2) full movement path
-    line: LineString
+    line: LineString | None
     kind: str  # "straight" or "turn"
     groups: frozenset[int]
     direction: np.ndarray | None
+    bounds: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+    def ensure_line(self) -> LineString:
+        if self.line is None:
+            self.line = LineString(self.points)
+        return self.line
 
 
 @dataclass
@@ -312,14 +318,22 @@ def _movement_branches(ctx: ScenarioContext, lane_id: int) -> list[_Branch]:
             seen.add(key)
             delta = points[-1] - points[0]
             direction = geometry.unit(delta)
+            mins = points.min(axis=0)
+            maxs = points.max(axis=0)
             branches.append(
                 _Branch(
                     lane_id=lid,
                     points=points,
-                    line=LineString(points),
+                    line=None,
                     kind=kind,
                     groups=groups,
                     direction=direction,
+                    bounds=(
+                        float(mins[0]),
+                        float(mins[1]),
+                        float(maxs[0]),
+                        float(maxs[1]),
+                    ),
                 )
             )
     return branches
@@ -375,6 +389,7 @@ class _SceneData:
         self._effective: dict[tuple[int, bool], dict[str, np.ndarray]] = {}
         self._branches: dict[int, list[_Branch]] = {}
         self._geom: dict[int, _CrosswalkGeom | None] = {}
+        self._walk: dict[tuple[int, bool], np.ndarray] = {}
 
     def fresh(self, ctx: ScenarioContext) -> bool:
         return self.ctx is ctx and self.view is ctx.signal_view
@@ -491,10 +506,15 @@ def _scene_data(ctx: ScenarioContext) -> _SceneData:
 
 
 def _overlap_length(geom: _CrosswalkGeom, branch: _Branch) -> float:
-    if not geom.polygon.intersects(branch.line):
+    gxmin, gymin, gxmax, gymax = geom.polygon.bounds
+    bxmin, bymin, bxmax, bymax = branch.bounds
+    if bxmax < gxmin or bxmin > gxmax or bymax < gymin or bymin > gymax:
+        return 0.0
+    line = branch.ensure_line()
+    if not geom.polygon.intersects(line):
         return 0.0
     try:
-        return float(geom.polygon.intersection(branch.line).length)
+        return float(geom.polygon.intersection(line).length)
     except shapely.errors.GEOSException:  # pragma: no cover - defensive
         return 0.0
 
@@ -563,10 +583,12 @@ def _relevant_lanes(
     crossing_turn: set[int] = set()
     crossing_branches: list[_Branch] = []
     all_branches: list[_Branch] = []
+    overlaps: dict[int, float] = {}
     for lid in data.signal_lanes(allow_imputed=allow_imputed):
         for branch in data.branch_list(lid):
             all_branches.append(branch)
             overlap = _overlap_length(geom, branch)
+            overlaps[id(branch)] = overlap
             if overlap >= cfg.min_crossing_overlap_m:
                 crossing_branches.append(branch)
                 if branch.kind == "straight":
@@ -584,13 +606,13 @@ def _relevant_lanes(
         for branch in all_branches:
             if branch.kind != "straight" or branch.direction is None:
                 continue
-            if _overlap_length(geom, branch) >= cfg.min_crossing_overlap_m:
+            if overlaps.get(id(branch), 0.0) >= cfg.min_crossing_overlap_m:
                 continue
             if not branch.groups & crosswalk_groups:
                 continue
             if abs(float(np.dot(branch.direction, geom.axis))) < cos_limit:
                 continue
-            if branch.line.distance(geom.polygon) > cfg.along_max_distance_m:
+            if branch.ensure_line().distance(geom.polygon) > cfg.along_max_distance_m:
                 continue
             along.add(branch.lane_id)
     return crossing_straight, crossing_turn, along
@@ -602,16 +624,30 @@ def _walk_series_with_options(
     *,
     allow_imputed: bool,
 ) -> np.ndarray:
+    data = _scene_data(ctx)
+    cache_key = (int(crosswalk_id), bool(allow_imputed))
+    cached = data._walk.get(cache_key)
+    if cached is not None:
+        return cached
     out = np.full((N_STEPS,), int(WalkState.UNKNOWN), dtype=np.int8)
     geom = _crosswalk_geom(ctx, crosswalk_id)
     if geom is None:
+        data._walk[cache_key] = out
         return out
-    data = _scene_data(ctx)
     cross_straight, cross_turn, along = _relevant_lanes(
         ctx, data, geom, allow_imputed=allow_imputed
     )
     if not (cross_straight or cross_turn or along):
+        data._walk[cache_key] = out
         return out
+
+    def _any(series: list[dict[str, np.ndarray]], key: str) -> np.ndarray:
+        if not series:
+            return np.zeros(N_STEPS, dtype=bool)
+        result = np.asarray(series[0][key], dtype=bool).copy()
+        for item in series[1:]:
+            result |= np.asarray(item[key], dtype=bool)
+        return result
 
     straight_series = [
         data.signal_series(lid, allow_imputed=allow_imputed) for lid in cross_straight
@@ -619,18 +655,14 @@ def _walk_series_with_options(
     turn_series = [data.signal_series(lid, allow_imputed=allow_imputed) for lid in cross_turn]
     along_series = [data.signal_series(lid, allow_imputed=allow_imputed) for lid in along]
 
-    for t in range(N_STEPS):
-        if any(s["green_recorded"][t] for s in straight_series) or any(
-            s["protected_arrow"][t] for s in turn_series
-        ):
-            out[t] = int(WalkState.HELD)
-        elif any(s["green_recorded"][t] for s in along_series):
-            out[t] = int(WalkState.FREE)
-        elif any(s["green_imputed"][t] for s in straight_series):
-            # Too unreliable to hold people, but enough not to call them free.
-            continue
-        elif any(s["green"][t] for s in along_series):
-            out[t] = int(WalkState.FREE)
+    held = _any(straight_series, "green_recorded") | _any(turn_series, "protected_arrow")
+    free_recorded = _any(along_series, "green_recorded")
+    imputed_straight = _any(straight_series, "green_imputed")
+    free_green = _any(along_series, "green")
+    out[held] = int(WalkState.HELD)
+    out[(~held) & free_recorded] = int(WalkState.FREE)
+    out[(~held) & (~free_recorded) & (~imputed_straight) & free_green] = int(WalkState.FREE)
+    data._walk[cache_key] = out
     return out
 
 

@@ -2066,3 +2066,313 @@ def steer_along(points, cum, s, x, y, heading, n_steps, step, approach, response
         out[k, 0] = x
         out[k, 1] = y
     return out
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_tangents_prepared(seg, seg_len, cum, total, s_values, out_x, out_y, out_valid):
+    """Unit tangents at each arclength, matching geometry.polyline_tangent."""
+    m = seg.shape[0]
+    n = s_values.shape[0]
+    for j in range(n):
+        out_valid[j] = False
+        if m < 1 or total <= 1e-9:
+            continue
+        s = s_values[j]
+        if not np.isfinite(s):
+            continue
+        sc = s
+        if sc < 0.0:
+            sc = 0.0
+        elif sc > total:
+            sc = total
+        k = np.searchsorted(cum, sc, side="right") - 1
+        if k < 0:
+            k = 0
+        elif k > m - 1:
+            k = m - 1
+        while k < m - 1 and seg_len[k] <= 1e-9:
+            k += 1
+        sx = seg[k, 0]
+        sy = seg[k, 1]
+        norm = np.sqrt(sx * sx + sy * sy)
+        if not np.isfinite(norm) or norm <= 1e-9:
+            continue
+        out_x[j] = sx / norm
+        out_y[j] = sy / norm
+        out_valid[j] = True
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def extended_locate_prepared_many(
+    points,
+    seg,
+    seg_len,
+    cum,
+    next_good,
+    first_idx,
+    last_idx,
+    total,
+    queries,
+    out_s,
+    out_d,
+    out_heading,
+    out_valid,
+):
+    """Batch straight-end locate matching extended_locate_prepared per row."""
+    n = queries.shape[0]
+    for i in range(n):
+        s, d, heading, valid = extended_locate_prepared(
+            points,
+            seg,
+            seg_len,
+            cum,
+            next_good,
+            first_idx,
+            last_idx,
+            total,
+            queries[i, 0],
+            queries[i, 1],
+        )
+        out_s[i] = s
+        out_d[i] = d
+        out_heading[i] = heading
+        out_valid[i] = valid != 0
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def branch_distance_score(points, cum, total, upto, follow):
+    """Mean distance from evenly spaced samples along a branch to ``follow``.
+
+    Returns NaN when any sample-to-follow distance is non-finite.
+    """
+    n = int(np.ceil(upto / 2.0)) + 1
+    if n < 2:
+        n = 2
+    m = follow.shape[0]
+    if n <= 1 or m == 0:
+        return np.nan
+    step = upto / (n - 1)
+    n_seg = points.shape[0] - 1
+    total_d = 0.0
+    for j in range(n):
+        s = upto if j == n - 1 else j * step
+        if total <= 1e-9:
+            px = points[0, 0]
+            py = points[0, 1]
+        else:
+            sc = s
+            if sc < 0.0:
+                sc = 0.0
+            elif sc > total:
+                sc = total
+            k = np.searchsorted(cum, sc, side="right") - 1
+            if k < 0:
+                k = 0
+            elif k > n_seg - 1:
+                k = n_seg - 1
+            sx = points[k + 1, 0] - points[k, 0]
+            sy = points[k + 1, 1] - points[k, 1]
+            seg_len = cum[k + 1] - cum[k]
+            local = sc - cum[k]
+            scale = local / seg_len if seg_len > 1e-12 else 0.0
+            px = points[k, 0] + scale * sx
+            py = points[k, 1] + scale * sy
+        if m == 1:
+            dx = px - follow[0, 0]
+            dy = py - follow[0, 1]
+            d = np.sqrt(dx * dx + dy * dy)
+        else:
+            best_d2 = np.inf
+            for k in range(m - 1):
+                ax = follow[k, 0]
+                ay = follow[k, 1]
+                sx = follow[k + 1, 0] - ax
+                sy = follow[k + 1, 1] - ay
+                l2 = sx * sx + sy * sy
+                t = ((px - ax) * sx + (py - ay) * sy) / max(l2, 1e-18)
+                if t < 0.0:
+                    t = 0.0
+                elif t > 1.0:
+                    t = 1.0
+                qx = ax + t * sx
+                qy = ay + t * sy
+                dx = px - qx
+                dy = py - qy
+                d2 = dx * dx + dy * dy
+                if d2 < best_d2:
+                    best_d2 = d2
+            d = np.sqrt(best_d2)
+        if not np.isfinite(d):
+            return np.nan
+        total_d += d
+    return total_d / n
+
+
+# ---------------------------------------------------------------------------
+# Speed phases
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def dp_segment_endpoints(costs, out):
+    """Breakpoints of the penalised segment DP; returns the count written."""
+    m = costs.shape[0]
+    if m <= 1:
+        if m == 1:
+            out[0] = 0
+            return 1
+        return 0
+    best = np.full(m, np.inf)
+    back = np.zeros(m, dtype=np.int64)
+    best[1] = costs[0, 1]
+    for j in range(2, m):
+        best_val = np.inf
+        arg = -1
+        saw_nan = False
+        for i in range(1, j):
+            cand = costs[i, j] + best[i]
+            if np.isnan(cand):
+                if not saw_nan:
+                    best_val = cand
+                    arg = i
+                    saw_nan = True
+            elif (not saw_nan) and cand < best_val:
+                best_val = cand
+                arg = i
+        base_cost = costs[0, j]
+        if base_cost <= best_val:
+            best[j] = base_cost
+        else:
+            best[j] = best_val
+            back[j] = arg
+    if not np.isfinite(best[m - 1]):
+        out[0] = 0
+        out[1] = m - 1
+        return 2
+    count = 0
+    cur = m - 1
+    out[count] = cur
+    count += 1
+    while back[cur] > 0:
+        cur = int(back[cur])
+        out[count] = cur
+        count += 1
+    out[count] = 0
+    count += 1
+    i = 0
+    j = count - 1
+    while i < j:
+        tmp = out[i]
+        out[i] = out[j]
+        out[j] = tmp
+        i += 1
+        j -= 1
+    return count
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def continuous_spline_solve(
+    y,
+    active_mask,
+    seg_a,
+    seg_b,
+    seg_stop,
+    p_w,
+    p_wy,
+    p_wyy,
+    p_wk,
+    p_wkk,
+    p_wky,
+    z_out,
+):
+    """Solve the continuous-spline knot values and return the active SSE."""
+    n_seg = seg_a.shape[0]
+    n_knots = n_seg + 1
+    fixed = np.zeros(n_knots, dtype=np.bool_)
+    for r in range(n_seg):
+        if seg_stop[r]:
+            fixed[r] = True
+            fixed[r + 1] = True
+    free_map = np.full(n_knots, -1, dtype=np.int64)
+    n_free = 0
+    for q in range(n_knots):
+        if not fixed[q]:
+            free_map[q] = n_free
+            n_free += 1
+    for q in range(n_knots):
+        z_out[q] = 0.0
+    syy_total = float(p_wyy[y.shape[0]])
+    if n_free == 0:
+        return syy_total
+    diag = np.zeros(n_free, dtype=np.float64)
+    n_off = n_free - 1
+    if n_off < 0:
+        n_off = 0
+    off = np.zeros(n_off, dtype=np.float64)
+    rhs = np.zeros(n_free, dtype=np.float64)
+    for r in range(n_seg):
+        a = int(seg_a[r])
+        b = int(seg_b[r])
+        if bool(seg_stop[r]) or b <= a:
+            continue
+        f0 = int(free_map[r])
+        f1 = int(free_map[r + 1])
+        if f0 < 0 and f1 < 0:
+            continue
+        if b - a >= 2:
+            lo = a + 1
+            hi = b - 1
+            n = float(p_w[hi + 1] - p_w[lo])
+            if n > 0.0:
+                s1 = float(p_wk[hi + 1] - p_wk[lo])
+                s2 = float(p_wkk[hi + 1] - p_wkk[lo])
+                sy = float(p_wy[hi + 1] - p_wy[lo])
+                sty = float(p_wky[hi + 1] - p_wky[lo])
+                d = float(b - a)
+                inv = 1.0 / d
+                inv2 = inv * inv
+                c00 = (b * b * n - 2.0 * b * s1 + s2) * inv2
+                c11 = (s2 - 2.0 * a * s1 + a * a * n) * inv2
+                c01 = ((a + b) * s1 - s2 - a * b * n) * inv2
+                r0 = (b * sy - sty) * inv
+                r1 = (sty - a * sy) * inv
+                if f0 >= 0:
+                    diag[f0] += c00
+                    rhs[f0] += r0
+                if f1 >= 0:
+                    diag[f1] += c11
+                    rhs[f1] += r1
+                if f0 >= 0 and f1 >= 0:
+                    lo_f = f0 if f0 < f1 else f1
+                    off[lo_f] += c01
+    for q in range(n_knots):
+        k = int(seg_a[0]) if q == 0 else int(seg_b[q - 1])
+        fq = int(free_map[q])
+        if fq >= 0 and bool(active_mask[k]):
+            diag[fq] += 1.0
+            rhs[fq] += float(y[k])
+    b_diag = diag.copy()
+    d = rhs.copy()
+    for i in range(1, n_free):
+        denom = b_diag[i - 1]
+        w = off[i - 1] / denom if denom != 0.0 else 0.0
+        b_diag[i] -= w * off[i - 1]
+        d[i] -= w * d[i - 1]
+    sol = np.zeros(n_free, dtype=np.float64)
+    if b_diag[n_free - 1] != 0.0:
+        sol[n_free - 1] = d[n_free - 1] / b_diag[n_free - 1]
+    for i in range(n_free - 2, -1, -1):
+        if b_diag[i] != 0.0:
+            sol[i] = (d[i] - off[i] * sol[i + 1]) / b_diag[i]
+        else:
+            sol[i] = 0.0
+    dot = 0.0
+    for q in range(n_knots):
+        fq = int(free_map[q])
+        if fq >= 0:
+            val = float(sol[fq])
+            z_out[q] = val
+            dot += val * float(rhs[fq])
+    sse = syy_total - dot
+    if sse < 0.0:
+        sse = 0.0
+    return sse

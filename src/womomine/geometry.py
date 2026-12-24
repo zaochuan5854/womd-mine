@@ -1477,3 +1477,75 @@ def route_points(route: Any) -> np.ndarray | None:
             return result
         _ROUTE_POINTS_CACHE[cache_key] = (ref, stored)
     return result
+
+
+def prepared_tangents(
+    prep: PreparedPolyline, s_values: Any
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unit tangents at several arclengths: ``(tx, ty, valid)``."""
+    ss = np.ascontiguousarray(np.asarray(s_values, dtype=np.float64).reshape(-1))
+    n = ss.shape[0]
+    tx = np.zeros(n, dtype=np.float64)
+    ty = np.zeros(n, dtype=np.float64)
+    valid = np.zeros(n, dtype=np.bool_)
+    if n == 0 or prep.points.shape[0] < 2 or not prep.finite:
+        return tx, ty, valid
+    if not np.isfinite(ss).all():
+        for i in range(n):
+            tan = polyline_tangent(prep.points, float(ss[i]))
+            if tan is not None:
+                tx[i] = tan[0]
+                ty[i] = tan[1]
+                valid[i] = True
+        return tx, ty, valid
+    kernels.polyline_tangents_prepared(
+        prep.seg, prep.seg_len, prep.cum, prep.total, ss, tx, ty, valid
+    )
+    return tx, ty, valid
+
+
+def prepared_extended_locate_many(
+    prep: PreparedPolyline, xy: Any
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Batch ``(s, d, heading, valid)`` with straight extension past either end."""
+    q = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
+    arr = np.ascontiguousarray(q)
+    n = arr.shape[0]
+    s_out = np.full(n, np.nan, dtype=np.float64)
+    d_out = np.full(n, np.nan, dtype=np.float64)
+    h_out = np.full(n, np.nan, dtype=np.float64)
+    valid = np.zeros(n, dtype=np.bool_)
+    if n == 0 or prep.points.shape[0] < 2 or not prep.finite or not prep.locate_valid:
+        return s_out, d_out, h_out, valid
+    kernels.extended_locate_prepared_many(
+        prep.points,
+        prep.seg,
+        prep.seg_len,
+        prep.cum,
+        prep.next_good,
+        prep.first_idx,
+        prep.last_idx,
+        prep.total,
+        arr,
+        s_out,
+        d_out,
+        h_out,
+        valid,
+    )
+    return s_out, d_out, h_out, valid
+
+
+def prepared_branch_score(
+    prep: PreparedPolyline, upto: float, follow: Any
+) -> float | None:
+    """Mean distance from samples along ``prep`` up to ``upto`` to ``follow``."""
+    points = prep.points
+    if points.shape[0] < 2 or not prep.finite or prep.total <= 1e-9:
+        return None
+    fol = np.ascontiguousarray(np.asarray(follow, dtype=np.float64).reshape(-1, 2))
+    if fol.shape[0] == 0:
+        return None
+    score = kernels.branch_distance_score(
+        points, prep.cum, prep.total, float(upto), fol
+    )
+    return None if not np.isfinite(score) else float(score)

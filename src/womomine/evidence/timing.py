@@ -15,6 +15,8 @@ from womomine.types import AgentType
 from .motion import agent_motion, free_profile
 from .passage import (
     RouteRegionProfile,
+    _memo,
+    _region_key,
     aborted_state,
     agent_geometry,
     agent_route,
@@ -52,14 +54,22 @@ class ArrivalModel:
     config: EvidenceConfig
 
     def _profile_info(self) -> RouteRegionProfile | None:
-        return route_region_profile(
+        if getattr(self, "_profile_loaded", False):
+            return getattr(self, "_profile_cache", None)
+        profile = route_region_profile(
             self.ctx, self.agent, self.route_pts, self.region, self.config
         )
+        self._profile_loaded = True
+        self._profile_cache = profile
+        return profile
 
     def _s_at(self, t: int) -> float | None:
         if self.route_pts is None:
             return None
-        s_arr, _dist = route_projection(self.ctx, self.agent, self.route_pts)
+        s_arr = getattr(self, "_route_s_cache", None)
+        if s_arr is None:
+            s_arr, _dist = route_projection(self.ctx, self.agent, self.route_pts)
+            self._route_s_cache = s_arr
         step = int(max(0, min(N_STEPS - 1, int(t))))
         val = float(s_arr[step])
         if np.isfinite(val):
@@ -72,6 +82,20 @@ class ArrivalModel:
 
     def usage_from(self, t: int, horizon_s: float = 12.0) -> tuple[float, float] | None:
         """(enter, exit) absolute steps if continuing freely from step ``t``."""
+        cache = getattr(self, "_usage_cache", None)
+        if cache is None:
+            cache = {}
+            self._usage_cache = cache
+        cache_key = (int(t), float(horizon_s))
+        if cache_key in cache:
+            return cache[cache_key]
+        result = self._usage_from_compute(t, horizon_s)
+        cache[cache_key] = result
+        return result
+
+    def _usage_from_compute(
+        self, t: int, horizon_s: float = 12.0
+    ) -> tuple[float, float] | None:
         if self.route_pts is None:
             return None
         profile = self._profile_info()
@@ -214,6 +238,64 @@ def intervals_near(
     return bool(gap < max_gap_steps - 1e-9)
 
 
+_PAIR_TIMING_CONFIG_FIELDS = (
+    "dt",
+    "signal_release_grace_s",
+    "stop_line_tolerance_m",
+    "area_eps_m2",
+    "max_gap_s",
+    "route_sample_m",
+    "subject_eta_s",
+    "opponent_eta_s",
+    "subject_near_m",
+    "eta_min_speed_mps",
+    "path_overlap_min_area_m2",
+    "pet_grid_m",
+    "abort_reversal_m",
+    "slow_speed_mps",
+    "min_conflict_s",
+    "stop_speed_mps",
+    "reaction_grace_s",
+    "walk_stopped_mps",
+    "pedestrian_default_speed_mps",
+    "pedestrian_free_accel_mps2",
+)
+
+
+def _paths_overlap_cached(
+    ctx: ScenarioContext,
+    agents: Any,
+    subject: int,
+    opponent: int,
+    subject_route: np.ndarray | None,
+    opponent_route: np.ndarray | None,
+    config: EvidenceConfig,
+) -> bool | None:
+    if subject_route is None or opponent_route is None:
+        return None
+    key = (
+        "evidence.paths_overlap",
+        int(subject),
+        int(opponent),
+        subject_route,
+        opponent_route,
+        float(config.path_overlap_min_area_m2),
+    )
+    return _memo(
+        ctx,
+        key,
+        lambda: paths_overlap(
+            agents,
+            subject,
+            opponent,
+            subject_route,
+            opponent_route,
+            config,
+            ctx=ctx,
+        ),
+    )
+
+
 def pair_timing(
     ctx: ScenarioContext,
     subject: int,
@@ -224,14 +306,50 @@ def pair_timing(
     config: EvidenceConfig,
 ) -> PairTiming:
     """Passage of both bodies through the region and the resulting conflict."""
+    subject_i = int(subject)
+    opponent_i = int(opponent)
+    region_poly = region_polygon(region)
+    subject_route_pts = extract_points(subject_route)
+    opponent_route_pts = extract_points(opponent_route)
+    cfg_values = tuple(float(getattr(config, name)) for name in _PAIR_TIMING_CONFIG_FIELDS)
+    key = (
+        "evidence.pair_timing",
+        subject_i,
+        opponent_i,
+        _region_key(region_poly),
+        subject_route_pts,
+        opponent_route_pts,
+        cfg_values,
+    )
+    return _memo(
+        ctx,
+        key,
+        lambda: _pair_timing_compute(
+            ctx,
+            subject_i,
+            opponent_i,
+            region_poly,
+            subject_route_pts,
+            opponent_route_pts,
+            config,
+        ),
+    )
+
+
+def _pair_timing_compute(
+    ctx: ScenarioContext,
+    subject: int,
+    opponent: int,
+    region_poly: Polygon,
+    subject_route_pts: np.ndarray | None,
+    opponent_route_pts: np.ndarray | None,
+    config: EvidenceConfig,
+) -> PairTiming:
     scenario = ctx.scenario
     agents = scenario.agents
     interp = ctx.interp
     subject = int(subject)
     opponent = int(opponent)
-    region_poly = region_polygon(region)
-    subject_route_pts = extract_points(subject_route)
-    opponent_route_pts = extract_points(opponent_route)
     model_subject_route = agent_route(ctx, subject, subject_route_pts)
     model_opponent_route = agent_route(ctx, opponent, opponent_route_pts)
     subject_model = ArrivalModel(
@@ -251,8 +369,8 @@ def pair_timing(
     )
     empty_window = np.zeros(N_STEPS, dtype=bool)
 
-    overlap = paths_overlap(
-        agents, subject, opponent, subject_route_pts, opponent_route_pts, config
+    overlap = _paths_overlap_cached(
+        ctx, agents, subject, opponent, subject_route_pts, opponent_route_pts, config
     )
     if overlap is False:
         return PairTiming(
