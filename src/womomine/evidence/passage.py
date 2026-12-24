@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import weakref
 from typing import Any, Literal
 
 import numpy as np
 import shapely
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, Polygon
 
-from womomine import kinematics
+from womomine import geometry, kinematics
 from womomine.geometry import agent_size, box_polygon, largest_polygon, route_points, true_runs
 
 from .types import N_STEPS, EvidenceConfig, PassageInterval
@@ -40,9 +41,43 @@ def overlap_area(box: Polygon, region: Polygon, cfg: EvidenceConfig) -> float:
     return float(box.intersection(region).area)
 
 
-_AGENT_BOX_CACHE: dict[tuple[int, int], tuple[object, float, float, np.ndarray, np.ndarray]] = {}
-_GEOMETRY_CACHE: dict[tuple[object, ...], tuple[object, np.ndarray, np.ndarray]] = {}
-_PASSAGE_CACHE: dict[tuple[object, ...], tuple[object, PassageInterval | None]] = {}
+class _WeakOwnerCache:
+    """Per-scene cache maps that disappear when the owning object does.
+
+    Keys include ``id(owner)`` only while the entry holds a weak reference to
+    the owner and checks identity; a recycled address can never hit a stale
+    entry, and scene data is not kept alive after its interpolation is dropped.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._owners: dict[int, tuple[weakref.ReferenceType[Any], dict[Any, Any]]] = {}
+
+    def for_owner(self, owner: Any) -> dict[Any, Any]:
+        key = id(owner)
+        entry = self._owners.get(key)
+        if entry is not None and entry[0]() is owner:
+            return entry[1]
+        data: dict[Any, Any] = {}
+
+        def _cleanup(ref: weakref.ReferenceType[Any], cache_key: int = key) -> None:
+            current = self._owners.get(cache_key)
+            if current is not None and current[0] is ref:
+                self._owners.pop(cache_key, None)
+
+        try:
+            ref = weakref.ref(owner, _cleanup)
+        except TypeError:  # pragma: no cover - defensive
+            return data
+        if len(self._owners) >= 64:
+            self._owners.clear()
+        self._owners[key] = (ref, data)
+        return data
+
+
+_AGENT_POSE_CACHE = _WeakOwnerCache(1024)
+_GEOMETRY_CACHE = _WeakOwnerCache(4096)
+_PASSAGE_CACHE = _WeakOwnerCache(8192)
 
 
 def _region_key(region: Polygon) -> bytes:
@@ -56,36 +91,65 @@ def _route_key(route_pts: np.ndarray | None) -> tuple[object, ...] | None:
     return (arr.shape, arr.tobytes())
 
 
-def _agent_boxes(
-    interp: kinematics.InterpolationResult,
-    agents: Any,
-    agent: int,
-    length: float,
-    width: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    key = (id(interp), int(agent))
-    hit = _AGENT_BOX_CACHE.get(key)
-    if hit is not None and hit[0] is interp and hit[1] == length and hit[2] == width:
-        return hit[3], hit[4]
-    if len(_AGENT_BOX_CACHE) >= 256:
-        _AGENT_BOX_CACHE.clear()
+def _agent_poses(
+    interp: kinematics.InterpolationResult, agent: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    cache = _AGENT_POSE_CACHE.for_owner(interp)
+    hit = cache.get(int(agent))
+    if hit is not None:
+        return hit
     valid = np.asarray(interp.valid[agent], dtype=bool)
     valid_steps = np.flatnonzero(valid)
     if valid_steps.size == 0:
-        steps = np.zeros(0, dtype=np.int64)
-        boxes = np.empty(0, dtype=object)
+        result = (
+            np.zeros(0, dtype=np.int64),
+            np.empty((0, 2), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
     else:
         xy = np.asarray(interp.xy[agent, valid_steps], dtype=np.float64)
         heading = np.asarray(interp.heading[agent, valid_steps], dtype=np.float64)
         finite = np.isfinite(xy).all(axis=1) & np.isfinite(heading)
         steps = valid_steps[finite].astype(np.int64)
-        if steps.size == 0:
-            boxes = np.empty(0, dtype=object)
-        else:
-            vertices = kinematics.oriented_box_vertices(xy[finite], heading[finite], length, width)
-            boxes = np.asarray(shapely.polygons(vertices), dtype=object)
-    _AGENT_BOX_CACHE[key] = (interp, length, width, steps, boxes)
-    return steps, boxes
+        result = (steps, xy[finite], heading[finite])
+    if len(cache) >= 1024:
+        cache.clear()
+    cache[int(agent)] = result
+    return result
+
+
+def _agent_geometry_shapely(
+    interp: kinematics.InterpolationResult,
+    agent: int,
+    region: Polygon,
+    length: float,
+    width: float,
+    cfg: EvidenceConfig,
+) -> tuple[np.ndarray, np.ndarray]:
+    inside = np.zeros(N_STEPS, dtype=bool)
+    dist = np.full(N_STEPS, np.inf, dtype=np.float64)
+    steps, xy, heading = _agent_poses(interp, agent)
+    if steps.size == 0:
+        return inside, dist
+    vertices = kinematics.oriented_box_vertices(xy, heading, length, width)
+    boxes = np.asarray(shapely.polygons(vertices), dtype=object)
+    intersects = np.asarray(shapely.intersects(boxes, region), dtype=bool)
+    dist_mask = ~intersects
+    inter_idx = np.flatnonzero(intersects)
+    if inter_idx.size:
+        areas = np.asarray(
+            shapely.area(shapely.intersection(boxes[inter_idx], region)),
+            dtype=np.float64,
+        )
+        hit_mask = areas > cfg.area_eps_m2
+        inside[steps[inter_idx[hit_mask]]] = True
+        dist[steps[inter_idx[hit_mask]]] = 0.0
+        dist_mask[inter_idx[~hit_mask]] = True
+    if np.any(dist_mask):
+        dist[steps[dist_mask]] = np.asarray(
+            shapely.distance(boxes[dist_mask], region), dtype=np.float64
+        )
+    return inside, dist
 
 
 def agent_geometry(
@@ -95,34 +159,29 @@ def agent_geometry(
     region: Polygon,
     cfg: EvidenceConfig,
 ) -> tuple[np.ndarray, np.ndarray]:
-    key = (id(interp), int(agent), _region_key(region), float(cfg.area_eps_m2))
-    hit = _GEOMETRY_CACHE.get(key)
-    if hit is not None and hit[0] is interp:
-        return (hit[1].copy(), hit[2].copy())
+    cache = _GEOMETRY_CACHE.for_owner(interp)
+    key = (int(agent), _region_key(region), float(cfg.area_eps_m2))
+    hit = cache.get(key)
+    if hit is not None:
+        return (hit[0].copy(), hit[1].copy())
     inside = np.zeros(N_STEPS, dtype=bool)
     dist = np.full(N_STEPS, np.inf, dtype=np.float64)
     length, width = agent_size(agents, agent)
-    steps, boxes = _agent_boxes(interp, agents, agent, length, width)
+    steps, xy, heading = _agent_poses(interp, agent)
+    rings = geometry.prepare_polygon(region)
     if steps.size:
-        intersects = np.asarray(shapely.intersects(boxes, region), dtype=bool)
-        dist_mask = ~intersects
-        inter_idx = np.flatnonzero(intersects)
-        if inter_idx.size:
-            areas = np.asarray(
-                shapely.area(shapely.intersection(boxes[inter_idx], region)),
-                dtype=np.float64,
+        if rings is None:
+            inside, dist = _agent_geometry_shapely(interp, agent, region, length, width, cfg)
+        else:
+            areas, dists = geometry.polygon_boxes_geometry(
+                rings, xy, heading, 0.5 * length, 0.5 * width
             )
             hit_mask = areas > cfg.area_eps_m2
-            inside[steps[inter_idx[hit_mask]]] = True
-            dist[steps[inter_idx[hit_mask]]] = 0.0
-            dist_mask[inter_idx[~hit_mask]] = True
-        if np.any(dist_mask):
-            dist[steps[dist_mask]] = np.asarray(
-                shapely.distance(boxes[dist_mask], region), dtype=np.float64
-            )
-    if len(_GEOMETRY_CACHE) >= 4096:
-        _GEOMETRY_CACHE.clear()
-    _GEOMETRY_CACHE[key] = (interp, inside.copy(), dist.copy())
+            inside[steps[hit_mask]] = True
+            dist[steps] = dists
+    if len(cache) >= 4096:
+        cache.clear()
+    cache[key] = (inside.copy(), dist.copy())
     return (inside, dist)
 
 
@@ -153,16 +212,23 @@ def _boundary_fraction(
     *,
     entering: bool,
 ) -> float:
+    rings = geometry.prepare_polygon(region)
     lo, hi = (0.0, 1.0)
     for _ in range(12):
         mid = 0.5 * (lo + hi)
         pose = _pose_at(interp, agent, t_out, t_in, mid)
         hit = False
         if pose is not None:
-            hit = (
-                overlap_area(box_polygon(pose[0], pose[1], length, width), region, cfg)
-                > cfg.area_eps_m2
-            )
+            if rings is not None:
+                area, _d = geometry.polygon_box_geometry(
+                    rings, pose[0], pose[1], 0.5 * length, 0.5 * width
+                )
+                hit = area > cfg.area_eps_m2
+            else:
+                hit = (
+                    overlap_area(box_polygon(pose[0], pose[1], length, width), region, cfg)
+                    > cfg.area_eps_m2
+                )
         if entering:
             if hit:
                 hi = mid
@@ -191,10 +257,7 @@ def _travel_time(distance: float, speed: float, cfg: EvidenceConfig) -> float:
 
 
 def _route_boxes_overlap(
-    interp: kinematics.InterpolationResult,
-    agent: int,
-    step: int,
-    line: LineString,
+    route_pts: np.ndarray,
     s0: float,
     s1: float,
     region: Polygon,
@@ -202,27 +265,59 @@ def _route_boxes_overlap(
     width: float,
     cfg: EvidenceConfig,
 ) -> list[tuple[float, bool]]:
-    total = float(line.length)
+    total = geometry.polyline_length(route_pts)
     lo = max(0.0, min(s0, s1))
     hi = min(total, max(s0, s1))
     if hi - lo <= 1e-09:
         return []
     n = max(2, int(np.ceil((hi - lo) / cfg.route_sample_m)) + 1)
-    out: list[tuple[float, bool]] = []
-    for s in np.linspace(lo, hi, n):
-        p = line.interpolate(float(s))
-        p2 = line.interpolate(min(total, float(s) + 0.15))
-        p1 = line.interpolate(max(0.0, float(s) - 0.15))
-        d = np.array([p2.x - p1.x, p2.y - p1.y], dtype=np.float64)
-        if np.linalg.norm(d) <= 1e-09:
-            continue
-        h = float(np.arctan2(d[1], d[0]))
-        hit = (
-            overlap_area(box_polygon(np.array([p.x, p.y]), h, length, width), region, cfg)
-            > cfg.area_eps_m2
+    ss = np.linspace(lo, hi, n)
+    rings = geometry.prepare_polygon(region)
+    if rings is None:
+        line = LineString(route_pts)
+        out: list[tuple[float, bool]] = []
+        for s in ss:
+            s_f = float(s)
+            p = line.interpolate(s_f)
+            p2 = line.interpolate(min(total, s_f + 0.15))
+            p1 = line.interpolate(max(0.0, s_f - 0.15))
+            d = np.array([p2.x - p1.x, p2.y - p1.y], dtype=np.float64)
+            if np.linalg.norm(d) <= 1e-09:
+                continue
+            h = float(np.arctan2(d[1], d[0]))
+            hit = (
+                overlap_area(box_polygon(np.array([p.x, p.y]), h, length, width), region, cfg)
+                > cfg.area_eps_m2
+            )
+            out.append((s_f, hit))
+        return out
+    p = geometry.polyline_sample_positions(route_pts, ss)
+    p2 = geometry.polyline_sample_positions(route_pts, np.minimum(total, ss + 0.15))
+    p1 = geometry.polyline_sample_positions(route_pts, np.maximum(0.0, ss - 0.15))
+    d = p2 - p1
+    norms = np.linalg.norm(d, axis=1)
+    valid_dir = norms > 1e-09
+    headings = np.arctan2(d[:, 1], d[:, 0])
+    # A box cannot touch a region when its centre is farther than the body's
+    # corner radius from the region's bounding box. This only skips samples
+    # that are guaranteed not to hit; the returned sample list is unchanged.
+    xmin, ymin, xmax, ymax = rings.bounds
+    radius = float(np.hypot(0.5 * length, 0.5 * width)) + 1e-6
+    candidate = (
+        valid_dir
+        & (p[:, 0] >= xmin - radius)
+        & (p[:, 0] <= xmax + radius)
+        & (p[:, 1] >= ymin - radius)
+        & (p[:, 1] <= ymax + radius)
+    )
+    hits = np.zeros(n, dtype=bool)
+    idx = np.flatnonzero(candidate)
+    if idx.size:
+        areas, _d = geometry.polygon_boxes_geometry(
+            rings, p[idx], headings[idx], 0.5 * length, 0.5 * width
         )
-        out.append((float(s), hit))
-    return out
+        hits[idx] = areas > cfg.area_eps_m2
+    return [(float(ss[k]), bool(hits[k])) for k in range(n) if valid_dir[k]]
 
 
 def _infer_route_passage(
@@ -240,13 +335,12 @@ def _infer_route_passage(
     pos = np.asarray(interp.xy[agent, last], dtype=np.float64)
     vel = np.asarray(interp.vel[agent, last], dtype=np.float64)
     speed = float(np.linalg.norm(vel)) if np.isfinite(vel).all() else 0.0
-    line = LineString(route_pts)
-    s0 = float(line.project(Point(float(pos[0]), float(pos[1]))))
-    if float(Point(float(pos[0]), float(pos[1])).distance(line)) > 3.0:
+    s0, dist0 = geometry.polyline_project(route_pts, pos)
+    if float(dist0) > 3.0:
         return None
     length, width = agent_size(agents, agent)
     samples = _route_boxes_overlap(
-        interp, agent, last, line, s0, float(line.length), region, length, width, cfg
+        route_pts, s0, geometry.polyline_length(route_pts), region, length, width, cfg
     )
     hits = [s for s, hit in samples if hit]
     if not hits:
@@ -277,15 +371,13 @@ def _infer_route_exit(
         return None
     vel = np.asarray(interp.vel[agent, last_inside], dtype=np.float64)
     speed = float(np.linalg.norm(vel)) if np.isfinite(vel).all() else 0.0
-    line = LineString(route_pts)
-    s0 = float(line.project(Point(float(pos[0]), float(pos[1]))))
-    if float(Point(float(pos[0]), float(pos[1])).distance(line)) > 3.0:
+    s0, dist0 = geometry.polyline_project(route_pts, pos)
+    if float(dist0) > 3.0:
         return None
     length, width = agent_size(agents, agent)
     samples = _route_boxes_overlap(
-        interp, agent, last_inside, line, s0, float(line.length), region, length, width, cfg
+        route_pts, s0, geometry.polyline_length(route_pts), region, length, width, cfg
     )
-    [s for s, hit in samples if not hit and s > s0]
     hit_max = max((s for s, hit in samples if hit), default=None)
     if hit_max is None:
         return None
@@ -306,8 +398,8 @@ def passage_interval(
     cfg: EvidenceConfig,
 ) -> PassageInterval | None:
     inside_arr = np.asarray(inside, dtype=bool)
+    cache = _PASSAGE_CACHE.for_owner(interp)
     key = (
-        id(interp),
         int(agent),
         _region_key(region),
         _route_key(route_pts),
@@ -315,11 +407,11 @@ def passage_interval(
         inside_arr.tobytes(),
         cfg,
     )
-    hit = _PASSAGE_CACHE.get(key)
-    if hit is not None and hit[0] is interp:
-        return hit[1]
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
     valid = np.asarray(interp.valid[agent], dtype=bool)
-    runs = true_runs(inside & valid)
+    runs = true_runs(inside_arr & valid)
     length, width = agent_size(agents, agent)
     if runs:
         a, b = runs[0]
@@ -352,9 +444,9 @@ def passage_interval(
         result = _infer_route_passage(interp, agents, agent, route_pts, region, cfg)
     else:
         result = None
-    if len(_PASSAGE_CACHE) >= 8192:
-        _PASSAGE_CACHE.clear()
-    _PASSAGE_CACHE[key] = (interp, result)
+    if len(cache) >= 8192:
+        cache.clear()
+    cache[key] = result
     return result
 
 
@@ -422,8 +514,22 @@ def paths_overlap(
         return None
     _, ws = agent_size(agents, subject)
     _, wo = agent_size(agents, opponent)
-    a = LineString(subject_route).buffer(0.5 * ws, cap_style="flat")
-    b = LineString(opponent_route).buffer(0.5 * wo, cap_style="flat")
+    a_pts = np.asarray(subject_route, dtype=np.float64).reshape(-1, 2)
+    b_pts = np.asarray(opponent_route, dtype=np.float64).reshape(-1, 2)
+    # Bounding-box reject first: buffered strips cannot overlap when their
+    # half-width-expanded bounding boxes are disjoint.
+    if a_pts.shape[0] and b_pts.shape[0]:
+        ha = 0.5 * ws
+        hb = 0.5 * wo
+        if (
+            float(np.max(a_pts[:, 0])) + ha < float(np.min(b_pts[:, 0])) - hb
+            or float(np.max(b_pts[:, 0])) + hb < float(np.min(a_pts[:, 0])) - ha
+            or float(np.max(a_pts[:, 1])) + ha < float(np.min(b_pts[:, 1])) - hb
+            or float(np.max(b_pts[:, 1])) + hb < float(np.min(a_pts[:, 1])) - ha
+        ):
+            return False
+    a = LineString(a_pts).buffer(0.5 * ws, cap_style="flat")
+    b = LineString(b_pts).buffer(0.5 * wo, cap_style="flat")
     if not a.intersects(b):
         return False
     return float(a.intersection(b).area) > cfg.path_overlap_min_area_m2
@@ -458,7 +564,11 @@ def urgency_from_passage(
     ok = finite & (speed > cfg.eta_min_speed_mps) & toward
     if np.any(ok):
         idx = np.flatnonzero(ok)
-        d = np.asarray(shapely.distance(shapely.points(xy[idx]), region), dtype=np.float64)
+        rings = geometry.prepare_polygon(region)
+        if rings is not None:
+            d = geometry.points_polygon_distances(rings, xy[idx])
+        else:
+            d = np.asarray(shapely.distance(shapely.points(xy[idx]), region), dtype=np.float64)
         out[idx] = d / speed[idx] / cfg.dt
     return out
 
@@ -520,19 +630,17 @@ def aborted_state(
             step = int(inside_steps[0]) if inside_steps.size else int(round(enter))
             return (True, step)
         if subject_route is not None:
-            line = LineString(subject_route)
             pts = np.asarray(interp.xy[subject, valid], dtype=np.float64)
             if np.isfinite(pts).all() and pts.shape[0] >= 2:
-                s = np.array([line.project(Point(float(p[0]), float(p[1]))) for p in pts])
-                idx = np.argmax(s)
+                s, _d = geometry.polyline_arclengths(subject_route, pts)
+                idx = int(np.argmax(s))
                 if float(s[idx] - s[-1]) >= cfg.abort_reversal_m:
                     return (True, int(valid[idx]))
         return (False, None)
     if subject_route is not None and end_speed is not None and (end_speed < cfg.slow_speed_mps):
-        line = LineString(subject_route)
         pts = np.asarray(interp.xy[subject, valid], dtype=np.float64)
         if np.isfinite(pts).all() and pts.shape[0] >= 2:
-            s = np.array([line.project(Point(float(p[0]), float(p[1]))) for p in pts])
+            s, _d = geometry.polyline_arclengths(subject_route, pts)
             idx = int(np.argmax(s))
             if (
                 idx > 0
