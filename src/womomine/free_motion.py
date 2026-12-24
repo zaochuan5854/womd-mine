@@ -13,8 +13,8 @@ point instead of becoming artificial turns, and the 12 m window damps small
 lane-seam kinks and irregular point spacing.  A backward pass applies the
 usual braking limit to that cap and a forward pass applies the usual
 acceleration limit.  A moving vehicle keeps its
-speed at ``t0`` unless a bend requires slowing; a stopped vehicle accelerates
-to the usual speed.  After a bend it accelerates back to that same target
+speed at ``t0`` unless a bend requires slowing; a stopped or creeping vehicle
+accelerates to the usual speed.  After a bend it accelerates back to that same target
 speed.  Beyond the end of ``route`` the direction is unknown, so the same
 speed profile continues straight.
 
@@ -50,8 +50,13 @@ class FreeMotionConfig:
     """
 
     dt: float = 0.1
-    # Standing still: below this speed the vehicle sets off toward usual_speed.
-    moving_speed_mps: float = 0.5
+    # Below this speed (the specification's "low speed or stopped") a vehicle is
+    # waiting or creeping, not cruising: left alone it sets off to usual_speed.
+    moving_speed_mps: float = 2.0
+    # Mean over the first 3 s of 1,064 starts from standstill on shards 24, 47
+    # and 95: median 1.57, quartiles 1.26 and 1.93 m/s^2. Higher than the
+    # acceleration after a bend.
+    launch_accel_mps2: float = 1.6
     lateral_accel_mps2: float = 1.8
     cyclist_lateral_accel_mps2: float = 0.6
     decel_mps2: float = 1.0
@@ -279,6 +284,10 @@ def free_motion(
     idx = int(agent)
     if idx < 0 or idx >= len(agents.ids):
         raise IndexError(f"agent index {idx} out of range")
+    n_steps = ctx.interp.valid.shape[1]
+    t0 = max(0, min(int(t0), n_steps - 1))
+    v0, pos = _speed_at_or_before(ctx, idx, t0)
+    moving = v0 >= cfg.moving_speed_mps
     is_cyclist = int(agents.types[idx]) == int(AgentType.CYCLIST)
     if is_cyclist:
         a_lat = cfg.cyclist_lateral_accel_mps2
@@ -288,13 +297,9 @@ def free_motion(
     else:
         a_lat = cfg.lateral_accel_mps2
         a_dec = cfg.decel_mps2
-        a_acc = cfg.accel_mps2
+        a_acc = cfg.accel_mps2 if moving else cfg.launch_accel_mps2
         usual = cfg.usual_speed_mps
 
-    n_steps = ctx.interp.valid.shape[1]
-    t0 = max(0, min(int(t0), n_steps - 1))
-    v0, pos = _speed_at_or_before(ctx, idx, t0)
-    moving = v0 >= cfg.moving_speed_mps
     target = v0 if moving else usual
     n_out = max(1, int(math.floor(float(horizon_s) / cfg.dt + 1e-9)) + 1)
     if n_out == 1:

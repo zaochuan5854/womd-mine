@@ -74,13 +74,19 @@ def test_straight_constant_speed():
 def test_straight_launch_from_stop():
     route = np.column_stack((np.linspace(0.0, 120.0, 121), np.zeros(121)))
     motion = fm.free_motion(_ctx(0.0), 0, route, 0)
-    t = np.arange(81) * 0.1
-    assert motion.v[0] == pytest.approx(0.0)
-    assert motion.v[1] == pytest.approx(fm.CONFIG.accel_mps2 * 0.1, abs=1e-3)
-    # Straight from standstill: pure constant acceleration within the horizon.
-    assert motion.v == pytest.approx(fm.CONFIG.accel_mps2 * t, abs=0.02)
-    assert motion.s == pytest.approx(0.5 * fm.CONFIG.accel_mps2 * t * t, abs=0.02)
+    accel, usual = fm.CONFIG.launch_accel_mps2, fm.CONFIG.usual_speed_mps
+    t = np.arange(51) * 0.1  # still below the usual speed
+    assert motion.v[:51] == pytest.approx(accel * t, abs=0.02)
+    assert motion.s[:51] == pytest.approx(0.5 * accel * t * t, abs=0.02)
+    assert motion.v[-1] == pytest.approx(usual)
     assert not motion.curve_limited.any()
+
+
+def test_creeping_vehicle_sets_off_instead_of_creeping_on():
+    route = np.column_stack((np.linspace(0.0, 120.0, 121), np.zeros(121)))
+    motion = fm.free_motion(_ctx(1.0), 0, route, 0)
+    assert motion.v[0] == pytest.approx(1.0)
+    assert motion.v[-1] == pytest.approx(fm.CONFIG.usual_speed_mps)
 
 
 def test_right_turn_slows_before_bend_and_speeds_up_after():
@@ -146,9 +152,7 @@ def test_irregular_point_spacing_gives_similar_cap():
     rng = np.random.default_rng(4)
     s = np.r_[0.0, np.cumsum(rng.uniform(0.2, 3.0, 90))]
     s = s[s < cum[-1]]
-    pts = np.column_stack(
-        (np.interp(s, cum, base[:, 0]), np.interp(s, cum, base[:, 1]))
-    )
+    pts = np.column_stack((np.interp(s, cum, base[:, 0]), np.interp(s, cum, base[:, 1])))
     s_mid = np.array([34.0, 38.0, 42.0])
     irregular = fm.curve_speed(pts, s_mid)
     regular = fm.curve_speed(base, s_mid)
@@ -173,7 +177,7 @@ def test_stopped_jitter_does_not_look_like_a_bend():
     caps = fm.curve_speed(route, np.linspace(0.0, 10.0, 21))
     assert np.all(caps > 30.0)
     motion = fm.free_motion(_ctx(0.0), 0, route, 0)
-    assert motion.v[-1] == pytest.approx(8.0, abs=0.05)
+    assert motion.v[-1] == pytest.approx(fm.CONFIG.usual_speed_mps, abs=0.05)
     assert not motion.curve_limited.any()
 
 
@@ -182,9 +186,7 @@ def test_small_lane_seam_kink_does_not_slow_usual_speed():
     xs = np.arange(61, dtype=np.float64)
     first = np.column_stack((xs, np.zeros_like(xs)))
     dx = xs[1:]
-    second = np.column_stack(
-        (60.0 + dx * np.cos(angle), dx * np.sin(angle))
-    )
+    second = np.column_stack((60.0 + dx * np.cos(angle), dx * np.sin(angle)))
     route = np.vstack([first, second])
     caps = fm.curve_speed(route, np.linspace(10.0, 80.0, 15))
     assert np.all(caps > 10.0)
@@ -211,9 +213,7 @@ def test_nan_and_duplicate_route_points_are_tolerated():
 
 def test_cyclist_uses_separate_parameters():
     route = _arc(radius=8.0, lead=8.0, trail=40.0, n=160)
-    cyc = fm.free_motion(
-        _ctx(4.0, agent_type=AgentType.CYCLIST), 0, route, 0, horizon_s=12.0
-    )
+    cyc = fm.free_motion(_ctx(4.0, agent_type=AgentType.CYCLIST), 0, route, 0, horizon_s=12.0)
     veh = fm.free_motion(_ctx(4.0), 0, route, 0, horizon_s=12.0)
     assert cyc.v.min() < veh.v.min()
     expected = np.sqrt(fm.CONFIG.cyclist_lateral_accel_mps2 * 8.0)
