@@ -362,7 +362,7 @@ summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
 
 - `events.Event` は仕様書 第7章の項目をすべて持つ。計算できない値は `None`。
 - `score` は相手・イベント・near-miss の JSON に小数4桁で丸めて出し、`Event.score` は相手の `score` の最大値から導く。`event_id` は `score` を除いてハッシュするので、点数導入前と同じイベントは同じ ID のまま。`from_dict` は点数付きの行も、`score` のない古い行も読める。重複統合で同じ相手がまとまるときは大きい方の `score` を残す。
-- `python -m womomine.rank --name <run> --split training [--shards ...] [--type A1,C1] [--min-score 0.6] [--max-score ...] [--top 50] [--per-scene] [--summary] [--csv PATH] [--render DIR]` は、保存済みの run を `score` の降順（同点は `shard, scenario_id, subject_id, type, event_id`）で並べる。`--per-scene` はシーン内のイベント点数の降順タプル（最大値、同点は2番目以降）でシーンを並べ、イベント数も出す。`--render` は `viz.render_case` で順位と点数が分かるファイル名の図を作る。`validation` は `--final-eval` がないと拒否し、`score` のない古い run はエラーにする。
+- `python -m womomine.rank --name <run> --split training [--shards ...] [--type A1,C1] [--min-score 0.6] [--max-score ...] [--top 50] [--per-scene] [--summary] [--csv PATH] [--render DIR] [--near-misses]` は、保存済みの run を `score` の降順（同点は `shard, scenario_id, subject_id, type, event_id`）で並べる。`--per-scene` はシーン内のイベント点数の降順タプル（最大値、同点は2番目以降）でシーンを並べ、イベント数も出す。`--render` は `viz.render_case` で順位と点数が分かるファイル名の図を作る。`validation` は `--final-eval` がないと拒否し、`score` のない古い run はエラーにする。`--near-misses` は、イベントの代わりに証拠のしきい値にわずかに届かなかった候補を同じ尺度で並べる。
 - `context.ScenarioContext` は次の節のとおり。他モジュールは呼ばれた時に読み込み、未実装でも単体試験できるようにする。
 - `signals.SignalView` は、レーンと時刻から `(SignalState, "recorded" | "imputed" | None)` を返す。記録が `UNKNOWN` か無い場合だけ補正データを使う。
 - 補正データは展開すると約29 GBになるので、**ZIPのまま必要な1ファイルだけを読む**。読んだ結果は `$WOMOMINE_DATA/signals/cache/<split>/` に圧縮保存する。

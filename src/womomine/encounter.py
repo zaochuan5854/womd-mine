@@ -103,21 +103,6 @@ def _evidence_region(assessments: list[OpponentAssessment]) -> np.ndarray | None
     return regions[0]
 
 
-# Spec 3.3 uses a 2 s PET limit for B1-B3; every other event type uses 3 s.
-# A detector may reuse SAME_DIRECTION_CONFIG for same-direction pairs (e.g. C3,
-# B4); the score's PET upper bound follows the event type's limit.
-_SHORT_PET_EVENT_TYPES = frozenset({EventType.B1, EventType.B2, EventType.B3})
-
-
-def _score_config(encounter: Encounter) -> EvidenceConfig:
-    cfg = encounter.evidence_config
-    if encounter.type in _SHORT_PET_EVENT_TYPES:
-        return cfg
-    if cfg.short_pet_s == DEFAULT_CONFIG.short_pet_s:
-        return cfg
-    return replace(cfg, short_pet_s=DEFAULT_CONFIG.short_pet_s)
-
-
 def _d1_tag(summary: EventSummary, config: EvidenceConfig) -> bool:
     if not summary.opponents:
         return False
@@ -180,7 +165,7 @@ def build_event(
         location = candidate.location if candidate is not None else None
         assessment = assessment_by_id[int(opponent.id)]
         score = score_opponent(
-            assessment, _score_config(encounter), encounter.intent_source
+            assessment, encounter.evidence_config, encounter.intent_source
         )
         opponents.append(replace(opponent, location=location, score=score))
 
@@ -367,7 +352,7 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
             continue
         hits.sort(key=lambda item: (item[0], item[1]))
         _slack, condition, actual, relaxed_assessment = hits[0]
-        score = score_opponent(relaxed_assessment, _score_config(encounter), encounter.intent_source)
+        score = score_opponent(relaxed_assessment, cfg, encounter.intent_source)
         misses.append(
             NearMiss(
                 split=str(scenario.split),

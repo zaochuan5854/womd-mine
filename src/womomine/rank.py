@@ -3,10 +3,13 @@
 Usage:
     uv run python -m womomine.rank --name <run> --split training \
         [--shards 0,20] [--type A1,C1] [--min-score 0.6] [--max-score 1.0] \
-        [--top 50] [--per-scene] [--summary] [--csv PATH] [--render DIR]
+        [--top 50] [--per-scene] [--summary] [--csv PATH] [--render DIR] \
+        [--near-misses]
 
 The score is the event's maximum opponent score.  Ties are ordered by
 ``shard, scenario_id, subject_id, type, event_id`` so the listing is stable.
+``--near-misses`` ranks the candidates that just failed one evidence threshold
+instead of the events; the scores are on the same scale.
 Runs produced before the score field existed are rejected with a clear error.
 """
 
@@ -114,6 +117,47 @@ def load_run_events(
                 if not isinstance(row, dict):
                     raise ValueError(f"{path}:{line_no}: event row must be an object")
                 rows.append(row)
+    return rows
+
+
+def load_run_near_misses(
+    name: str,
+    split: str,
+    *,
+    shards: Sequence[int] | None = None,
+    root: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Scored near misses of a run, shaped like event rows for ranking.
+
+    ``evidence`` holds the failed condition and ``outcome`` is ``near_miss``.
+    Candidates that failed something other than evidence carry no score.
+    """
+    base = Path(root) if root is not None else data_root()
+    path = base / "events" / name / split / "near_misses.jsonl"
+    if not path.exists():
+        raise FileNotFoundError(f"near misses not found: {path}")
+    selected = None if shards is None else {int(s) for s in shards}
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if "score" not in row:
+                raise MissingScoreError("near miss has no score field (older run?)")
+            if row["score"] is None:
+                continue
+            if selected is not None and int(row["shard"]) not in selected:
+                continue
+            row["outcome"] = "near_miss"
+            row["opponents"] = [
+                {
+                    "id": row["opponent_id"],
+                    "score": row["score"],
+                    "evidence": row["failed_conditions"],
+                }
+            ]
+            rows.append(row)
     return rows
 
 
@@ -581,6 +625,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="show type counts and score distribution instead of the table",
     )
+    parser.add_argument(
+        "--near-misses",
+        action="store_true",
+        help="rank candidates that just failed one evidence threshold",
+    )
     parser.add_argument("--csv", default=None, help="write the table to a CSV file")
     parser.add_argument(
         "--render",
@@ -622,7 +671,8 @@ def main(argv: list[str] | None = None) -> int:
     types = _parse_csv_tokens(args.types)
 
     try:
-        rows = load_run_events(args.name, args.split, shards=shards)
+        load = load_run_near_misses if args.near_misses else load_run_events
+        rows = load(args.name, args.split, shards=shards)
         validate_scores(rows)
         filtered = filter_events(
             rows,

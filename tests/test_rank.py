@@ -261,3 +261,23 @@ def test_render_ranked_uses_viz_and_names_rank_and_score(tmp_path: Path, monkeyp
     assert paths[0].exists()
     assert "rank_0001" in paths[0].name
     assert "0.8123" in paths[0].name
+
+
+def test_near_misses_rank_on_the_same_scale_and_skip_unscored(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setenv("WOMOMINE_DATA", str(tmp_path))
+    base = tmp_path / "events" / "r1" / "training"
+    base.mkdir(parents=True)
+    common = {"split": "training", "shard": 3, "type": "A1", "values": {}}
+    rows = [
+        {**common, "scenario_id": "s1", "subject_id": 1, "opponent_id": 7,
+         "failed_conditions": ["short_pet_s"], "score": 0.31},
+        {**common, "scenario_id": "s2", "subject_id": 2, "opponent_id": 8,
+         "failed_conditions": ["slow_min_s"], "score": 0.42},
+        {**common, "scenario_id": "s3", "subject_id": 3, "opponent_id": None,
+         "failed_conditions": ["turn_angle"], "score": None},
+    ]
+    (base / "near_misses.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert rank.main(["--name", "r1", "--near-misses"]) == 0
+    out = capsys.readouterr().out
+    assert out.index("s2") < out.index("s1") and "s3" not in out
+    assert "short_pet_s" in out and "near_miss" in out

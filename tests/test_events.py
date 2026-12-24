@@ -142,7 +142,7 @@ def test_event_id_and_interaction_id_stability():
     e1 = make_event(t_start=0, t_end=10, outcome="yielded")
     e2 = make_event(t_start=0, t_end=10, outcome="yielded")
     assert e1.event_id == e2.event_id
-    assert e1.event_id == Event(**e1.to_dict()).event_id
+    assert e1.event_id == Event.from_dict(e1.to_dict()).event_id
     e3 = make_event(t_start=0, t_end=10, outcome="went_first")
     assert e3.event_id != e1.event_id
 

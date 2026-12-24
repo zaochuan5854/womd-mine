@@ -637,20 +637,6 @@ class Event:
         return cls(**kwargs)
 
 
-# Keep the generated dataclass constructor compatible with serialized rows:
-# Event.score is derived, so a passed ``score`` is accepted and ignored.
-_event_dataclass_init = Event.__init__
-
-
-def _event_init_without_stored_score(self, *args, score=None, **kwargs):
-    del score
-    _event_dataclass_init(self, *args, **kwargs)
-
-
-_event_init_without_stored_score.__name__ = "__init__"
-Event.__init__ = _event_init_without_stored_score
-
-
 # ---------------------------------------------------------------------------
 # JSON Lines
 

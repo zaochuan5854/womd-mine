@@ -14,7 +14,6 @@ from .score import (
     OpponentScore,
     ReactionPart,
     ScoreConfig,
-    breakdown_to_dict,
     score_opponent,
     score_parts,
 )
@@ -37,7 +36,6 @@ __all__ = [
     "OpponentScore",
     "ReactionPart",
     "ScoreConfig",
-    "breakdown_to_dict",
     "score_opponent",
     "score_parts",
     "N_STEPS",

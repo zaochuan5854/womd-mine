@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
 
 from womomine.events import Evidence, IntentSource
 from womomine.types import AgentType
@@ -319,35 +318,11 @@ def score_opponent(
     ).score
 
 
-def breakdown_to_dict(parts: OpponentScore) -> dict[str, Any]:
-    """Plain mapping useful for logs and CLI explanations."""
-    return {
-        "score": parts.score,
-        "subject_reaction": parts.subject_reaction,
-        "opponent_reaction": parts.opponent_reaction,
-        "short_pet": parts.short_pet,
-        "aborted": parts.aborted,
-        "interaction": parts.interaction,
-        "route_certainty": parts.route_certainty,
-        "subject_evidence": (
-            None
-            if parts.subject_reaction_parts.evidence is None
-            else str(parts.subject_reaction_parts.evidence.value)
-        ),
-        "opponent_evidence": (
-            None
-            if parts.opponent_reaction_parts.evidence is None
-            else str(parts.opponent_reaction_parts.evidence.value)
-        ),
-    }
-
-
 __all__ = [
     "DEFAULT_SCORE_CONFIG",
     "OpponentScore",
     "ReactionPart",
     "ScoreConfig",
-    "breakdown_to_dict",
     "score_opponent",
     "score_parts",
 ]
