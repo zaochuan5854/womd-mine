@@ -146,7 +146,7 @@ class Conflict:
 | 並び | `lane_order` | その道筋で、すぐ前とすぐ後ろにいるのは誰か | 相手として数えるか |
 | 動作 | `maneuvers.turns`、`.lane_changes`、`.merges` | その車両は何をしたか | 相手の有無、影響、理由 |
 | 道筋 | `lane_paths` | 途切れない1本の中心線はどれか。隣は別のレーンか、分岐・合流か | 車両が何をしたか |
-| 基礎 | `lanes`、`signals`、`behavior`、`kinematics`、`geometry`、`context` | 位置、速度、レーン、信号、形 | 上のすべて |
+| 基礎 | `lanes`、`signals`、`crosswalk_signals`、`behavior`、`kinematics`、`geometry`、`context` | 位置、速度、レーン、信号、形 | 上のすべて |
 
 - 型と関数の取り決めは、各モジュールのコードと説明文を正とする。
 - WOMDのレーンは短い区間に切れている。横位置や前後関係は、レーン番号や1区間の直線延長ではなく `LanePath` に対して測る。区間の端や中心線の揺れを、車両の横移動と取り違えないためである。
