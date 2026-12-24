@@ -112,7 +112,7 @@ def test_overtaking_slow_cyclist_meets_oncoming_cyclist():
     builder.add_agent(
         np.array([[-30.0, -H], [30.0, -H]]),
         synth.constant_speed(3.0),
-        25.0,
+        17.0,
         agent_type=AgentType.CYCLIST,
         length=1.8,
         width=0.8,
@@ -256,3 +256,162 @@ def test_queue_before_red_signal_is_not_an_obstacle():
     ctx = _ctx(scenario)
     assert find_avoidances(ctx, 0) == []
     assert b4.detect(ctx) == []
+
+
+def test_avoids_stationary_pedestrian():
+    builder = synth.SceneBuilder(_two_way(), scenario_id="b4_pedestrian")
+    builder.add_agent(
+        synth.swerve_route(shift=2.6, half_span=10.0),
+        synth.constant_speed(7.0),
+        0.0,
+    )
+    builder.add_agent(
+        np.array([[-0.5, -H], [0.5, -H]]),
+        synth.constant_speed(0.0),
+        0.0,
+        agent_type=AgentType.PEDESTRIAN,
+        length=0.6,
+        width=0.6,
+        track_id=101,
+    )
+    builder.add_agent(
+        np.array([[30.0, H], [-30.0, H]]),
+        synth.constant_speed(4.0),
+        15.0,
+        track_id=102,
+    )
+    scenario = builder.build(sdc_index=0, ttp_indices=[0])
+    ctx = _ctx(scenario)
+    avoidances = find_avoidances(ctx, 0)
+    assert len(avoidances) == 1
+    assert avoidances[0].obstacle == 1
+    assert avoidances[0].stage is AvoidanceStage.AVOIDED
+    events = b4.detect(ctx)
+    assert len(events) == 1
+    assert [o.id for o in events[0].opponents] == [102]
+
+
+def test_ordinary_lane_change_behind_slow_vehicle_is_not_avoidance():
+    builder = synth.SceneBuilder(
+        synth.build_two_lane_road_map(), scenario_id="b4_lane_change"
+    )
+    builder.add_agent(
+        synth.lane_change_route(), synth.constant_speed(6.0), 0.0
+    )
+    builder.add_agent(
+        np.array([[-30.0, -H], [30.0, -H]]),
+        synth.constant_speed(0.5),
+        35.0,
+        track_id=101,
+    )
+    scenario = builder.build(sdc_index=0, ttp_indices=[0])
+    ctx = _ctx(scenario)
+    assert find_avoidances(ctx, 0) == []
+    assert b4.detect(ctx) == []
+
+
+def test_moving_beside_signal_queue_is_not_avoidance():
+    road = synth.build_two_lane_road_map()
+    road.stop_signs = [
+        StopSign(lane_ids=[2], position=np.array([2.0, -H], dtype=np.float32))
+    ]
+    builder = synth.SceneBuilder(road, scenario_id="b4_queue_side")
+    builder.add_agent(
+        synth.swerve_route(shift=2.6, half_span=10.0),
+        synth.constant_speed(6.0),
+        0.0,
+    )
+    builder.add_agent(
+        np.array([[-6.5, -H], [-2.5, -H]]),
+        synth.constant_speed(0.0),
+        0.0,
+        track_id=101,
+    )
+    builder.add_agent(
+        np.array([[-0.5, -H], [3.5, -H]]),
+        synth.constant_speed(0.0),
+        0.0,
+        track_id=102,
+    )
+    scenario = builder.build(sdc_index=0, ttp_indices=[0])
+    ctx = _ctx(scenario)
+    assert find_avoidances(ctx, 0) == []
+    assert b4.detect(ctx) == []
+
+
+def test_shoulder_parked_car_near_intersection_is_avoided():
+    road = synth.build_shoulder_road_map()
+    road.stop_signs = [
+        StopSign(lane_ids=[2], position=np.array([0.0, -H], dtype=np.float32))
+    ]
+    builder = synth.SceneBuilder(road, scenario_id="b4_shoulder")
+    builder.add_agent(
+        synth.swerve_route(
+            y0=-H, x_peak=-10.0, shift=2.6, half_span=10.0
+        ),
+        synth.constant_speed(7.0),
+        0.0,
+    )
+    builder.add_agent(
+        np.array([[-12.25, -3.5], [-7.75, -3.5]]),
+        synth.constant_speed(0.0),
+        0.0,
+        track_id=101,
+    )
+    scenario = builder.build(sdc_index=0, ttp_indices=[0])
+    ctx = _ctx(scenario)
+    avoidances = find_avoidances(ctx, 0)
+    assert len(avoidances) == 1
+    assert avoidances[0].stage is AvoidanceStage.AVOIDED
+    assert avoidances[0].obstacle == 1
+
+
+def test_returning_from_lane_edge_to_centre_is_not_avoidance():
+    xs = np.linspace(-30.0, 30.0, 61)
+    ys = np.full_like(xs, -H + 1.4)
+    for i, x in enumerate(xs):
+        if -10.0 < x < 5.0:
+            u = (x + 10.0) / 15.0
+            s = u * u * (3.0 - 2.0 * u)
+            ys[i] = -H + 1.4 * (1.0 - s)
+        elif x >= 5.0:
+            ys[i] = -H
+    builder = synth.SceneBuilder(_two_way(), scenario_id="b4_edge_to_centre")
+    builder.add_agent(
+        np.column_stack([xs, ys]), synth.constant_speed(6.0), 0.0
+    )
+    builder.add_agent(
+        np.array([[-0.5, -H], [0.5, -H]]),
+        synth.constant_speed(0.0),
+        0.0,
+        track_id=101,
+    )
+    scenario = builder.build(sdc_index=0, ttp_indices=[0])
+    ctx = _ctx(scenario)
+    assert find_avoidances(ctx, 0) == []
+
+
+def test_in_progress_avoidance_before_pass_has_end_not_observed():
+    valid = np.arange(91) <= 70
+    builder = synth.SceneBuilder(_two_way(), scenario_id="b4_in_progress")
+    builder.add_agent(
+        synth.swerve_route(shift=2.6, half_span=10.0),
+        synth.constant_speed(4.0),
+        0.0,
+        valid=valid,
+    )
+    builder.add_agent(
+        np.array([[-0.5, -H], [0.5, -H]]),
+        synth.constant_speed(0.0),
+        0.0,
+        track_id=101,
+    )
+    scenario = builder.build(sdc_index=0, ttp_indices=[0])
+    ctx = _ctx(scenario)
+    avoidances = find_avoidances(ctx, 0)
+    assert len(avoidances) == 1
+    avoidance = avoidances[0]
+    assert avoidance.stage is AvoidanceStage.IN_PROGRESS
+    assert avoidance.t_pass is None
+    assert avoidance.doubts == ("end_not_observed",)
+    assert avoidance.max_offset_m >= 1.0

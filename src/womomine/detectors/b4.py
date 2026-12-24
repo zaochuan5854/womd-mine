@@ -297,7 +297,12 @@ def _analyse_avoidance(
     for opponent in same_direction_agents:
         if route_bbox is not None and not _bbox_near(ctx, opponent, route_bbox):
             continue
-        routes = agent_facts.extended_route(ctx, opponent)
+        routes = [
+            option.points
+            for option in detector_support.lightweight_route_options(
+                ctx, opponent, 45.0
+            )
+        ]
         for opp_route in routes:
             region = regions.joining_region(
                 ctx,
@@ -357,7 +362,10 @@ def _analyse_avoidance(
             if agent_type == int(AgentType.VEHICLE) and not is_opposite:
                 continue
             matched: _ClassifiedCandidate | None = None
-            for opp_route in agent_facts.extended_route(ctx, opponent):
+            for option in detector_support.lightweight_route_options(
+                ctx, opponent, 45.0
+            ):
+                opp_route = option.points
                 if is_opposite:
                     region = regions.crossing_region(
                         ctx,

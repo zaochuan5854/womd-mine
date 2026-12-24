@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from womomine import agent_facts, geometry
+from womomine import agent_facts, geometry, stationary
 from womomine.context import ScenarioContext
 from womomine.stationary import DEFAULT_CONFIG as STATIONARY_CONFIG
 from womomine.stationary import StationaryConfig, stationary_mask
@@ -432,6 +432,70 @@ def _route_samples(
     return ss, np.ascontiguousarray(xy, dtype=np.float64), tangents, ok
 
 
+def _stationary_boundary_segments(
+    ctx: ScenarioContext,
+    route_pts: np.ndarray,
+    cap: float,
+    exclude_agent: int | None,
+    config: NarrowSectionConfig,
+    exclude_queue: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stationary vehicle edges near the route, excluding queued cars.
+
+    A stopped car in a signal or stop-line queue is ordinary traffic, not the
+    wall of a narrow road section (design 11.8: C1).  ``stationary.is_in_queue``
+    owns that distinction for both B4 and C1.
+    """
+    car_a, car_b, car_owner, car_centers, car_owner_ids = _stationary_boxes(
+        ctx,
+        config.stationary_start,
+        config.stationary_end,
+        config.stationary,
+    )
+    if car_centers.shape[0] == 0 or route_pts.shape[0] < 2:
+        return (
+            np.zeros((0, 2), dtype=np.float64),
+            np.zeros((0, 2), dtype=np.float64),
+        )
+    route_min = np.min(route_pts, axis=0)
+    route_max = np.max(route_pts, axis=0)
+    pad = cap + 5.0
+    keep_owner = (
+        (car_centers[:, 0] >= route_min[0] - pad)
+        & (car_centers[:, 0] <= route_max[0] + pad)
+        & (car_centers[:, 1] >= route_min[1] - pad)
+        & (car_centers[:, 1] <= route_max[1] + pad)
+    )
+    if exclude_agent is not None:
+        keep_owner &= car_owner_ids != int(exclude_agent)
+    if not bool(np.any(keep_owner)):
+        return (
+            np.zeros((0, 2), dtype=np.float64),
+            np.zeros((0, 2), dtype=np.float64),
+        )
+    owners = [int(owner) for owner in car_owner_ids[keep_owner].tolist()]
+    if exclude_queue:
+        unique_owners = tuple(sorted(set(owners)))
+        queued = stationary.queued_stationary_mask(
+            ctx,
+            config.stationary_start,
+            config.stationary_end,
+            config.stationary,
+            stationary.DEFAULT_QUEUE_CONFIG,
+            agents=unique_owners,
+        )
+        kept_ids = [oid for oid in owners if not bool(queued[oid])]
+    else:
+        kept_ids = owners
+    if not kept_ids:
+        return (
+            np.zeros((0, 2), dtype=np.float64),
+            np.zeros((0, 2), dtype=np.float64),
+        )
+    keep_edges = np.isin(car_owner, np.asarray(kept_ids, dtype=np.int64))
+    return np.ascontiguousarray(car_a[keep_edges]), np.ascontiguousarray(car_b[keep_edges])
+
+
 def screen_widths(
     ctx: ScenarioContext,
     route: object,
@@ -439,6 +503,7 @@ def screen_widths(
     exclude_agent: int | None = None,
     config: NarrowSectionConfig = DEFAULT_CONFIG,
     sample_step_m: float = 2.5,
+    exclude_queue: bool = True,
 ) -> np.ndarray:
     """Coarse width samples used as a cheap screen before the 1 m profile."""
 
@@ -474,30 +539,14 @@ def screen_widths(
         else:
             road_a = np.zeros((0, 2), dtype=np.float64)
             road_b = np.zeros((0, 2), dtype=np.float64)
-        car_a, car_b, car_owner, car_centers, car_owner_ids = _stationary_boxes(
+        car_a, car_b = _stationary_boundary_segments(
             ctx,
-            config.stationary_start,
-            config.stationary_end,
-            config.stationary,
+            route_pts,
+            cap,
+            exclude_agent,
+            config,
+            exclude_queue=exclude_queue,
         )
-        if car_centers.shape[0] and route_pts.shape[0] >= 2:
-            pad = cap + 5.0
-            keep_owner = (
-                (car_centers[:, 0] >= route_min[0] - pad)
-                & (car_centers[:, 0] <= route_max[0] + pad)
-                & (car_centers[:, 1] >= route_min[1] - pad)
-                & (car_centers[:, 1] <= route_max[1] + pad)
-            )
-            if exclude_agent is not None:
-                keep_owner &= car_owner_ids != int(exclude_agent)
-            if np.any(keep_owner):
-                kept_ids = car_owner_ids[keep_owner]
-                keep_edges = np.isin(car_owner, kept_ids)
-                car_a = car_a[keep_edges]
-                car_b = car_b[keep_edges]
-            else:
-                car_a = np.zeros((0, 2), dtype=np.float64)
-                car_b = np.zeros((0, 2), dtype=np.float64)
         if road_a.shape[0] and car_a.shape[0]:
             starts = np.ascontiguousarray(np.vstack([road_a, car_a]))
             ends = np.ascontiguousarray(np.vstack([road_b, car_b]))
@@ -527,6 +576,7 @@ def screen_widths(
             None if exclude_agent is None else int(exclude_agent),
             config,
             float(sample_step_m),
+            bool(exclude_queue),
         ),
         compute,
     )
@@ -579,30 +629,9 @@ def width_profile(
             road_a = np.zeros((0, 2), dtype=np.float64)
             road_b = np.zeros((0, 2), dtype=np.float64)
 
-        car_a, car_b, car_owner, car_centers, car_owner_ids = _stationary_boxes(
-            ctx,
-            config.stationary_start,
-            config.stationary_end,
-            config.stationary,
+        car_a, car_b = _stationary_boundary_segments(
+            ctx, route_pts, cap, exclude_agent, config
         )
-        if car_centers.shape[0] and route_pts.shape[0] >= 2:
-            pad = cap + 5.0
-            keep_owner = (
-                (car_centers[:, 0] >= route_min[0] - pad)
-                & (car_centers[:, 0] <= route_max[0] + pad)
-                & (car_centers[:, 1] >= route_min[1] - pad)
-                & (car_centers[:, 1] <= route_max[1] + pad)
-            )
-            if exclude_agent is not None:
-                keep_owner &= car_owner_ids != int(exclude_agent)
-            if np.any(keep_owner):
-                kept_ids = car_owner_ids[keep_owner]
-                keep_edges = np.isin(car_owner, kept_ids)
-                car_a = car_a[keep_edges]
-                car_b = car_b[keep_edges]
-            else:
-                car_a = np.zeros((0, 2), dtype=np.float64)
-                car_b = np.zeros((0, 2), dtype=np.float64)
         if road_a.shape[0] and car_a.shape[0]:
             starts = np.ascontiguousarray(np.vstack([road_a, car_a]))
             ends = np.ascontiguousarray(np.vstack([road_b, car_b]))

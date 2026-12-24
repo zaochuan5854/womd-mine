@@ -218,9 +218,9 @@ def test_narrow_section_width_and_boundaries_from_profile():
     _add_parked(builder, 0.0, -1.0, track_id=202)
     scenario = builder.build(sdc_index=0, ttp_indices=[0])
     ctx = _ctx(scenario)
-    from womomine import agent_facts
+    from womomine import detector_support
 
-    route = agent_facts.extended_route(ctx, 0)[0]
+    route = detector_support.agent_route_options(ctx, 0)[0].points
     profile = narrow_sections.width_profile(ctx, route, exclude_agent=0)
     sections = narrow_sections.narrow_sections(profile, 5.2)
     assert len(sections) == 1
@@ -265,3 +265,188 @@ def test_stationary_tolerates_tracking_jitter_but_not_motion():
         agents.xy[1, t] = base + np.array([0.3 * t * 0.1, 0.0], dtype=np.float32)
     ctx2 = _ctx(scenario)
     assert not bool(stationary.stationary_mask(ctx2)[1])
+
+
+def test_stopped_queue_cars_are_not_narrow_walls():
+    from womomine.stationary import is_in_queue
+    from womomine.types import StopSign
+
+    road = synth.build_two_way_road_map(lane_offset=0.9, road_half_width=4.5)
+    road.stop_signs = [
+        StopSign(lane_ids=[2], position=np.array([-25.0, 0.9], dtype=np.float32))
+    ]
+    builder = synth.SceneBuilder(road, scenario_id="c1_queue")
+    builder.add_agent(
+        np.array([[-30.0, -0.9], [30.0, -0.9]]),
+        synth.constant_speed(3.0),
+        10.0,
+        length=4.5,
+        width=1.9,
+    )
+    builder.add_agent(
+        np.array([[-20.0, 0.9], [-30.0, 0.9]]),
+        synth.constant_speed(0.0),
+        0.0,
+        length=4.5,
+        width=1.9,
+        track_id=201,
+    )
+    builder.add_agent(
+        np.array([[30.0, 0.9], [-30.0, 0.9]]),
+        synth.constant_speed(3.0),
+        10.0,
+        length=4.5,
+        width=1.9,
+        track_id=103,
+    )
+    scenario = builder.build(sdc_index=0, ttp_indices=[0])
+    ctx = _ctx(scenario)
+    assert is_in_queue(ctx, 1)
+    assert c1.detect(ctx) == []
+    assert c1.near_misses(ctx) == []
+
+
+def _narrow_intersection_map(*, intersection: bool):
+    from womomine.types import MapData
+
+    h = 0.9
+    lanes = {
+        1: synth._make_lane(
+            1,
+            np.array([[-30.0, -h], [-5.0, -h]]),
+            exit_lanes=[10, 20] if intersection else [10],
+        ),
+        10: synth._make_lane(
+            10,
+            np.array([[-5.0, -h], [5.0, -h]]),
+            entry_lanes=[1],
+            exit_lanes=[11],
+        ),
+        11: synth._make_lane(
+            11,
+            np.array([[5.0, -h], [30.0, -h]]),
+            entry_lanes=[10],
+        ),
+        2: synth._make_lane(
+            2,
+            np.array([[30.0, h], [-30.0, h]]),
+        ),
+    }
+    if intersection:
+        lanes[20] = synth._make_lane(
+            20,
+            np.array([[-5.0, -h], [0.0, 5.0]]),
+            entry_lanes=[1],
+        )
+    # Narrow only inside the intersection (x in [-5, 5]); approaches are open.
+    edges = [
+        np.array([[-5.0, 2.5], [5.0, 2.5]], dtype=np.float32),
+        np.array([[-5.0, -2.5], [5.0, -2.5]], dtype=np.float32),
+    ]
+    return MapData(
+        lanes=lanes,
+        stop_signs=[],
+        crosswalks={},
+        driveways={},
+        road_edges=edges,
+        road_lines=[],
+    )
+
+
+def test_opposite_vehicle_inside_intersection_is_excluded():
+    # Without the intersection lane topology the same pair is a C1 event;
+    # marking the connector lane as an intersection lane excludes it.
+    for intersection, expected in ((False, 1), (True, 0)):
+        builder = synth.SceneBuilder(
+            _narrow_intersection_map(intersection=intersection),
+            scenario_id=f"c1_intersection_{intersection}",
+        )
+        builder.add_agent(
+            np.array([[-30.0, -0.9], [30.0, -0.9]]),
+            synth.constant_speed(3.0),
+            10.0,
+            length=4.5,
+            width=1.9,
+        )
+        builder.add_agent(
+            np.array([[30.0, 0.9], [-30.0, 0.9]]),
+            synth.constant_speed(3.0),
+            10.0,
+            length=4.5,
+            width=1.9,
+            track_id=103,
+        )
+        scenario = builder.build(sdc_index=0, ttp_indices=[0])
+        ctx = _ctx(scenario)
+        assert len(c1.detect(ctx)) == expected
+
+
+def test_turning_car_in_intersection_is_not_an_oncoming_vehicle():
+    # A car turning through the intersection has a different direction at
+    # the meeting place (and the meeting place is inside intersection lanes).
+    builder = synth.SceneBuilder(
+        _narrow_intersection_map(intersection=True),
+        scenario_id="c1_turn",
+    )
+    builder.add_agent(
+        np.array([[-30.0, -0.9], [30.0, -0.9]]),
+        synth.constant_speed(3.0),
+        10.0,
+        length=4.5,
+        width=1.9,
+    )
+    turn = np.array(
+        [
+            [30.0, 0.9],
+            [5.0, 0.9],
+            [2.0, 0.0],
+            [1.0, -1.0],
+            [-2.0, -2.0],
+        ]
+    )
+    builder.add_agent(
+        turn,
+        synth.constant_speed(3.0),
+        10.0,
+        length=4.5,
+        width=1.9,
+        track_id=103,
+    )
+    scenario = builder.build(sdc_index=0, ttp_indices=[0])
+    ctx = _ctx(scenario)
+    assert c1.detect(ctx) == []
+
+
+def test_multiple_narrow_sections_give_one_event_per_pair():
+    road = synth.build_two_way_road_map(lane_offset=0.9, road_half_width=4.5)
+    builder = synth.SceneBuilder(road, scenario_id="c1_two_sections")
+    builder.add_agent(
+        np.array([[-30.0, -0.9], [30.0, -0.9]]),
+        synth.constant_speed(5.0),
+        10.0,
+        length=4.5,
+        width=1.9,
+    )
+    for xc, tid in ((-5.0, 201), (5.0, 202)):
+        for j, y in enumerate((3.6, -3.6)):
+            builder.add_agent(
+                np.array([[xc - 2.0, y], [xc + 2.0, y]]),
+                synth.constant_speed(0.0),
+                0.0,
+                length=4.0,
+                width=2.2,
+                track_id=tid + j * 10,
+            )
+    builder.add_agent(
+        np.array([[30.0, 0.9], [-30.0, 0.9]]),
+        synth.constant_speed(5.0),
+        10.0,
+        length=4.5,
+        width=1.9,
+        track_id=103,
+    )
+    scenario = builder.build(sdc_index=0, ttp_indices=[0])
+    ctx = _ctx(scenario)
+    events = c1.detect(ctx)
+    assert len(events) == 1
+    assert [o.id for o in events[0].opponents] == [103]
