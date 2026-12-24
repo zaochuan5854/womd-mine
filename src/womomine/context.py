@@ -8,12 +8,74 @@ no import is needed).
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from typing import Any
+
+import numpy as np
 
 from womomine.kinematics import InterpolationResult, interpolate_agents
 from womomine.signals import ImputedSignals, SignalView, load_imputed_signals
 from womomine.types import Scenario, subject_indices
+
+
+def _memo_key(value: Any) -> Any:
+    """Turn a memo key into a hashable, content-based value.
+
+    Arrays are keyed by their shape, dtype and bytes so two equal arrays with
+    different identities share a cached answer, and changed contents never do.
+    Lists/tuples/dicts are normalised recursively; other hashable values
+    (including frozen config dataclasses) are kept as they are.
+    """
+    if isinstance(value, np.ndarray):
+        arr = np.ascontiguousarray(value)
+        return ("ndarray", arr.dtype.str, arr.shape, arr.tobytes())
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, tuple):
+        return tuple(_memo_key(item) for item in value)
+    if isinstance(value, list):
+        return tuple(_memo_key(item) for item in value)
+    if isinstance(value, dict):
+        return tuple(sorted((_memo_key(k), _memo_key(v)) for k, v in value.items()))
+    if isinstance(value, (str, bytes, int, float, bool, type(None))):
+        return value
+    try:
+        hash(value)
+    except TypeError:
+        return ("unhashable", type(value).__qualname__, repr(value))
+    return value
+
+
+def _readonly_arrays(value: Any, seen: set[int] | None = None) -> None:
+    """Mark every ndarray reachable from a cached result read-only."""
+    if seen is None:
+        seen = set()
+    if isinstance(value, np.ndarray):
+        if id(value) in seen:
+            return
+        seen.add(id(value))
+        value.setflags(write=False)
+        return
+    if value is None or isinstance(value, (str, bytes, int, float, bool, np.generic)):
+        return
+    obj_id = id(value)
+    if obj_id in seen:
+        return
+    if isinstance(value, (list, tuple, set, frozenset)):
+        seen.add(obj_id)
+        for item in value:
+            _readonly_arrays(item, seen)
+        return
+    if isinstance(value, dict):
+        seen.add(obj_id)
+        for item in value.values():
+            _readonly_arrays(item, seen)
+        return
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        seen.add(obj_id)
+        for field in dataclasses.fields(value):
+            _readonly_arrays(getattr(value, field.name), seen)
 
 
 class ScenarioContext:
@@ -46,6 +108,24 @@ class ScenarioContext:
         self._conflicts: dict[int, list[Any]] = {}
         self._future_paths: dict[tuple[int, int], list[Any]] = {}
         self._subjects: list[int] | None = None
+        self._memo: dict[Any, Any] = {}
+
+    # -- per-scene fact cache ----------------------------------------------
+
+    def memo(self, key: Any, compute: Callable[[], Any]) -> Any:
+        """Return the cached result for ``key``, computing it on first use.
+
+        The cache lives only as long as this context. Arrays in the key are
+        compared by content; a different config object/value in the key gives
+        a separate entry. Arrays in the returned result are marked read-only.
+        """
+        cache_key = _memo_key(key)
+        if cache_key in self._memo:
+            return self._memo[cache_key]
+        result = compute()
+        _readonly_arrays(result)
+        self._memo[cache_key] = result
+        return result
 
     # -- trajectory interpolation -----------------------------------------
 
@@ -62,6 +142,7 @@ class ScenarioContext:
     @interp.setter
     def interp(self, value: InterpolationResult | None) -> None:
         self._interp = value
+        self._memo.clear()
 
     # -- lane graph --------------------------------------------------------
 
@@ -81,6 +162,7 @@ class ScenarioContext:
         self._lane_graph = value
         self._lane_tracks.clear()
         self._lane_tracks_all = None
+        self._memo.clear()
 
     # -- lane assignments --------------------------------------------------
 
@@ -217,6 +299,7 @@ class ScenarioContext:
     @signal_view.setter
     def signal_view(self, value: SignalView | None) -> None:
         self._signal_view = value
+        self._memo.clear()
 
     # -- subjects ----------------------------------------------------------
 

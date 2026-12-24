@@ -8,7 +8,6 @@ layers described in ``docs/architecture.md``.
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -99,22 +98,6 @@ def _valid_steps(ctx: ScenarioContext, agent: int) -> np.ndarray:
     valid = np.asarray(interp.valid[agent], dtype=bool)
     finite = np.isfinite(interp.xy[agent]).all(axis=1) & np.isfinite(interp.heading[agent])
     return np.flatnonzero(valid & finite)
-
-
-def _turns_for(ctx: ScenarioContext, agent: int, cache: dict[int, list[Turn]]) -> list[Turn]:
-    hit = cache.get(int(agent))
-    if hit is None:
-        hit = find_turns(ctx, int(agent))
-        cache[int(agent)] = hit
-    return hit
-
-
-def _routes_for(ctx: ScenarioContext, agent: int, cache: dict[int, list[Any]]) -> list[Any]:
-    hit = cache.get(int(agent))
-    if hit is None:
-        hit = regions.agent_routes(ctx, int(agent))
-        cache[int(agent)] = hit
-    return hit
 
 
 def _lane_end_heading(ctx: ScenarioContext, lane_id: int) -> float | None:
@@ -479,7 +462,6 @@ def _bystanders(
     subject_route: np.ndarray,
     subject_turn: Turn,
     excluded: set[int],
-    route_cache: dict[int, list[Any]],
     config: A1Config,
 ) -> tuple[OpponentCandidate, ...]:
     scenario = ctx.scenario
@@ -497,7 +479,7 @@ def _bystanders(
             ):
                 continue
         best: tuple[float, OpponentCandidate] | None = None
-        for route in _routes_for(ctx, other, route_cache):
+        for route in regions.agent_routes(ctx, other):
             region = regions.crossing_region(ctx, subject, subject_route, other, route.points)
             if region is None:
                 continue
@@ -536,11 +518,9 @@ def _analyze(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
     events: list[Event] = []
     near_misses: list[NearMiss] = []
     agent_count = len(scenario.agents.ids)
-    turns_cache: dict[int, list[Turn]] = {}
-    routes_cache: dict[int, list[Any]] = {}
     for subject in ctx.subject_indices():
         turns = [
-            t for t in _turns_for(ctx, subject, turns_cache) if t.direction is TurnDirection.LEFT
+            t for t in find_turns(ctx, subject) if t.direction is TurnDirection.LEFT
         ]
         for turn in turns:
             if turn.doubts:
@@ -576,8 +556,8 @@ def _analyze(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
                     subject_route,
                     turn,
                     opponent,
-                    _turns_for(ctx, opponent, turns_cache),
-                    _routes_for(ctx, opponent, routes_cache),
+                    find_turns(ctx, opponent),
+                    regions.agent_routes(ctx, opponent),
                     config,
                 )
                 if candidate is not None:
@@ -597,7 +577,6 @@ def _analyze(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
                     subject_route,
                     turn,
                     candidate_agents,
-                    routes_cache,
                     config,
                 ),
                 evidence_config=config.evidence_config,
@@ -645,21 +624,7 @@ def _analyze(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
 
 
 def _cached(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
-    cache = getattr(ctx, "_womomine_a1_cache", None)
-    if (
-        isinstance(cache, dict)
-        and cache.get("scenario") is ctx.scenario
-        and cache.get("config") == config
-    ):
-        return cache["result"]
-    result = _analyze(ctx, config)
-    with contextlib.suppress(Exception):
-        ctx._womomine_a1_cache = {
-            "scenario": ctx.scenario,
-            "config": config,
-            "result": result,
-        }
-    return result
+    return ctx.memo(("detectors.a1.analysis", config), lambda: _analyze(ctx, config))
 
 
 def detect(ctx: ScenarioContext, config: A1Config = CONFIG) -> list[Event]:

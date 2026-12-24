@@ -173,6 +173,17 @@ def polyline_distances(points: Any, polyline: Any) -> np.ndarray:
     return out
 
 
+def polyline_dedupe(points: Any, tol: float = 1e-6) -> np.ndarray:
+    """Drop consecutive points closer than ``tol`` (first finite kept)."""
+    arr = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if arr.shape[0] == 0:
+        return arr
+    contig = np.ascontiguousarray(arr)
+    out_idx = np.empty(contig.shape[0], dtype=np.int64)
+    count = kernels.polyline_dedupe_indices(contig, float(tol), out_idx)
+    return contig[out_idx[:count]]
+
+
 def point_polyline_distance(point: Any, polyline: Any) -> float:
     """Distance from one point to a polyline (``inf`` for an empty line)."""
     target = np.asarray(point, dtype=np.float64).reshape(1, 2)
