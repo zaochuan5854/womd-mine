@@ -332,6 +332,758 @@ def polyline_sample(points: Any, s: float) -> tuple[np.ndarray, np.ndarray | Non
     return pos, tangent
 
 
+class PreparedPolyline:
+    """Precomputed segment tables for repeated queries on one polyline.
+
+    All heavy numerical work still goes through ``kernels``; this only keeps
+    the differences, lengths and cumulative arclength from being rebuilt on
+    every projection or tangent lookup.  The sample tables are built lazily
+    because most queries only need locate/tangent.
+    """
+
+    __slots__ = (
+        "points",
+        "seg",
+        "seg_len",
+        "cum",
+        "total",
+        "next_good",
+        "first_idx",
+        "last_idx",
+        "finite",
+        "locate_valid",
+        "all_good",
+        "sample_pts",
+        "sample_seg",
+        "sample_len",
+        "sample_cum",
+        "minx",
+        "maxx",
+        "miny",
+        "maxy",
+        "heading_start",
+        "heading_end",
+        "heading_start_rev",
+        "heading_end_rev",
+    )
+
+    def __init__(self, **kwargs: Any) -> None:
+        for name in self.__slots__:
+            setattr(self, name, kwargs[name])
+
+
+def prepare_polyline(
+    points: Any,
+    *,
+    assume_finite: bool = False,
+    need_bounds: bool = True,
+    need_headings: bool = True,
+) -> PreparedPolyline:
+    """Build reusable segment tables for ``points`` (P,2)."""
+    pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
+    n = pts.shape[0]
+    finite = True if assume_finite else (bool(np.isfinite(pts).all()) if n else True)
+    if n >= 2:
+        seg = np.empty((n - 1, 2), dtype=np.float64)
+        seg_len = np.empty(n - 1, dtype=np.float64)
+        cum = np.empty(n, dtype=np.float64)
+        kernels.polyline_prepare_core(pts, seg, seg_len, cum)
+        total = float(cum[-1])
+        good = seg_len > 1e-9
+        all_good = bool(good.all())
+        if all_good:
+            next_good = np.arange(len(seg), dtype=np.int64)
+            first_idx = 0
+            last_idx = len(seg) - 1
+            locate_valid = bool(finite and np.isfinite(total) and total > 1e-9)
+        elif np.any(good):
+            all_good = False
+            good_ids = np.flatnonzero(good)
+            next_good = np.empty(len(seg), dtype=np.int64)
+            last_good = int(good_ids[-1])
+            for i in range(len(seg) - 1, -1, -1):
+                if good[i]:
+                    last_good = i
+                next_good[i] = last_good
+            first_idx = int(good_ids[0])
+            last_idx = int(good_ids[-1])
+            locate_valid = bool(finite and np.isfinite(total) and total > 1e-9)
+        else:
+            all_good = False
+            next_good = np.zeros(len(seg), dtype=np.int64)
+            first_idx = 0
+            last_idx = 0
+            locate_valid = False
+    else:
+        all_good = False
+        seg = np.zeros((0, 2), dtype=np.float64)
+        seg_len = np.zeros(0, dtype=np.float64)
+        cum = np.zeros(max(n, 1), dtype=np.float64)
+        total = 0.0
+        next_good = np.zeros(0, dtype=np.int64)
+        first_idx = 0
+        last_idx = 0
+        locate_valid = False
+    if need_bounds and n and finite:
+        mins = pts.min(axis=0)
+        maxs = pts.max(axis=0)
+        minx, miny = float(mins[0]), float(mins[1])
+        maxx, maxy = float(maxs[0]), float(maxs[1])
+    else:
+        minx = maxx = miny = maxy = float("nan")
+    if need_headings and locate_valid and seg.shape[0] > 0:
+        f0x, f0y = float(seg[first_idx, 0]), float(seg[first_idx, 1])
+        l0x, l0y = float(seg[last_idx, 0]), float(seg[last_idx, 1])
+        heading_start = float(np.arctan2(f0y, f0x))
+        heading_end = float(np.arctan2(l0y, l0x))
+        heading_start_rev = float(np.arctan2(-l0y, -l0x))
+        heading_end_rev = float(np.arctan2(-f0y, -f0x))
+    else:
+        heading_start = heading_end = heading_start_rev = heading_end_rev = float("nan")
+    return PreparedPolyline(
+        points=pts,
+        seg=seg,
+        seg_len=seg_len,
+        cum=cum,
+        total=total,
+        next_good=next_good,
+        first_idx=first_idx,
+        last_idx=last_idx,
+        finite=finite,
+        locate_valid=locate_valid,
+        all_good=all_good,
+        sample_pts=None,
+        sample_seg=None,
+        sample_len=None,
+        sample_cum=None,
+        minx=minx,
+        maxx=maxx,
+        miny=miny,
+        maxy=maxy,
+        heading_start=heading_start,
+        heading_end=heading_end,
+        heading_start_rev=heading_start_rev,
+        heading_end_rev=heading_end_rev,
+    )
+
+
+def _ensure_sample_tables(prep: PreparedPolyline) -> None:
+    if prep.sample_seg is not None:
+        return
+    if prep.points.shape[0] < 2 or not prep.finite:
+        prep.sample_pts = prep.points[:1]
+        prep.sample_seg = np.zeros((0, 2), dtype=np.float64)
+        prep.sample_len = np.zeros(0, dtype=np.float64)
+        prep.sample_cum = np.zeros(1, dtype=np.float64)
+        return
+    good = prep.seg_len > 1e-9
+    good_ids = np.flatnonzero(good)
+    if good_ids.size == 0:
+        prep.sample_pts = prep.points[:1]
+        prep.sample_seg = np.zeros((0, 2), dtype=np.float64)
+        prep.sample_len = np.zeros(0, dtype=np.float64)
+        prep.sample_cum = np.zeros(1, dtype=np.float64)
+        return
+    last_idx = int(good_ids[-1])
+    sample_seg = np.ascontiguousarray(prep.seg[good])
+    sample_len = np.ascontiguousarray(prep.seg_len[good])
+    sample_cum = np.empty(sample_len.shape[0] + 1, dtype=np.float64)
+    sample_cum[0] = 0.0
+    np.cumsum(sample_len, out=sample_cum[1:])
+    vertex_idx = np.concatenate([good_ids, np.asarray([last_idx + 1], dtype=np.int64)])
+    prep.sample_pts = np.ascontiguousarray(prep.points[vertex_idx])
+    prep.sample_seg = sample_seg
+    prep.sample_len = sample_len
+    prep.sample_cum = sample_cum
+
+
+def prepared_locate_sd(prep: PreparedPolyline, xy: Any) -> tuple[Any, Any]:
+    """``(s, d)`` of one point or an array of points against ``prep``."""
+    q = np.asarray(xy, dtype=np.float64)
+    single = q.ndim == 1
+    arr = np.ascontiguousarray(q.reshape(-1, 2))
+    n = arr.shape[0]
+    s_out = np.full(n, np.nan, dtype=np.float64)
+    d_out = np.full(n, np.nan, dtype=np.float64)
+    if n and prep.locate_valid:
+        kernels.polyline_locate_many_sd(
+            prep.points,
+            prep.seg,
+            prep.seg_len,
+            prep.cum,
+            prep.next_good,
+            prep.first_idx,
+            prep.last_idx,
+            prep.total,
+            arr,
+            s_out,
+            d_out,
+        )
+    if single:
+        return float(s_out[0]), float(d_out[0])
+    return s_out, d_out
+
+
+def prepared_locate_xy(
+    prep: PreparedPolyline, qx: float, qy: float
+) -> tuple[float, float, float, float, float, float]:
+    """Single-point ``(s, d, px, py, tx, ty)`` from float coordinates."""
+    if not prep.locate_valid:
+        nan = float("nan")
+        return nan, nan, nan, nan, nan, nan
+    s, d, px, py, tx, ty = kernels.polyline_locate_single(
+        prep.points,
+        prep.seg,
+        prep.seg_len,
+        prep.cum,
+        prep.next_good,
+        prep.first_idx,
+        prep.last_idx,
+        prep.total,
+        float(qx),
+        float(qy),
+    )
+    return float(s), float(d), float(px), float(py), float(tx), float(ty)
+
+
+def prepared_locate_values(
+    prep: PreparedPolyline, xy: Any
+) -> tuple[float, float, float, float, float, float]:
+    """Single-point ``(s, d, px, py, tx, ty)`` against ``prep``."""
+    q = np.asarray(xy, dtype=np.float64).reshape(2)
+    return prepared_locate_xy(prep, float(q[0]), float(q[1]))
+
+
+def prepared_extended_locate(
+    prep: PreparedPolyline, xy: Any
+) -> tuple[float, float, float] | None:
+    """``(s, d, heading)`` with straight extension beyond either path end."""
+    if prep.points.shape[0] < 2 or not prep.finite or not prep.locate_valid:
+        return None
+    q = np.asarray(xy, dtype=np.float64).reshape(2)
+    s, d, heading, valid = kernels.extended_locate_prepared(
+        prep.points,
+        prep.seg,
+        prep.seg_len,
+        prep.cum,
+        prep.next_good,
+        prep.first_idx,
+        prep.last_idx,
+        prep.total,
+        float(q[0]),
+        float(q[1]),
+    )
+    if not valid:
+        return None
+    return float(s), float(d), float(heading)
+
+
+def prepared_project(prep: PreparedPolyline, target: Any) -> tuple[float, float]:
+    """Raw closest arclength and distance on ``prep`` (no end rejection)."""
+    q = np.asarray(target, dtype=np.float64).reshape(2)
+    if not prep.finite:
+        return polyline_project(prep.points, q)
+    if prep.points.shape[0] < 2:
+        return polyline_project(prep.points, q)
+    s, d = kernels.polyline_project(prep.points, q)
+    return float(s), float(d)
+
+
+def prepared_locate_full(
+    prep: PreparedPolyline, xy: Any
+) -> tuple[float, float, np.ndarray, np.ndarray]:
+    """Single-point ``(s, d, closest_xy, tangent)`` against ``prep``."""
+    s, d, px, py, tx, ty = prepared_locate_values(prep, xy)
+    return (
+        s,
+        d,
+        np.array([px, py], dtype=np.float64),
+        np.array([tx, ty], dtype=np.float64),
+    )
+
+
+def prepared_locate_full_many(
+    prep: PreparedPolyline, xy: Any
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Batch ``(s, d, closest_xy, tangent)`` against ``prep``."""
+    arr = np.ascontiguousarray(np.asarray(xy, dtype=np.float64).reshape(-1, 2))
+    n = arr.shape[0]
+    s_out = np.full(n, np.nan, dtype=np.float64)
+    d_out = np.full(n, np.nan, dtype=np.float64)
+    px = np.empty(n, dtype=np.float64)
+    py = np.empty(n, dtype=np.float64)
+    tx = np.empty(n, dtype=np.float64)
+    ty = np.empty(n, dtype=np.float64)
+    if n and prep.locate_valid:
+        kernels.polyline_locate_many_full(
+            prep.points,
+            prep.seg,
+            prep.seg_len,
+            prep.cum,
+            prep.next_good,
+            prep.first_idx,
+            prep.last_idx,
+            prep.total,
+            arr,
+            s_out,
+            d_out,
+            px,
+            py,
+            tx,
+            ty,
+        )
+    else:
+        px.fill(np.nan)
+        py.fill(np.nan)
+        tx.fill(np.nan)
+        ty.fill(np.nan)
+    pos = np.column_stack((px, py))
+    tangents = np.column_stack((tx, ty))
+    return s_out, d_out, pos, tangents
+
+
+def prepared_sample_values(
+    prep: PreparedPolyline, s: float
+) -> tuple[float, float, float, float, bool]:
+    """Position and unit tangent at ``s`` as floats plus a validity flag."""
+    if not prep.finite or prep.points.shape[0] < 1:
+        nan = float("nan")
+        return nan, nan, nan, nan, False
+    _ensure_sample_tables(prep)
+    if prep.sample_seg.shape[0] < 1:
+        nan = float("nan")
+        return nan, nan, nan, nan, False
+    px, py, tx, ty, valid = kernels.polyline_sample_prepared(
+        prep.sample_pts,
+        prep.sample_seg,
+        prep.sample_len,
+        prep.sample_cum,
+        float(s),
+    )
+    return float(px), float(py), float(tx), float(ty), bool(valid)
+
+
+def prepared_sample(prep: PreparedPolyline, s: float) -> tuple[np.ndarray, np.ndarray] | None:
+    """Position and unit tangent at ``s``, end-extrapolated like polyline_sample."""
+    px, py, tx, ty, valid = prepared_sample_values(prep, s)
+    if not valid:
+        return None
+    return np.array([px, py], dtype=np.float64), np.array([tx, ty], dtype=np.float64)
+
+
+def prepared_sample_position_xy(prep: PreparedPolyline, s: float) -> tuple[float, float]:
+    """Position at arclength ``s`` as floats."""
+    if prep.points.shape[0] == 0:
+        return float("nan"), float("nan")
+    if prep.points.shape[0] < 2 or not prep.finite:
+        pos = prep.points[0] if prep.points.shape[0] < 2 else _polyline_sample_positions_ref(
+            prep.points, np.asarray([float(s)])
+        )[0]
+        return float(pos[0]), float(pos[1])
+    if prep.total <= 1e-9:
+        return float(prep.points[0, 0]), float(prep.points[0, 1])
+    px, py = kernels.polyline_sample_position_prepared(
+        prep.points, prep.cum, prep.total, float(s)
+    )
+    return float(px), float(py)
+
+
+def prepared_sample_position(prep: PreparedPolyline, s: float) -> np.ndarray:
+    """Position at arclength ``s`` (clipped to the polyline)."""
+    px, py = prepared_sample_position_xy(prep, s)
+    return np.array([px, py], dtype=np.float64)
+
+
+def prepared_sample_positions(prep: PreparedPolyline, s_values: Any) -> np.ndarray:
+    """Positions at several arclengths (clipped to the polyline)."""
+    ss = np.ascontiguousarray(np.asarray(s_values, dtype=np.float64).reshape(-1))
+    if prep.points.shape[0] == 0:
+        return np.full((ss.shape[0], 2), np.nan, dtype=np.float64)
+    if prep.points.shape[0] < 2:
+        return np.repeat(prep.points[:1], ss.shape[0], axis=0)
+    if not prep.finite or not np.isfinite(ss).all():
+        return _polyline_sample_positions_ref(prep.points, ss)
+    out = np.empty((ss.shape[0], 2), dtype=np.float64)
+    kernels.polyline_sample_positions_prepared(prep.points, prep.cum, prep.total, ss, out)
+    return out
+
+
+def prepared_tangent_values(
+    prep: PreparedPolyline, s: float
+) -> tuple[float, float, bool]:
+    """Unit tangent at ``s`` as floats plus validity, matching polyline_tangent."""
+    if prep.points.shape[0] < 2:
+        return 0.0, 0.0, False
+    if not prep.finite:
+        tan = polyline_tangent(prep.points, s)
+        if tan is None:
+            return 0.0, 0.0, False
+        return float(tan[0]), float(tan[1]), True
+    tx, ty, valid = kernels.polyline_tangent_prepared(
+        prep.seg, prep.seg_len, prep.cum, prep.total, float(s)
+    )
+    return float(tx), float(ty), bool(valid)
+
+
+def prepared_tangent(prep: PreparedPolyline, s: float) -> np.ndarray | None:
+    """Unit tangent at ``s`` matching ``polyline_tangent``."""
+    tx, ty, valid = prepared_tangent_values(prep, s)
+    if not valid:
+        return None
+    return np.array([tx, ty], dtype=np.float64)
+
+
+def prepared_heading(prep: PreparedPolyline, s: float) -> float | None:
+    """Tangent heading at ``s`` in radians, or ``None`` when undefined."""
+    tx, ty, valid = prepared_tangent_values(prep, s)
+    if not valid or not (math.isfinite(tx) and math.isfinite(ty)):
+        return None
+    return float(np.arctan2(ty, tx))
+
+
+def prepared_relative_heading(
+    prep: PreparedPolyline,
+    xy: Any,
+    heading: Any,
+    finite: Any,
+    max_lateral: float,
+    window: int,
+) -> np.ndarray:
+    """Smoothed heading minus path direction (NaN where unavailable)."""
+    h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    n = h.shape[0]
+    out = np.full(n, np.nan, dtype=np.float64)
+    if prep.points.shape[0] < 2 or prep.seg.shape[0] < 1 or not prep.finite or n == 0:
+        return out
+    q = np.ascontiguousarray(np.asarray(xy, dtype=np.float64).reshape(-1, 2))
+    if q.shape[0] != n:
+        return out
+    f = np.ascontiguousarray(np.asarray(finite, dtype=np.bool_).reshape(-1))
+    kernels.relative_heading_prepared(
+        prep.points,
+        prep.seg,
+        prep.seg_len,
+        prep.cum,
+        prep.next_good,
+        prep.first_idx,
+        prep.last_idx,
+        prep.total,
+        q,
+        h,
+        f,
+        float(max_lateral),
+        int(window),
+        out,
+    )
+    return out
+
+
+def extract_heading_swings(
+    angle: Any,
+    tol: float,
+    parallel_rad: float,
+    first_obs: int,
+) -> list[tuple[int, int, int, int, float, float, float, bool, bool, bool]]:
+    """Raw swing tuples from a relative-angle series (see heading_swings)."""
+    arr = np.ascontiguousarray(np.asarray(angle, dtype=np.float64).reshape(-1))
+    n = arr.shape[0]
+    if n < 2:
+        return []
+    side_out = np.zeros(n, dtype=np.int64)
+    t_start_out = np.zeros(n, dtype=np.int64)
+    t_peak_out = np.zeros(n, dtype=np.int64)
+    t_end_out = np.zeros(n, dtype=np.int64)
+    start_rad_out = np.zeros(n, dtype=np.float64)
+    peak_rad_out = np.zeros(n, dtype=np.float64)
+    end_rad_out = np.zeros(n, dtype=np.float64)
+    grew_out = np.zeros(n, dtype=np.bool_)
+    start_obs_out = np.zeros(n, dtype=np.bool_)
+    end_obs_out = np.zeros(n, dtype=np.bool_)
+    count = int(
+        kernels.heading_swings_extract(
+            arr,
+            float(tol),
+            float(parallel_rad),
+            int(first_obs),
+            side_out,
+            t_start_out,
+            t_peak_out,
+            t_end_out,
+            start_rad_out,
+            peak_rad_out,
+            end_rad_out,
+            grew_out,
+            start_obs_out,
+            end_obs_out,
+        )
+    )
+    return [
+        (
+            int(side_out[k]),
+            int(t_start_out[k]),
+            int(t_peak_out[k]),
+            int(t_end_out[k]),
+            float(start_rad_out[k]),
+            float(peak_rad_out[k]),
+            float(end_rad_out[k]),
+            bool(grew_out[k]),
+            bool(start_obs_out[k]),
+            bool(end_obs_out[k]),
+        )
+        for k in range(count)
+    ]
+
+
+def heading_turn_delta(
+    valid: Any,
+    heading: Any,
+    t0: int,
+    t1: int,
+    side_sign: float,
+    base: int,
+) -> float:
+    """Unwrapped heading change over steps ``[t0, t1]`` (inclusive window)."""
+    lo = max(0, int(t0))
+    hi = min(base - 1, int(t1))
+    if hi <= lo:
+        return 0.0
+    h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    v = np.ascontiguousarray(np.asarray(valid, dtype=np.bool_).reshape(-1))
+    return float(
+        kernels.heading_turn_delta(v, h, int(lo), int(hi), float(side_sign))
+    )
+
+
+def prepared_distances(prep: PreparedPolyline, targets: Any) -> np.ndarray:
+    """Distance from each target point to ``prep``."""
+    t = np.ascontiguousarray(np.asarray(targets, dtype=np.float64).reshape(-1, 2))
+    out = np.empty(t.shape[0], dtype=np.float64)
+    if t.shape[0] == 0:
+        return out
+    if not prep.finite or prep.points.shape[0] < 2:
+        return polyline_distances(t, prep.points)
+    kernels.polyline_distances_prepared(prep.points, prep.seg, t, out)
+    return out
+
+
+def prepared_distance(prep: PreparedPolyline, xy: Any) -> float:
+    """Distance from one point to ``prep`` (``inf`` for an empty line)."""
+    q = np.asarray(xy, dtype=np.float64).reshape(2)
+    n = prep.points.shape[0]
+    if n == 0:
+        return float("inf")
+    if not prep.finite:
+        return float(polyline_distances(q.reshape(1, 2), prep.points)[0])
+    if n == 1:
+        dx = float(q[0]) - float(prep.points[0, 0])
+        dy = float(q[1]) - float(prep.points[0, 1])
+        return float(np.sqrt(dx * dx + dy * dy))
+    return float(kernels.polyline_distance_prepared(prep.points, prep.seg, float(q[0]), float(q[1])))
+
+
+def prepared_relation_values(
+    base: PreparedPolyline, s_base: float, other: PreparedPolyline
+) -> tuple[float, float, float, float, float, float, float, float, float, float, float, float, bool]:
+    """Raw same-direction geometry values at ``s_base`` on ``base``."""
+    nan = float("nan")
+    if (
+        not base.finite
+        or not other.finite
+        or base.points.shape[0] < 2
+        or other.points.shape[0] < 2
+        or not other.locate_valid
+    ):
+        return nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, False
+    _ensure_sample_tables(base)
+    _ensure_sample_tables(other)
+    if base.sample_seg.shape[0] < 1 or other.sample_seg.shape[0] < 1:
+        return nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, nan, False
+    values = kernels.beside_relation_values(
+        base.sample_pts,
+        base.sample_seg,
+        base.sample_len,
+        base.sample_cum,
+        float(s_base),
+        other.points,
+        other.seg,
+        other.seg_len,
+        other.cum,
+        other.next_good,
+        other.first_idx,
+        other.last_idx,
+        other.total,
+        other.sample_pts,
+        other.sample_seg,
+        other.sample_len,
+        other.sample_cum,
+    )
+    return (
+        float(values[0]),
+        float(values[1]),
+        float(values[2]),
+        float(values[3]),
+        float(values[4]),
+        float(values[5]),
+        float(values[6]),
+        float(values[7]),
+        float(values[8]),
+        float(values[9]),
+        float(values[10]),
+        float(values[11]),
+        bool(values[12]),
+    )
+
+
+def prepared_beside_candidate(
+    prep: PreparedPolyline,
+    bx: float,
+    by: float,
+    btx: float,
+    bty: float,
+    side_sign: float,
+    same_dir_rad: float,
+    min_sep: float,
+    max_sep: float,
+) -> float:
+    """Separation of a candidate lane at the base pose, or -1 when rejected."""
+    if not prep.finite or prep.points.shape[0] < 2 or not prep.locate_valid:
+        return -1.0
+    return float(
+        kernels.beside_candidate_check(
+            prep.points,
+            prep.seg,
+            prep.seg_len,
+            prep.cum,
+            prep.next_good,
+            prep.first_idx,
+            prep.last_idx,
+            prep.total,
+            float(bx),
+            float(by),
+            float(btx),
+            float(bty),
+            float(side_sign),
+            float(same_dir_rad),
+            float(min_sep),
+            float(max_sep),
+        )
+    )
+
+
+def prepared_relation_check(
+    base: PreparedPolyline,
+    s_base: float,
+    other: PreparedPolyline,
+    side_sign: float,
+    same_dir_rad: float,
+    min_sep: float,
+    max_sep: float,
+) -> tuple[bool, float]:
+    """Whether ``other`` is a same-direction adjacent lane at ``s_base``."""
+    if (
+        not base.finite
+        or not other.finite
+        or base.points.shape[0] < 2
+        or other.points.shape[0] < 2
+        or not other.locate_valid
+    ):
+        return False, 0.0
+    _ensure_sample_tables(base)
+    _ensure_sample_tables(other)
+    if base.sample_seg.shape[0] < 1 or other.sample_seg.shape[0] < 1:
+        return False, 0.0
+    ok, separation = kernels.beside_relation_check(
+        base.sample_pts,
+        base.sample_seg,
+        base.sample_len,
+        base.sample_cum,
+        float(s_base),
+        other.points,
+        other.seg,
+        other.seg_len,
+        other.cum,
+        other.next_good,
+        other.first_idx,
+        other.last_idx,
+        other.total,
+        other.sample_pts,
+        other.sample_seg,
+        other.sample_len,
+        other.sample_cum,
+        float(side_sign),
+        float(same_dir_rad),
+        float(min_sep),
+        float(max_sep),
+    )
+    return bool(ok), float(separation)
+
+
+def prepared_relation_check_many(
+    base: PreparedPolyline,
+    s_values: Any,
+    other: PreparedPolyline,
+    side_sign: float,
+    same_dir_rad: float,
+    min_sep: float,
+    max_sep: float,
+) -> np.ndarray:
+    """Batch same-direction beside checks at several ``s_values`` on ``base``."""
+    ss = np.ascontiguousarray(np.asarray(s_values, dtype=np.float64).reshape(-1))
+    out = np.zeros(ss.shape[0], dtype=np.bool_)
+    if ss.shape[0] == 0:
+        return out
+    if (
+        not base.finite
+        or not other.finite
+        or base.points.shape[0] < 2
+        or other.points.shape[0] < 2
+        or not other.locate_valid
+    ):
+        return out
+    _ensure_sample_tables(base)
+    _ensure_sample_tables(other)
+    if base.sample_seg.shape[0] < 1 or other.sample_seg.shape[0] < 1:
+        return out
+    flags = np.zeros(ss.shape[0], dtype=np.int64)
+    kernels.beside_relation_check_many(
+        base.sample_pts,
+        base.sample_seg,
+        base.sample_len,
+        base.sample_cum,
+        ss,
+        other.points,
+        other.seg,
+        other.seg_len,
+        other.cum,
+        other.next_good,
+        other.first_idx,
+        other.last_idx,
+        other.total,
+        other.sample_pts,
+        other.sample_seg,
+        other.sample_len,
+        other.sample_cum,
+        float(side_sign),
+        float(same_dir_rad),
+        float(min_sep),
+        float(max_sep),
+        flags,
+    )
+    return flags != 0
+
+
+def prepared_headings(prep: PreparedPolyline, s_values: Any) -> np.ndarray:
+    """Tangent headings at arclengths, NaN where non-finite or invalid."""
+    ss = np.ascontiguousarray(np.asarray(s_values, dtype=np.float64).reshape(-1))
+    out = np.full(ss.shape[0], np.nan, dtype=np.float64)
+    if prep.points.shape[0] < 2 or not prep.finite or not prep.locate_valid:
+        return out
+    kernels.polyline_headings_prepared(
+        prep.seg, prep.seg_len, prep.cum, prep.next_good, prep.total, ss, out
+    )
+    return out
+
+
 @dataclass(frozen=True)
 class PolygonRings:
     """Flattened polygon rings for compiled clipping (outer +1, holes -1)."""

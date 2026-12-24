@@ -56,6 +56,46 @@ def warmup_kernels() -> float:
     geometry.polyline_arclengths(pts, q)
     geometry.polyline_distances(q, pts)
     geometry.polyline_sample_positions(pts, np.array([0.2, 1.5], dtype=np.float64))
+    if hasattr(geometry, "prepare_polyline"):
+        prep = geometry.prepare_polyline(pts)
+        geometry.prepared_locate_sd(prep, q)
+        geometry.prepared_locate_xy(prep, 0.5, 0.5)
+        geometry.prepared_locate_values(prep, q[0])
+        geometry.prepared_locate_full_many(prep, q)
+        geometry.prepared_sample_values(prep, 0.5)
+        geometry.prepared_sample_position_xy(prep, 0.5)
+        geometry.prepared_sample_positions(prep, np.array([0.2, 1.5], dtype=np.float64))
+        geometry.prepared_tangent_values(prep, 0.5)
+        geometry.prepared_distance(prep, q[0])
+        geometry.prepared_distances(prep, q)
+        geometry.prepared_headings(prep, np.array([0.2, 1.5], dtype=np.float64))
+        geometry.prepared_relative_heading(
+            prep,
+            np.array([[0.5, 0.5], [1.5, 0.2]], dtype=np.float64),
+            np.array([0.0, 0.1], dtype=np.float64),
+            np.array([True, True], dtype=np.bool_),
+            8.0,
+            3,
+        )
+        geometry.prepared_relation_check(prep, 0.5, prep, 1.0, 0.7, 0.5, 8.0)
+        geometry.prepared_relation_check_many(
+            prep, np.array([0.5], dtype=np.float64), prep, 1.0, 0.7, 0.5, 8.0
+        )
+        geometry.prepared_beside_candidate(
+            prep, 0.5, 0.5, 1.0, 0.0, 1.0, 0.7, 0.5, 8.0
+        )
+        geometry.prepared_extended_locate(prep, q[0])
+        geometry.extract_heading_swings(
+            np.array([0.0, 0.1, 0.0], dtype=np.float64), 0.012, 0.015, 0
+        )
+        geometry.heading_turn_delta(
+            np.array([True, True, True], dtype=np.bool_),
+            np.array([0.0, 0.1, 0.2], dtype=np.float64),
+            0,
+            2,
+            1.0,
+            3,
+        )
     if hasattr(geometry, "polyline_dedupe"):
         geometry.polyline_dedupe(np.vstack([pts, pts[:1], pts[1:]]))
     if hasattr(geometry, "project_polyline_many"):

@@ -27,7 +27,7 @@ import numpy as np
 from womomine import geometry
 from womomine.context import ScenarioContext
 from womomine.geometry import agent_size, wrap_angle
-from womomine.lane_paths import LanePath, lane_path
+from womomine.lane_paths import LanePath, _lane_data, lane_path
 from womomine.types import AgentType
 
 N_STEPS = 91
@@ -70,26 +70,23 @@ def _single_path(
     lid = int(lane_id)
     if lid in cache:
         return cache[lid]
-    path = lane_path(ctx, lid, back_m=0.0, ahead_m=0.0)
-    cache[lid] = path if path.lane_ids else None
-    return cache[lid]
+    path = _lane_data(ctx).single_path(lid)
+    cache[lid] = path
+    return path
 
 
 def _path_length(path: LanePath) -> float:
-    pts = np.asarray(path.points, dtype=np.float64).reshape(-1, 2)
-    if pts.shape[0] < 2:
+    prep = path._prepared()
+    if prep.points.shape[0] < 2:
         return 0.0
-    return geometry.polyline_length(pts)
+    return prep.total
 
 
 def _tangent_heading(path: LanePath, s: float) -> float | None:
-    pts = np.asarray(path.points, dtype=np.float64).reshape(-1, 2)
-    if pts.shape[0] < 2:
+    prep = path._prepared()
+    if prep.points.shape[0] < 2:
         return None
-    tan = geometry.polyline_tangent(pts, float(s))
-    if tan is None or not np.isfinite(tan).all():
-        return None
-    return float(np.arctan2(tan[1], tan[0]))
+    return geometry.prepared_heading(prep, float(s))
 
 
 def _build_back_offsets(
@@ -151,50 +148,20 @@ def _body_half_extent(
     return 0.5 * (length * abs(np.cos(delta)) + width * abs(np.sin(delta)))
 
 
-def _extended_locate(path: LanePath, xy: np.ndarray) -> tuple[float, float] | None:
-    s, d = path.locate(xy)
-    if np.isfinite(s) and np.isfinite(d):
-        return float(s), float(d)
-    pts = np.asarray(path.points, dtype=np.float64).reshape(-1, 2)
-    if len(pts) < 2 or not np.isfinite(xy).all():
+def _extended_locate_heading(
+    path: LanePath, xy: np.ndarray
+) -> tuple[float, float, float] | None:
+    prep = path._prepared()
+    if prep.points.shape[0] < 2:
         return None
-    s_arr, _dist = geometry.polyline_arclengths(pts, xy.reshape(1, 2))
-    if not np.isfinite(s_arr[0]):
-        return None
-    total = geometry.polyline_length(pts)
-    si = float(np.clip(s_arr[0], 0.0, total))
-    tan = geometry.polyline_tangent(pts, si)
-    if tan is None:
-        return None
-    delta = xy - geometry.polyline_sample_positions(pts, [si])[0]
-    along = float(np.dot(delta, tan))
-    lateral = float(tan[0] * delta[1] - tan[1] * delta[0])
-    if si <= 1e-9 and along < 0.0:
-        return along, lateral
-    if si >= total - 1e-9 and along > 0.0:
-        return total + along, lateral
-    return si, lateral
+    return geometry.prepared_extended_locate(prep, xy)
 
 
 def _position_on_forward(xy: np.ndarray, path: LanePath) -> tuple[float, float] | None:
-    loc = _extended_locate(path, xy)
+    loc = _extended_locate_heading(path, xy)
     if loc is None:
         return None
-    s, _d = loc
-    heading = _tangent_heading(path, float(np.clip(s, 0.0, _path_length(path))))
-    if heading is None:
-        return None
-    return float(s), heading
-
-
-def _position_on_lane(xy: np.ndarray, path: LanePath) -> tuple[float, float] | None:
-    loc = _extended_locate(path, xy)
-    if loc is None:
-        return None
-    s, _d = loc
-    heading = _tangent_heading(path, float(np.clip(s, 0.0, _path_length(path))))
-    if heading is None:
-        return None
+    s, _d, heading = loc
     return float(s), heading
 
 
@@ -228,10 +195,10 @@ def _vehicle_position_on_chain(
             coord, lane_heading = pos
             return float(coord), lane_heading
         if lid in back_offsets:
-            single = _single_path(ctx, lid, cache)
+            single = cache.get(lid)
             if single is None:
                 return None
-            pos = _position_on_lane(xy, single)
+            pos = _position_on_forward(xy, single)
             if pos is None:
                 return None
             s_lane, lane_heading = pos
@@ -249,22 +216,29 @@ def _vehicle_position_on_chain(
         lid_b for lid_b in back_offsets if lid_b not in forward_index
     ]
     best: tuple[float, float, float] | None = None  # (distance, coord, lane_heading)
+    bx, by = float(xy[0]), float(xy[1])
+    pad = corridor + 0.3 + 1e-6
     for clid in chain_lanes:
-        single = _single_path(ctx, int(clid), cache)
+        single = cache.get(clid)
         if single is None:
             continue
-        loc_ext = _extended_locate(single, xy)
+        sprep = single._prepared()
+        if (
+            bx < sprep.minx - pad
+            or bx > sprep.maxx + pad
+            or by < sprep.miny - pad
+            or by > sprep.maxy + pad
+        ):
+            continue
+        loc_ext = geometry.prepared_extended_locate(sprep, xy)
         if loc_ext is None:
             continue
-        s_val, d_val = loc_ext
-        total_len = _path_length(single)
+        s_val, d_val, lane_heading = loc_ext
+        total_len = sprep.total
         if s_val < -0.3 or s_val > total_len + 0.3:
             continue
         dist = abs(float(d_val))
         if dist > corridor:
-            continue
-        lane_heading = _tangent_heading(single, float(s_val))
-        if lane_heading is None:
             continue
         dh = abs(float(wrap_angle(heading - lane_heading)))
         if np.cos(dh) < cos_gate:
@@ -316,6 +290,23 @@ def neighbours_in_lane(
     n = len(scenario.agents.ids)
     if not (0 <= idx < n) or not (0 <= step < N_STEPS):
         return LaneNeighbours(None, None)
+    key = ("lane_order.neighbours_in_lane", idx, int(lane_id), step, config, route)
+    return ctx.memo(
+        key,
+        lambda: _neighbours_in_lane_impl(ctx, idx, int(lane_id), step, config, route),
+    )
+
+
+def _neighbours_in_lane_impl(
+    ctx: ScenarioContext,
+    idx: int,
+    lane_id: int,
+    step: int,
+    config: LaneOrderConfig,
+    route: np.ndarray | None,
+) -> LaneNeighbours:
+    scenario = ctx.scenario
+    n = len(scenario.agents.ids)
     interp = ctx.interp
     if not bool(interp.valid[idx, step]):
         return LaneNeighbours(None, None)
@@ -333,14 +324,10 @@ def neighbours_in_lane(
     if not forward.lane_ids:
         return LaneNeighbours(None, None)
     forward_total = _path_length(forward)
-    agent_loc = _extended_locate(forward, agent_xy)
-    if agent_loc is None:
+    agent_pos = _position_on_forward(agent_xy, forward)
+    if agent_pos is None:
         return LaneNeighbours(None, None)
-    s_agent, _d_agent = agent_loc
-    agent_coord = float(s_agent)
-    agent_lane_heading = _tangent_heading(forward, agent_coord)
-    if agent_lane_heading is None:
-        return LaneNeighbours(None, None)
+    agent_coord, agent_lane_heading = agent_pos
     agent_length, agent_width = agent_size(scenario.agents, idx)
     agent_heading = _motion_heading(interp, idx, step)
     agent_half = _body_half_extent(agent_length, agent_width, agent_heading, agent_lane_heading)
@@ -353,7 +340,15 @@ def neighbours_in_lane(
         int(lid): (i, float(s0))
         for i, (lid, s0) in enumerate(zip(forward.lane_ids, forward.lane_start_s, strict=True))
     }
-    back_offsets = _build_back_offsets(ctx, int(lane_id), cache, config)
+    back_offsets = ctx.memo(
+        ("lane_order.back_offsets", int(lane_id), config),
+        lambda: _build_back_offsets(ctx, int(lane_id), {}, config),
+    )
+    chain_lanes = list(forward_index) + [
+        lid_b for lid_b in back_offsets if lid_b not in forward_index
+    ]
+    for clid in chain_lanes:
+        _single_path(ctx, int(clid), cache)
     _ = forward_total
 
     ahead: tuple[float, int, float, float] | None = None
