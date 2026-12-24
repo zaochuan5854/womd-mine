@@ -13,7 +13,7 @@
 | 1 | `geometry`、`kinematics`、証拠の層のうち通過の幾何（`evidence/passage.py`） | 完了。669 → 325 ms/シーン（00020の80シーン、A1・A3・B2の合計） |
 | 2 | `lanes`、`conflict`、`maneuvers/turns`、`maneuvers/merges`、`regions`、`geometry.swept_path`、検出器をまたぐ計算の使い回し | 完了。259 → 172 ms/シーン（00047の60シーン、A1・A3・B2の合計） |
 | 3 | `lane_paths`、`lane_order`、`maneuvers/lane_changes` | 完了（レビュー待ち）。48シーン（開発用6シャード各8シーン）の平均: `find_lane_changes`（主体+周囲）1751 → 156 ms/シーン、`lane_order` 1354 → 24 ms、`path_beside` 256 → 16 ms、`lane_path` 13.2 → 6.5 ms、`heading_swings` 11.9 → 2.6 ms。残りは `find_lane_changes` の候補経路ごとの計算 |
-| 4a | 相手を選ぶ計算: `regions`、`geometry.swept_path`、`detectors/a1`・`a3`・`b2`、`lanes`、`maneuvers/turns`、`ScenarioContext.memo` | 着手 |
+| 4a | 相手を選ぶ計算: `regions`、`geometry.swept_path`、`detectors/a1`・`a3`・`b2`、`lanes`、`maneuvers/turns`、`ScenarioContext.memo` | 完了。00047の100シーン、1プロセス、A1・A3・B2。相手を選ぶまで（`assess_opponent` の証拠判定を除く）の1シーンあたり: 平均 99.0 → 32.2 ms、中央値 62.8 → 22.0 ms、90% 216.6 → 73.6 ms、最大 1040.5 → 166.9 ms。検出器全体（証拠層を含む）の平均 169.4 → 117.0 ms、中央値 89.0 → 32.4 ms、90% 413.4 → 291.7 ms、最大 1222.3 → 2097.3 ms（証拠層は4bの担当）。前後で6シャード2,876シーンのイベント1,088件・near-miss 2,838件が一致 |
 | 4b | 動きと証拠: `evidence`、`speed_phases`、`free_motion`、`crosswalk_signals`、`encounter`、`lane_paths`、`maneuvers/lane_changes`、`lane_order`、`detectors/b1` | 着手 |
 
 ### 段階4の出発点（00047の100シーン、1プロセス）

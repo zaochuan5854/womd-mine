@@ -250,8 +250,8 @@ def test_two_pedestrians_waiting_together_are_both_evidence():
     b.add_agent(np.array([[10.0, -24.0], [10.0, 20.0]]), synth.constant_speed(3.0), 0.0)
     scn = b.build()
     ctx = _ctx(scn)
-    a_near = evidence.assess_opponent(ctx, 0, 1, REGION, context_opponents=[2])
-    a_far = evidence.assess_opponent(ctx, 0, 2, REGION, context_opponents=[1])
+    a_near = evidence.assess_opponent(ctx, 0, 1, REGION)
+    a_far = evidence.assess_opponent(ctx, 0, 2, REGION)
     assert Evidence.SUBJECT_STOPPED in a_near.evidence
     assert Evidence.SUBJECT_STOPPED in a_far.evidence
 

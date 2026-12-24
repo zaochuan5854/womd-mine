@@ -53,9 +53,6 @@ class Encounter:
     route: np.ndarray
     candidates: tuple[OpponentCandidate, ...]
     intent_source: IntentSource
-    # Agents that are no opponents of this event type but may be the real reason
-    # for the subject's motion, e.g. a pedestrian (A3) while assessing an A1.
-    bystanders: tuple[OpponentCandidate, ...] = ()
     evidence_config: EvidenceConfig = DEFAULT_CONFIG
 
 
@@ -70,19 +67,10 @@ class AssessedEncounter:
         return bool(self.summary.opponents)
 
 
-def _context_for(encounter: Encounter, candidate_index: int) -> tuple[OpponentCandidate, ...]:
-    """The other candidates and every bystander, passed to the evidence layer."""
-    others = tuple(cand for idx, cand in enumerate(encounter.candidates) if idx != candidate_index)
-    return others + tuple(encounter.bystanders)
-
-
 def assess(ctx: ScenarioContext, encounter: Encounter) -> AssessedEncounter:
-    """Assess every candidate against the others and the bystanders, and summarise.
-
-    Bystanders only explain motion away; they never become opponents.
-    """
+    """Assess every candidate and summarise."""
     assessments: list[OpponentAssessment] = []
-    for idx, cand in enumerate(encounter.candidates):
+    for cand in encounter.candidates:
         assessments.append(
             assess_opponent(
                 ctx,
@@ -91,7 +79,6 @@ def assess(ctx: ScenarioContext, encounter: Encounter) -> AssessedEncounter:
                 cand.region,
                 subject_route=encounter.route,
                 opponent_route=cand.route,
-                context_opponents=_context_for(encounter, idx),
                 config=encounter.evidence_config,
             )
         )
@@ -305,8 +292,8 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
     agents = scenario.agents
     subject_id = int(agents.ids[int(encounter.subject)])
     misses: list[NearMiss] = []
-    for idx, (candidate, assessment) in enumerate(
-        zip(encounter.candidates, assessed.assessments, strict=True)
+    for candidate, assessment in zip(
+        encounter.candidates, assessed.assessments, strict=True
     ):
         if assessment.has_evidence:
             continue
@@ -318,7 +305,6 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
             reason in _CAUSE_REJECTIONS for reason in assessment.rejected.values()
         ):
             continue
-        context = _context_for(encounter, idx)
         cfg = encounter.evidence_config
         hits: list[tuple[float, str, float]] = []
         for condition, relaxation in _NEAR_MISS_RELAXATIONS.items():
@@ -332,7 +318,6 @@ def evidence_near_misses(ctx: ScenarioContext, assessed: AssessedEncounter) -> l
                 candidate.region,
                 subject_route=encounter.route,
                 opponent_route=candidate.route,
-                context_opponents=context,
                 config=relaxed_cfg,
             )
             if not relaxed.has_evidence:

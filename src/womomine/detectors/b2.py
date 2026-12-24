@@ -12,10 +12,7 @@ evidence that motion changed are answered by the shared layers:
    (``lane_order.neighbours_in_lane`` on the downstream lane).
 3. ``regions.joining_region`` gives the common area of the two paths.  When it
    is ``None`` the pair is not a merge conflict.
-4. Other vehicles that could be the real reason for the subject's action (the
-   vehicle ahead on the subject's approach, a vehicle ahead on the merged
-   road) are handed to the evidence layer as bystanders.
-5. ``encounter.assess`` applies the common conflict and evidence rules with
+4. ``encounter.assess`` applies the common conflict and evidence rules with
    ``short_pet_s=2.0``; only opponents with evidence become an ``Event``.
 """
 
@@ -121,86 +118,6 @@ def _order_step(ctx: ScenarioContext, subject_merge: Merge, opponent_merge: Merg
     return int(steps[-1])
 
 
-def _route_for(
-    ctx: ScenarioContext, agent: int, site: MergeSite, merges_by_agent
-) -> np.ndarray | None:
-    for merge in merges_by_agent(agent):
-        if _site_key(merge.site) == _site_key(site):
-            return merge.route
-    for route in regions.agent_routes(ctx, agent):
-        points = np.asarray(route.points, dtype=np.float64).reshape(-1, 2)
-        if points.shape[0] >= 2 and np.isfinite(points).all():
-            return points
-    interp = ctx.interp
-    valid = np.asarray(interp.valid[agent], dtype=bool) & np.isfinite(interp.xy[agent]).all(axis=-1)
-    points = np.asarray(interp.xy[agent, valid], dtype=np.float64)
-    if points.shape[0] >= 2:
-        return points
-    return None
-
-
-def _bystanders(
-    ctx: ScenarioContext,
-    subject: int,
-    subject_merge: Merge,
-    candidate_agents: set[int],
-    merges_by_agent,
-) -> tuple[OpponentCandidate, ...]:
-    """Vehicles ahead that may explain the subject's motion other than an opponent."""
-    interp = ctx.interp
-    site = subject_merge.site
-    valid_steps = np.flatnonzero(
-        np.asarray(interp.valid[subject], dtype=bool) & np.isfinite(interp.xy[subject]).all(axis=-1)
-    )
-    if valid_steps.size == 0:
-        return ()
-    if subject_merge.t_merge is not None:
-        before = valid_steps[valid_steps < int(subject_merge.t_merge)]
-        t_pre = int(before[-1]) if before.size else None
-        t_post = int(subject_merge.t_merge)
-    else:
-        t_pre = int(valid_steps[-1])
-        t_post = int(valid_steps[-1])
-    queries: list[tuple[int, int]] = []
-    if t_pre is not None:
-        queries.append((int(subject_merge.approach_lane), t_pre))
-    queries.append((int(site.downstream_lane), t_post))
-
-    agents: list[int] = []
-    for lane_id, step in queries:
-        neighbours = lane_order.neighbours_in_lane(
-            ctx,
-            subject,
-            lane_id,
-            step,
-            route=subject_merge.route,
-        )
-        ahead = neighbours.ahead
-        if ahead is None:
-            continue
-        agent = int(ahead.agent)
-        if agent == subject or agent in candidate_agents or agent in agents:
-            continue
-        agents.append(agent)
-
-    out: list[OpponentCandidate] = []
-    for agent in agents:
-        route = _route_for(ctx, agent, site, merges_by_agent)
-        if route is None:
-            continue
-        region = regions.crossing_region(
-            ctx,
-            subject,
-            subject_merge.route,
-            agent,
-            route,
-        )
-        if region is None:
-            continue
-        out.append(OpponentCandidate(agent=agent, region=region, route=route))
-    return tuple(out)
-
-
 def _positions_before_merge(
     ctx: ScenarioContext, agent: int, merge: Merge
 ) -> np.ndarray:
@@ -264,11 +181,9 @@ def _build_encounter(
     subject: int,
     subject_merge: Merge,
     site_merges: list[Merge],
-    merges_by_agent,
 ) -> Encounter | None:
     site_key = _site_key(subject_merge.site)
     candidates: list[OpponentCandidate] = []
-    candidate_agents: set[int] = set()
     for opponent_merge in site_merges:
         opponent = int(opponent_merge.agent)
         if opponent == subject:
@@ -313,22 +228,13 @@ def _build_encounter(
                 route=opponent_merge.route,
             )
         )
-        candidate_agents.add(opponent)
     if not candidates:
         return None
-    bystanders = _bystanders(
-        ctx,
-        subject,
-        subject_merge,
-        candidate_agents,
-        merges_by_agent,
-    )
     return Encounter(
         type=EventType.B2,
         subject=subject,
         route=subject_merge.route,
         candidates=tuple(candidates),
-        bystanders=bystanders,
         intent_source=IntentSource.OBSERVED,
         evidence_config=config.evidence,
     )
@@ -394,7 +300,6 @@ def _analyze(ctx: ScenarioContext, config: B2Config) -> _Analysis:
                 subject,
                 subject_merge,
                 site_merges.get(_site_key(subject_merge.site), []),
-                merges_for,
             )
             if encounter is None:
                 continue

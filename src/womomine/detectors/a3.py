@@ -70,9 +70,6 @@ class A3Config:
     # Group roadway candidates whose crossing regions overlap or are this close.
     same_place_centroid_m: float = 3.0
     same_place_overlap_ratio: float = 0.3
-    # Bystanders: routes meeting at a shallow angle are same-road traffic
-    # (leaders/followers) rather than cross/opposing traffic.
-    bystander_min_angle_deg: float = 30.0
     # A roadway conflict region mostly inside a map crosswalk belongs to that
     # crosswalk's place, not to the off-crosswalk roadway place.
     roadway_crosswalk_overlap_ratio: float = 0.5
@@ -96,6 +93,12 @@ class _Observed:
     xy: np.ndarray
     unit_velocity: np.ndarray  # (T,2), zero where speed is unusable
     speed: np.ndarray  # (T,)
+    displacement: float = 0.0
+    max_speed: float = 0.0
+    minx: float = float("nan")
+    maxx: float = float("nan")
+    miny: float = float("nan")
+    maxy: float = float("nan")
 
 
 def _polygon(region: np.ndarray) -> Polygon:
@@ -104,6 +107,62 @@ def _polygon(region: np.ndarray) -> Polygon:
         poly = poly.buffer(0)
     largest = geometry.largest_polygon(poly)
     return largest if largest is not None else poly
+
+
+def _region_polygon(ctx: ScenarioContext, region: np.ndarray) -> Polygon:
+    return ctx.memo(
+        ("detectors.a3.region_polygon", region),
+        lambda: _polygon(region),
+    )
+
+
+def _region_rings(
+    ctx: ScenarioContext, region: np.ndarray
+) -> geometry.PolygonRings | None:
+    return ctx.memo(
+        ("detectors.a3.region_rings", region),
+        lambda: geometry.prepare_polygon(_region_polygon(ctx, region)),
+    )
+
+
+def _crosswalk_rings(
+    ctx: ScenarioContext, cid: int
+) -> geometry.PolygonRings | None:
+    return ctx.memo(
+        ("detectors.a3.crosswalk_rings", int(cid)),
+        lambda: (
+            geometry.prepare_polygon(poly)
+            if (poly := _crosswalk_polygon(ctx, cid)) is not None
+            else None
+        ),
+    )
+
+
+def _crosswalk_polygon(ctx: ScenarioContext, cid: int) -> Polygon | None:
+    raw = ctx.scenario.map.crosswalks.get(int(cid))
+    if raw is None:
+        return None
+    coords = np.asarray(raw, dtype=np.float64).reshape(-1, 2)
+    if coords.shape[0] < 3 or not np.isfinite(coords).all():
+        return None
+    return ctx.memo(
+        ("detectors.a3.crosswalk_polygon", int(cid)),
+        lambda: _polygon(coords),
+    )
+
+
+def _map_crosswalk_polygons(ctx: ScenarioContext) -> tuple[Polygon, ...]:
+    def build() -> tuple[Polygon, ...]:
+        polys: list[Polygon] = []
+        crosswalks = getattr(getattr(ctx.scenario, "map", None), "crosswalks", {}) or {}
+        for raw in crosswalks.values():
+            coords = np.asarray(raw, dtype=np.float64).reshape(-1, 2)
+            if coords.shape[0] < 3 or not np.isfinite(coords).all():
+                continue
+            polys.append(_polygon(coords))
+        return tuple(polys)
+
+    return ctx.memo(("detectors.a3.map_crosswalk_polygons",), build)
 
 
 def _lines_could_overlap(
@@ -136,7 +195,7 @@ def _lines_could_overlap(
         return False
 
 
-def _observed(ctx: ScenarioContext, agent: int) -> _Observed | None:
+def _observe(ctx: ScenarioContext, agent: int) -> _Observed | None:
     interp = ctx.interp
     valid = np.asarray(interp.valid[agent], dtype=bool)
     xy_all = np.asarray(interp.xy[agent], dtype=np.float64)
@@ -152,15 +211,35 @@ def _observed(ctx: ScenarioContext, agent: int) -> _Observed | None:
     unit = np.zeros_like(xy)
     moving = finite_v & (speed > 1e-9)
     unit[moving] = vel[moving] / speed[moving, None]
-    return _Observed(steps, xy, unit, speed)
+    displacement = (
+        float(np.sum(np.linalg.norm(np.diff(xy, axis=0), axis=1)))
+        if steps.size >= 2
+        else 0.0
+    )
+    max_speed = float(np.max(speed)) if speed.size else 0.0
+    return _Observed(
+        steps,
+        xy,
+        unit,
+        speed,
+        displacement,
+        max_speed,
+        float(xy[:, 0].min()),
+        float(xy[:, 0].max()),
+        float(xy[:, 1].min()),
+        float(xy[:, 1].max()),
+    )
+
+
+def _observed(ctx: ScenarioContext, agent: int) -> _Observed | None:
+    idx = int(agent)
+    return ctx.memo(("detectors.a3.observed", idx), lambda: _observe(ctx, idx))
 
 
 def _is_moving(obs: _Observed, cfg: A3Config) -> bool:
     if obs.steps.size < 2:
         return False
-    displacement = float(np.sum(np.linalg.norm(np.diff(obs.xy, axis=0), axis=1)))
-    max_speed = float(np.max(obs.speed)) if obs.speed.size else 0.0
-    return displacement >= cfg.min_motion_m and max_speed >= cfg.moving_speed_mps
+    return obs.displacement >= cfg.min_motion_m and obs.max_speed >= cfg.moving_speed_mps
 
 
 def _motion_direction(obs: _Observed) -> np.ndarray | None:
@@ -214,30 +293,15 @@ def _crosses_direction(
     return abs(float(np.dot(direction, subject_tangent))) <= limit
 
 
-def _targets_region(
+def _targets_region_pointwise(
     obs: _Observed,
     region: Polygon,
     subject_tangent: np.ndarray | None,
     cfg: A3Config,
-    *,
-    approach_anchor: Polygon | None = None,
-    max_approach_distance_m: float | None = None,
+    approach_anchor: Polygon | None,
+    max_approach_distance_m: float | None,
 ) -> bool:
-    """Whether the opponent crosses the region or moves in to cross it."""
-    if not _is_moving(obs, cfg):
-        return False
-    # 1. The observed path itself enters/crosses the subject-traversed strip.
-    if obs.steps.size >= 2:
-        line = LineString(obs.xy)
-        if line.intersects(region):
-            distances = np.asarray(
-                shapely.distance(shapely.points(obs.xy), region), dtype=np.float64
-            )
-            k = int(np.argmin(distances))
-            direction = _direction_at(obs, k, cfg)
-            if _crosses_direction(direction, subject_tangent, cfg):
-                return True
-    # 2. Moving toward the strip in the crossing direction (about to cross).
+    """Fallback for a region whose rings could not be prepared."""
     for k in range(obs.steps.size):
         if obs.speed[k] < cfg.moving_speed_mps:
             continue
@@ -264,6 +328,113 @@ def _targets_region(
             continue
         return True
     return False
+
+
+def _targets_region(
+    obs: _Observed,
+    region: Polygon,
+    subject_tangent: np.ndarray | None,
+    cfg: A3Config,
+    *,
+    approach_anchor: Polygon | None = None,
+    max_approach_distance_m: float | None = None,
+    region_rings: geometry.PolygonRings | None = None,
+    anchor_rings: geometry.PolygonRings | None = None,
+) -> bool:
+    """Whether the opponent crosses the region or moves in to cross it."""
+    if not _is_moving(obs, cfg):
+        return False
+    rings = region_rings if region_rings is not None else geometry.prepare_polygon(region)
+    bounds = region.bounds
+    line_can_hit = not (
+        obs.maxx < bounds[0]
+        or obs.minx > bounds[2]
+        or obs.maxy < bounds[1]
+        or obs.miny > bounds[3]
+    )
+    if approach_anchor is not None:
+        anchor_bounds = approach_anchor.bounds
+        pad = cfg.crosswalk_edge_buffer_m
+        approach_can_hit = not (
+            obs.maxx < anchor_bounds[0] - pad
+            or obs.minx > anchor_bounds[2] + pad
+            or obs.maxy < anchor_bounds[1] - pad
+            or obs.miny > anchor_bounds[3] + pad
+        )
+    elif max_approach_distance_m is not None:
+        pad = max_approach_distance_m
+        approach_can_hit = not (
+            obs.maxx < bounds[0] - pad
+            or obs.minx > bounds[2] + pad
+            or obs.maxy < bounds[1] - pad
+            or obs.miny > bounds[3] + pad
+        )
+    else:
+        approach_can_hit = True
+    if not line_can_hit and not approach_can_hit:
+        return False
+    # 1. The observed path itself enters/crosses the subject-traversed strip.
+    if line_can_hit and obs.steps.size >= 2:
+        if rings is not None:
+            line_hit = geometry.polyline_intersects_polygon(obs.xy, rings)
+        else:
+            line_hit = LineString(obs.xy).intersects(region)
+        if line_hit:
+            if rings is not None:
+                distances = geometry.points_polygon_distances(rings, obs.xy)
+            else:
+                distances = np.asarray(
+                    shapely.distance(shapely.points(obs.xy), region), dtype=np.float64
+                )
+            k = int(np.argmin(distances))
+            direction = _direction_at(obs, k, cfg)
+            if _crosses_direction(direction, subject_tangent, cfg):
+                return True
+    if rings is None:
+        return _targets_region_pointwise(
+            obs, region, subject_tangent, cfg, approach_anchor, max_approach_distance_m
+        )
+    if not approach_can_hit:
+        return False
+    # 2. Moving toward the strip in the crossing direction (about to cross).
+    moving = np.flatnonzero(obs.speed >= cfg.moving_speed_mps)
+    if moving.size == 0:
+        return False
+    pts = obs.xy[moving]
+    dist, nearest = geometry.points_polygon_nearest(rings, pts)
+    keep = dist > 1e-9
+    if max_approach_distance_m is not None:
+        keep &= dist <= max_approach_distance_m
+    if approach_anchor is not None:
+        if anchor_rings is None:
+            anchor_rings = geometry.prepare_polygon(approach_anchor)
+        if anchor_rings is not None:
+            anchor_dist = geometry.points_polygon_distances(anchor_rings, pts)
+        else:
+            anchor_dist = np.asarray(
+                shapely.distance(shapely.points(pts), approach_anchor), dtype=np.float64
+            )
+        keep &= anchor_dist <= cfg.crosswalk_edge_buffer_m
+    if not np.any(keep):
+        return False
+    idx = np.flatnonzero(keep)
+    vector = nearest[idx] - pts[idx]
+    norms = np.hypot(vector[:, 0], vector[:, 1])
+    ok = norms > 1e-9
+    if not np.any(ok):
+        return False
+    idx = idx[ok]
+    vector = vector[ok]
+    norms = norms[ok]
+    direction = vector / norms[:, None]
+    unit_vel = obs.unit_velocity[moving[idx]]
+    toward_dot = np.sum(unit_vel * direction, axis=1)
+    if subject_tangent is None:
+        crosses = np.ones(toward_dot.shape, dtype=bool)
+    else:
+        limit = float(np.cos(np.deg2rad(cfg.min_crossing_angle_deg)))
+        crosses = np.abs(unit_vel @ subject_tangent) <= limit
+    return bool(np.any((toward_dot >= cfg.approach_cos) & crosses))
 
 
 def _route_near_region(
@@ -347,11 +518,10 @@ def _cyclist_motion_context(
     lateral: float | None = None
     if turn.approach_lane is not None and int(turn.approach_lane) in ctx.scenario.map.lanes:
         try:
-            offsets = [
-                ctx.lane_graph.project(int(turn.approach_lane), point)[1] for point in obs.xy
-            ]
-            finite = [v for v in offsets if np.isfinite(v)]
-            if finite:
+            geom = ctx.lane_graph._get_geom(int(turn.approach_lane))
+            _s, offsets, _dist, _heading = ctx.lane_graph._project_subset_to_lane(geom, obs.xy)
+            finite = offsets[np.isfinite(offsets)]
+            if finite.size:
                 lateral = float(np.median(finite))
         except (KeyError, ValueError):
             lateral = None
@@ -394,9 +564,12 @@ def _crosswalk_places(
         region = regions.crosswalk_region(ctx, cid, subject, turn.route)
         if region is None:
             continue
-        poly = _polygon(region)
+        poly = _region_polygon(ctx, region)
+        rings = _region_rings(ctx, region)
         tangent = _subject_tangent(np.asarray(turn.route, dtype=np.float64), poly)
         location = _crosswalk_location(ctx, turn, poly)
+        crosswalk_poly = _crosswalk_polygon(ctx, cid)
+        anchor_rings = _crosswalk_rings(ctx, cid)
         candidates: list[OpponentCandidate] = []
         for opponent in range(len(agents.ids)):
             if opponent == subject:
@@ -411,13 +584,15 @@ def _crosswalk_places(
             obs = _observed(ctx, opponent)
             if obs is None:
                 continue
-            raw_cw = scenario.map.crosswalks.get(cid)
-            crosswalk_poly: Polygon | None = None
-            if raw_cw is not None:
-                coords = np.asarray(raw_cw, dtype=np.float64).reshape(-1, 2)
-                if coords.shape[0] >= 3 and np.isfinite(coords).all():
-                    crosswalk_poly = _polygon(coords)
-            if not _targets_region(obs, poly, tangent, cfg, approach_anchor=crosswalk_poly):
+            if not _targets_region(
+                obs,
+                poly,
+                tangent,
+                cfg,
+                approach_anchor=crosswalk_poly,
+                region_rings=rings,
+                anchor_rings=anchor_rings,
+            ):
                 continue
             route = _route_near_region(ctx, opponent, poly)
             candidates.append(
@@ -446,13 +621,10 @@ def _same_place(a: Polygon, b: Polygon, cfg: A3Config) -> bool:
         return False
 
 
-def _mostly_in_crosswalk(scenario: object, poly: Polygon, cfg: A3Config) -> bool:
-    crosswalks = getattr(getattr(scenario, "map", None), "crosswalks", {}) or {}
-    for raw in crosswalks.values():
-        coords = np.asarray(raw, dtype=np.float64).reshape(-1, 2)
-        if coords.shape[0] < 3 or not np.isfinite(coords).all():
-            continue
-        cw = _polygon(coords)
+def _mostly_in_crosswalk(
+    crosswalks: tuple[Polygon, ...], poly: Polygon, cfg: A3Config
+) -> bool:
+    for cw in crosswalks:
         try:
             if poly.intersects(cw):
                 overlap = float(poly.intersection(cw).area) / max(poly.area, 1e-9)
@@ -461,6 +633,44 @@ def _mostly_in_crosswalk(scenario: object, poly: Polygon, cfg: A3Config) -> bool
         except (TypeError, ValueError):
             continue
     return False
+
+
+def _could_target_region(
+    obs: _Observed,
+    region: Polygon,
+    rings: geometry.PolygonRings | None,
+    cfg: A3Config,
+    max_approach_distance_m: float,
+) -> bool:
+    """Necessary condition for :func:`_targets_region` against a larger region."""
+    bounds = region.bounds
+    pad = max_approach_distance_m
+    if (
+        obs.maxx < bounds[0] - pad
+        or obs.minx > bounds[2] + pad
+        or obs.maxy < bounds[1] - pad
+        or obs.miny > bounds[3] + pad
+    ):
+        return False
+    box_hits = not (
+        obs.maxx < bounds[0]
+        or obs.minx > bounds[2]
+        or obs.maxy < bounds[1]
+        or obs.miny > bounds[3]
+    )
+    if box_hits and obs.steps.size >= 2:
+        if rings is not None:
+            if geometry.polyline_intersects_polygon(obs.xy, rings):
+                return True
+        elif LineString(obs.xy).intersects(region):
+            return True
+    moving = np.flatnonzero(obs.speed >= cfg.moving_speed_mps)
+    if moving.size == 0:
+        return False
+    if rings is None:
+        return True
+    distances = geometry.points_polygon_distances(rings, obs.xy[moving])
+    return bool(np.any(distances <= max_approach_distance_m))
 
 
 def _region_before_stop_line(
@@ -500,6 +710,10 @@ def _roadway_places(
     places: list[_Place] = []
     route_s = np.asarray(turn.route, dtype=np.float64)
     del excluded
+    map_crosswalks = _map_crosswalk_polygons(ctx)
+    subject_sweep: Polygon | None = None
+    subject_sweep_rings: geometry.PolygonRings | None = None
+    subject_sweep_ready = False
     for opponent in range(len(agents.ids)):
         if opponent == subject:
             continue
@@ -512,6 +726,20 @@ def _roadway_places(
             continue
         if not right_hook and not _is_moving(obs, cfg):
             continue
+        if not right_hook:
+            if not subject_sweep_ready:
+                subject_sweep = regions.route_sweep(ctx, subject, route_s)
+                if subject_sweep is not None:
+                    subject_sweep_rings = geometry.prepare_polygon(subject_sweep)
+                subject_sweep_ready = True
+            if subject_sweep is None or not _could_target_region(
+                obs,
+                subject_sweep,
+                subject_sweep_rings,
+                cfg,
+                cfg.roadway_approach_max_m,
+            ):
+                continue
         routes = regions.agent_routes(ctx, opponent)
         if not routes:
             continue
@@ -525,14 +753,15 @@ def _roadway_places(
             region = regions.crossing_region(ctx, subject, route_s, opponent, points)
             if region is None:
                 continue
-            poly = _polygon(region)
+            poly = _region_polygon(ctx, region)
+            rings = _region_rings(ctx, region)
             # A conflict region entirely before the stop line is not between
             # the stop line and the turn; this also applies to right-hook
             # cyclists in the roadway.
             if _region_before_stop_line(turn, route_s, poly):
                 continue
             if not right_hook:
-                if _mostly_in_crosswalk(scenario, poly, cfg):
+                if _mostly_in_crosswalk(map_crosswalks, poly, cfg):
                     continue
                 tangent = _subject_tangent(route_s, poly)
                 if not _targets_region(
@@ -541,6 +770,7 @@ def _roadway_places(
                     tangent,
                     cfg,
                     max_approach_distance_m=cfg.roadway_approach_max_m,
+                    region_rings=rings,
                 ):
                     continue
             chosen = (points, poly)
@@ -571,72 +801,17 @@ def _has_candidates(places: list[_Place]) -> bool:
     return any(place.candidates for place in places)
 
 
-def _bystanders(
-    ctx: ScenarioContext,
-    subject: int,
-    turn: Turn,
-    excluded: set[int],
-    cfg: A3Config,
-) -> tuple[OpponentCandidate, ...]:
-    scenario = ctx.scenario
-    agents = scenario.agents
-    route_s = np.asarray(turn.route, dtype=np.float64)
-    angle_limit = float(np.cos(np.deg2rad(cfg.bystander_min_angle_deg)))
-    found: list[tuple[float, OpponentCandidate]] = []
-    for other in range(len(agents.ids)):
-        if other == subject or other in excluded:
-            continue
-        routes = regions.agent_routes(ctx, other)
-        if not routes:
-            continue
-        best: tuple[float, np.ndarray, np.ndarray] | None = None
-        for route in routes:
-            points = np.asarray(route.points, dtype=np.float64).reshape(-1, 2)
-            if points.shape[0] < 2:
-                continue
-            if not _lines_could_overlap(ctx, subject, route_s, other, points):
-                continue
-            region = regions.crossing_region(ctx, subject, route_s, other, points)
-            if region is None:
-                continue
-            poly = _polygon(region)
-            centroid = poly.centroid
-            s_subject, _d = geometry.polyline_project(
-                route_s, np.array([centroid.x, centroid.y], dtype=np.float64)
-            )
-            tangent_subject = geometry.polyline_tangent(route_s, s_subject)
-            s_other, _do = geometry.polyline_project(
-                points, np.array([centroid.x, centroid.y], dtype=np.float64)
-            )
-            tangent_other = geometry.polyline_tangent(points, s_other)
-            if (
-                tangent_subject is not None
-                and tangent_other is not None
-                and abs(float(np.dot(tangent_subject, tangent_other))) > angle_limit
-            ):
-                # Same-road traffic runs nearly parallel; ignore leaders/followers.
-                continue
-            if best is None or s_subject < best[0]:
-                best = (s_subject, region, points)
-        if best is None:
-            continue
-        _s, region, points = best
-        found.append(
-            (
-                float(best[0]),
-                OpponentCandidate(agent=other, region=region, route=points, location=None),
-            )
-        )
-    found.sort(key=lambda item: (item[0], item[1].agent))
-    return tuple(item[1] for item in found)
-
-
 def _turn_places(
     ctx: ScenarioContext,
     subject: int,
     turn: Turn,
     cfg: A3Config,
 ) -> list[_Place]:
+    types = np.asarray(ctx.scenario.agents.types)
+    if not np.any(
+        (types == int(AgentType.PEDESTRIAN)) | (types == int(AgentType.CYCLIST))
+    ):
+        return []
     crosswalk_places, crosswalk_agents = _crosswalk_places(ctx, subject, turn, cfg)
     roadway_places = _roadway_places(ctx, subject, turn, crosswalk_agents, cfg)
     return crosswalk_places + roadway_places
@@ -670,20 +845,16 @@ def _encounters_with_turns(
             places = _turn_places(ctx, subject, turn, cfg)
             if not _has_candidates(places):
                 continue
-            all_bystanders = _bystanders(ctx, subject, turn, {subject}, cfg)
             for place in places:
                 candidates = tuple(sorted(place.candidates, key=lambda c: c.agent))
                 if not candidates:
                     continue
-                cand_agents = {c.agent for c in candidates}
-                bystanders = tuple(b for b in all_bystanders if b.agent not in cand_agents)
                 encounter = Encounter(
                     type=EventType.A3,
                     subject=subject,
                     route=np.asarray(turn.route, dtype=np.float64),
                     candidates=candidates,
                     intent_source=turn.intent_source,
-                    bystanders=bystanders,
                 )
                 result.append((encounter, turn))
     return result
