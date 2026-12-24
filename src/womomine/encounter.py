@@ -105,7 +105,11 @@ def _evidence_region(assessments: list[OpponentAssessment]) -> np.ndarray | None
 def _d1_tag(summary: EventSummary, config: EvidenceConfig) -> bool:
     if not summary.opponents:
         return False
-    if summary.min_pet is not None and summary.min_pet < config.d1_pet_s - 1e-09:
+    if (
+        config.d1_pet_s is not None
+        and summary.min_pet is not None
+        and summary.min_pet < config.d1_pet_s - 1e-09
+    ):
         return True
     if summary.min_ttc is not None and summary.min_ttc < config.d1_ttc_s - 1e-09:
         return True

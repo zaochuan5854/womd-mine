@@ -18,11 +18,11 @@ evidence that motion changed are answered by the shared layers:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
-from womomine import geometry, lane_order, maneuvers, regions
+from womomine import detector_support, lane_order, maneuvers, regions
 from womomine.context import ScenarioContext
 from womomine.encounter import (
     Encounter,
@@ -33,7 +33,7 @@ from womomine.encounter import (
     evidence_near_misses,
 )
 from womomine.events import Event, EventType, IntentSource, NearMiss
-from womomine.evidence import EvidenceConfig
+from womomine.evidence import SAME_DIRECTION_CONFIG, EvidenceConfig
 from womomine.maneuvers.merges import Merge, MergeSite, MergeStage
 from womomine.types import AgentType
 
@@ -49,7 +49,7 @@ class B2Config:
     """
 
     min_lateral_offset_m: float = 1.0
-    evidence: EvidenceConfig = field(default_factory=lambda: EvidenceConfig(short_pet_s=2.0))
+    evidence: EvidenceConfig = SAME_DIRECTION_CONFIG
 
 
 CONFIG = B2Config()
@@ -155,16 +155,10 @@ def _separate_approach_lanes(
     opponent_route = np.asarray(opponent_merge.route, dtype=np.float64).reshape(-1, 2)
     subject_pts = _positions_before_merge(ctx, subject, subject_merge)
     opponent_pts = _positions_before_merge(ctx, opponent, opponent_merge)
-    parts: list[np.ndarray] = []
-    if subject_pts.shape[0] and opponent_route.shape[0] >= 2:
-        parts.append(geometry.polyline_lateral_offsets(subject_pts, opponent_route))
-    if opponent_pts.shape[0] and subject_route.shape[0] >= 2:
-        parts.append(geometry.polyline_lateral_offsets(opponent_pts, subject_route))
-    offsets = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float64)
-    finite = offsets[np.isfinite(offsets)]
-    if finite.size == 0:
-        return True
-    return bool(np.any(finite >= config.min_lateral_offset_m - 1e-9))
+    return detector_support.ever_laterally_apart(
+        [(subject_pts, opponent_route), (opponent_pts, subject_route)],
+        config.min_lateral_offset_m,
+    )
 
 
 def _merge_near_miss_values(merge: Merge) -> dict[str, float | int | None]:

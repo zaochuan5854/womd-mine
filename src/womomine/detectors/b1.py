@@ -46,12 +46,10 @@ region and the evidence that motion changed come from the shared layers:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-import numpy as np
-
-from womomine import lane_order, maneuvers, regions
+from womomine import detector_support, lane_order, maneuvers
 from womomine.context import ScenarioContext
 from womomine.encounter import (
     Encounter,
@@ -61,8 +59,8 @@ from womomine.encounter import (
     condition_near_miss,
     evidence_near_misses,
 )
-from womomine.events import Event, EventType, IntentSource, NearMiss
-from womomine.evidence import EvidenceConfig
+from womomine.events import Event, EventType, NearMiss
+from womomine.evidence import SAME_DIRECTION_CONFIG, EvidenceConfig
 from womomine.maneuvers.lane_changes import LaneChange
 from womomine.types import AgentType
 
@@ -90,36 +88,10 @@ class B1Config:
     max_headway_s: float = 3.0
     max_distance_m: float = 15.0
     in_intersection_max_turn_deg: float = 35.0
-    evidence: EvidenceConfig = field(default_factory=lambda: EvidenceConfig(short_pet_s=2.0))
+    evidence: EvidenceConfig = SAME_DIRECTION_CONFIG
 
 
 CONFIG = B1Config()
-
-# Doubts that describe a reason for the movement or missing observation, not a
-# failure of the movement itself.
-_REASON_DOUBTS = frozenset(
-    {
-        "obstacle_avoidance",
-        "start_not_observed",
-        "end_not_observed",
-        "driveway",
-        "near_merge_or_lane_end",
-    }
-)
-
-# Doubts that make the movement too weak or ambiguous to use as B1.
-_EXCLUDED_DOUBTS = frozenset(
-    {
-        "small_lateral_shift",
-        "short_duration",
-        "long_duration",
-        "heading_change",
-        "weak_heading_swing",
-        "weak_own_turn",
-        "after_turn",
-    }
-)
-
 
 @dataclass
 class _Analysis:
@@ -127,92 +99,33 @@ class _Analysis:
     near_misses: list[NearMiss]
 
 
-def _intersection_is_straight(
-    ctx: ScenarioContext, subject: int, change: LaneChange, config: B1Config
-) -> bool:
-    """True if the vehicle passed the intersection without turning significantly.
-
-    The net change of its own heading over the episode is used; see
-    ``in_intersection_max_turn_deg`` for why the lane-graph turn type is not
-    sufficient here.
-    """
-    lo, hi = int(change.t_start), int(change.t_end)
-    if hi <= lo:
-        return True
-    interp = ctx.interp
-    valid = np.asarray(interp.valid[subject], dtype=bool)
-    heading = np.asarray(interp.heading[subject], dtype=np.float64)
-    sel = valid[lo : hi + 1] & np.isfinite(heading[lo : hi + 1])
-    h = heading[lo : hi + 1][sel]
-    if h.size < 2:
-        return True
-    # Unwrap each step's own heading; a small cumulative drift is a lane change
-    # on a straight or gently curved road, not a turn.
-    unwrapped = np.unwrap(h)
-    # Use the largest excursion from the start, not only the endpoint: a
-    # vehicle that turned and was still turning at the observation end has a
-    # smaller endpoint difference than its actual turn.
-    excursion = np.max(np.abs(unwrapped - unwrapped[0]))
-    combined = max(abs(float(unwrapped[-1] - unwrapped[0])), float(excursion))
-    return combined <= np.deg2rad(config.in_intersection_max_turn_deg) + 1e-9
-
-
 def _exclusions(
     ctx: ScenarioContext, subject: int, change: LaneChange, config: B1Config
 ) -> list[str]:
     """Doubts that exclude this movement from B1, with the doubt name as reason."""
-    excluded: list[str] = []
-    for doubt in change.doubts:
-        if doubt == "in_intersection":
-            if not _intersection_is_straight(ctx, subject, change, config):
-                excluded.append(doubt)
-            continue
-        if doubt in _REASON_DOUBTS or doubt == "not_settled":
-            continue
-        if doubt in _EXCLUDED_DOUBTS or doubt == "after_turn":
-            excluded.append(doubt)
-            continue
-        # An unknown doubt from a lower layer is treated as excluding: the
-        # detector cannot assume it means the movement is real.
-        excluded.append(doubt)
-    return excluded
+    return detector_support.excluded_doubts(
+        ctx,
+        subject,
+        change,
+        in_intersection_max_turn_deg=config.in_intersection_max_turn_deg,
+        exclude_after_turn=True,
+    )
 
 
 def _near_miss_values(change: LaneChange) -> dict[str, float | int | None]:
-    return {
-        "t_start": int(change.t_start),
-        "t_cross": None if change.t_cross is None else int(change.t_cross),
-        "t_end": int(change.t_end),
-        "from_lane": int(change.from_lane),
-        "to_lane": int(change.to_lane),
-        "lateral_shift_m": float(change.lateral_shift_m),
-        "lane_width_m": float(change.lane_width_m),
-    }
+    return detector_support.near_miss_values(change)
 
 
 def _window_steps(change: LaneChange) -> list[int]:
-    """Steps where the target-lane order is read.
-
-    From the start of lateral movement to the boundary crossing.  When the body
-    never crosses (aborted without reaching the boundary, or observation ends
-    before crossing) the movement end is used instead.
-    """
-    start = int(change.t_start)
-    end = int(change.t_cross) if change.t_cross is not None else int(change.t_end)
-    if end < start:
-        end = start
-    return list(range(max(0, start), min(90, end) + 1))
+    return detector_support.window_steps(change)
 
 
 def _within_threshold(vehicle: Any, config: B1Config) -> bool:
-    if vehicle is None:
-        return False
-    # gap_m is bumper-to-bumper along the lane and negative while overlapping,
-    # so a negative gap is closer than any positive limit.
-    if float(vehicle.gap_m) <= config.max_distance_m + 1e-9:
-        return True
-    headway = vehicle.headway_s
-    return headway is not None and float(headway) <= config.max_headway_s + 1e-9
+    return detector_support.within_threshold(
+        vehicle,
+        max_headway_s=config.max_headway_s,
+        max_distance_m=config.max_distance_m,
+    )
 
 
 def _candidate_agents(
@@ -238,76 +151,27 @@ def _candidate_agents(
     return found
 
 
-def _observed_points(ctx: ScenarioContext, agent: int) -> np.ndarray | None:
-    interp = ctx.interp
-    valid = np.asarray(interp.valid[agent], dtype=bool) & np.isfinite(interp.xy[agent]).all(
-        axis=-1
-    )
-    steps = np.flatnonzero(valid)
-    if steps.size < 2:
-        return None
-    pts = np.asarray(interp.xy[agent, valid], dtype=np.float64).reshape(-1, 2)
-    keep = [0]
-    for i in range(1, len(pts)):
-        if float(np.linalg.norm(pts[i] - pts[keep[-1]])) > 1e-6:
-            keep.append(i)
-    if len(keep) < 2:
-        return None
-    return pts[keep]
-
-
-def _agent_route_points(ctx: ScenarioContext, agent: int, preferred_lane: int | None) -> list[np.ndarray]:
-    routes = regions.agent_routes(ctx, agent)
-    ordered = []
-    for route in routes:
-        points = np.asarray(route.points, dtype=np.float64).reshape(-1, 2)
-        if points.shape[0] < 2 or not np.isfinite(points).all():
-            continue
-        lane_ids = tuple(int(v) for v in (getattr(route, "lane_ids", None) or ()))
-        preferred = preferred_lane is not None and preferred_lane in lane_ids
-        ordered.append((0 if preferred else 1, points))
-    ordered.sort(key=lambda item: item[0])
-    result = [points for _, points in ordered]
-    if not result:
-        observed = _observed_points(ctx, agent)
-        if observed is not None:
-            result.append(observed)
-    return result
-
-
 def _candidate_for_opponent(
     ctx: ScenarioContext,
     subject: int,
     change: LaneChange,
     opponent: int,
 ) -> OpponentCandidate | None:
-    for route in _agent_route_points(ctx, opponent, int(change.to_lane)):
-        region = regions.joining_region(
-            ctx,
-            subject,
-            change.route,
-            opponent,
-            route,
-            known_join=True,
-        )
-        if region is None:
-            continue
-        return OpponentCandidate(
-            agent=int(opponent),
-            region=np.asarray(region, dtype=np.float64),
-            route=np.asarray(route, dtype=np.float64),
-        )
-    return None
+    return detector_support.candidate_for_opponent(
+        ctx,
+        subject,
+        change.route,
+        opponent,
+        detector_support.agent_route_points(ctx, opponent, int(change.to_lane)),
+    )
 
 
 def _minimal_encounter(subject: int, change: LaneChange, config: B1Config) -> Encounter:
-    return Encounter(
-        type=EventType.B1,
-        subject=int(subject),
-        route=np.asarray(change.route, dtype=np.float64),
-        candidates=(),
-        intent_source=IntentSource.OBSERVED,
-        evidence_config=config.evidence,
+    return detector_support.minimal_encounter(
+        EventType.B1,
+        subject,
+        change.route,
+        config.evidence,
     )
 
 
@@ -325,13 +189,12 @@ def _build_encounter(
         candidates.append(candidate)
     if not candidates:
         return None
-    return Encounter(
-        type=EventType.B1,
-        subject=int(subject),
-        route=np.asarray(change.route, dtype=np.float64),
-        candidates=tuple(candidates),
-        intent_source=IntentSource.OBSERVED,
-        evidence_config=config.evidence,
+    return detector_support.minimal_encounter(
+        EventType.B1,
+        subject,
+        change.route,
+        config.evidence,
+        tuple(candidates),
     )
 
 

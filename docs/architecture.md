@@ -144,7 +144,9 @@ class Conflict:
 | 優先 | `right_of_way` | 判断した時点の信号の区分は何か（仕様書3.6） | その区分を対象にするか |
 | 空間 | `regions` | 2者の通り道はどこで重なるか | 反応したか、どちらが優先か |
 | 並び | `lane_order` | その道筋で、すぐ前とすぐ後ろにいるのは誰か | 相手として数えるか |
-| 動作 | `maneuvers.turns`、`.lane_changes`、`.merges` | その車両は何をしたか | 相手の有無、影響、理由 |
+| 動作 | `maneuvers.turns`、`.lane_changes`、`.merges`、`.junction_passes` | その車両は何をしたか（交差点では進入レーン・接続レーン・出るレーン・向き・停止線・延長経路・到着/発進/進入/退出時刻・進入路の制御まで） | 相手の有無、影響、理由 |
+| 動作 | `detector_support` | 車線変更の疑いをどう扱うか、相手の経路と会う場所はどこか（B1・B3の共通部分） | 誰を相手に選ぶか、反応したか |
+| 動作 | `junction_pairs` | 2台の交差点通過は、別の進入路か、どこで会うか、A4の到着条件に当たるか | 反応したか、どちらが優先か |
 | 道筋 | `lane_paths` | 途切れない1本の中心線はどれか。隣は別のレーンか、分岐・合流か | 車両が何をしたか |
 | 道筋 | `route_extension` | 観測された軌跡を、選ばれたレーンへ段差なくどう続けるか | どのレーンへ進むか |
 | 動き | `heading_swings` | 道筋に対して向きがいつ振れ、いつ平行に戻ったか | それが車線変更か |
@@ -205,6 +207,28 @@ def future_paths(scenario, graph, track: LaneTrack, agent: int, t: int,
 - 別の2シャードで、左折車の約95%、右折車の約91%が正しい向きの接続レーンに割り当てられた。残りは直進レーンか「レーン外」になる。
 - 直進車の約1割は、列の中に左右折の接続レーンを含む。**右左折かどうかはレーンの種別だけで決めず、実際の向きの変化も合わせて判断する。**
 - 交差点の番号は、大きな交差点や隣り合う交差点で広くまとまることがある。同じ番号だけを根拠に、対向や競合と決めない。
+
+### T2/T3間: 交差点通過（`maneuvers.junction_passes`）
+
+```python
+@dataclass(frozen=True)
+class JunctionPass:
+    agent: int; intersection: int | None
+    approach_lane: int | None; connector_lanes: tuple[int, ...]; exit_lane: int | None
+    direction: TurnType
+    approach_heading: float | None; stop_line_xy: np.ndarray | None
+    intent_source: IntentSource; route: np.ndarray; observed_length: float
+    t_first: int; t_arrive: int | None; t_depart: int | None
+    t_enter: int | None; t_exit: int | None
+    control: ApproachControl  # signal / stop_sign / none
+    has_stop_sign: bool; has_signal: bool; intersection_has_signal: bool
+    doubts: tuple[str, ...]; arrived_by_stop: bool
+    arrive_bounds: tuple[float, float]  # 到着が観測範囲の外なら、その範囲
+
+def find_junction_passes(ctx, agent, config=None) -> list[JunctionPass]
+```
+
+交差点ごとに1台の通過（または進入路での待機）を返す。右左折は `turns.find_turns` の答えを使い、直進は接続レーンの種類と実際の向き変化の両方で確かめる。待ったまま終わる共有レーンはありうる方向をすべて `intent_unknown` 付きで返す。停止標識は進入レーンと接続レーンの両方で探し、信号は進入路のレーン・接続レーンと交差点グループのレーンから記録・補正を読む。`t_arrive` は先行車のいない列の先頭として停止線に着いた時刻で、列の途中で止まっている間は着いたことにしない。交差点の近くを通らない車両はレーン割り当て前に除き、結果は `ScenarioContext.memo` に車両ごとに保持する。境界に曖昧さがある場合は `doubts` に名前を付けて残す。
 
 ### T3: 競合・行動の公開インターフェース
 
