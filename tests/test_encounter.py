@@ -194,7 +194,8 @@ def test_event_identity_signal_censoring_region_and_d1():
     assert event.region is not None
     assert np.allclose(event.region, assessed.assessments[0].region)
     assert Polygon(event.region).equals(Polygon(region_on))
-    assert event.left_censored is False and event.right_censored is False
+    # The conflict already holds at step 0, so its beginning was not observed.
+    assert event.left_censored is True and event.right_censored is False
     assert event.d1_tag is False
     roundtrip = event_from_json(event_to_json(event))
     assert roundtrip == event
@@ -221,16 +222,21 @@ def test_event_identity_signal_censoring_region_and_d1():
     scn_left.agents.valid[1, :5] = False
     event_left = build_event(_ctx(scn_left), assess(_ctx(scn_left), _left_encounter(scn_left)))
     assert event_left.left_censored is True and event_left.right_censored is False
+    # Both were visible before the opponent came within 6 s: the start was observed.
+    scn_far = _cross_scene(synth.constant_speed(5.0), synth.constant_speed(8.0), oy=-56.0)
+    assessed_far = assess(_ctx(scn_far), _left_encounter(scn_far))
+    assert assessed_far.assessments[0].conflict_runs[0][0] > 0
+    assert build_event(_ctx(scn_far), assessed_far).left_censored is False
     # Disappearing after the opponent has already cleared the region is not right-censored.
     scn_right = copy.deepcopy(scn)
     scn_right.agents.valid[1, 60:] = False
     event_right = build_event(_ctx(scn_right), assess(_ctx(scn_right), _left_encounter(scn_right)))
-    assert event_right.left_censored is False and event_right.right_censored is False
+    assert event_right.right_censored is False
     # Disappearing before the opponent leaves the region is right-censored.
     scn_cut = copy.deepcopy(scn)
     scn_cut.agents.valid[1, 40:] = False
     event_cut = build_event(_ctx(scn_cut), assess(_ctx(scn_cut), _left_encounter(scn_cut)))
-    assert event_cut.left_censored is False and event_cut.right_censored is True
+    assert event_cut.right_censored is True
 
     # D1 tag from PET < 1 s (other D1 conditions are covered by evidence tests).
     scn_d1 = _cross_scene(synth.constant_speed(5.0), synth.constant_speed(8.0), oy=-33.0)
