@@ -308,3 +308,20 @@ def test_connector_missing_turn_is_returned_with_doubt():
     assert ts[0].direction is TurnDirection.LEFT
     assert ts[0].connector_lanes == (9,)
     assert "connector_missing" in ts[0].doubts
+
+
+def test_find_turns_memo_separates_configs():
+    from dataclasses import replace
+
+    from womomine.maneuvers.turns import DEFAULT_CONFIG, find_turns
+
+    map_small, route_small = _arc_map(35.0)
+    b = synth.SceneBuilder(map_small, scenario_id="cfg")
+    b.add_agent(route_small, synth.constant_speed(6.0), 10.0)
+    ctx = _ctx(b.build())
+    default_turns = find_turns(ctx, 0)
+    assert len(default_turns) == 1 and default_turns[0].doubts == ("turn_angle_small",)
+    stricter = replace(DEFAULT_CONFIG, min_turn_deg=60.0, near_turn_margin_deg=15.0)
+    assert find_turns(ctx, 0, stricter) == []
+    # Same config again hits the memo and still gives the same answer.
+    assert find_turns(ctx, 0) == default_turns

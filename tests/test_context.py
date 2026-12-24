@@ -128,3 +128,48 @@ def test_context_signal_view_injection_and_validation_interactive():
     new_view = SignalView(scenario, None)
     ctx.signal_view = new_view
     assert ctx.signal_view is new_view
+
+
+def test_memo_key_content_config_readonly_and_invalidation():
+    import dataclasses
+
+    import pytest
+
+    from womomine.maneuvers.turns import TurnConfig
+
+    scenario = synth.crossing_two_vehicles()
+    ctx = ScenarioContext(scenario, load_signals=False)
+    calls = {"n": 0}
+
+    def compute():
+        calls["n"] += 1
+        return {"arr": np.array([1.0, 2.0]), "nested": [np.array([3.0])]}
+
+    a = np.array([1.0, 2.0])
+    b = np.array([1.0, 2.0])
+    r1 = ctx.memo(("fact", a), compute)
+    r2 = ctx.memo(("fact", b), compute)
+    assert r1 is r2 and calls["n"] == 1
+    assert not r1["arr"].flags.writeable
+    assert not r1["nested"][0].flags.writeable
+    with pytest.raises(ValueError):
+        r1["arr"][0] = 9.0
+
+    changed = np.array([1.0, 3.0])
+    assert ctx.memo(("fact", changed), compute) is not r1
+    assert calls["n"] == 2
+
+    cfg1 = TurnConfig()
+    cfg2 = dataclasses.replace(cfg1, min_turn_deg=50.0)
+    ctx.memo(("fact", cfg1), lambda: "a")
+    assert ctx.memo(("fact", cfg2), lambda: "b") == "b"
+
+    # Setters that replace data used by facts clear memoised answers.
+    count_before = calls["n"]
+    ctx.interp = ctx.interp
+    ctx.memo(("fact", a), compute)
+    assert calls["n"] == count_before + 1
+    count_before = calls["n"]
+    ctx.lane_graph = object()
+    ctx.memo(("fact", a), compute)
+    assert calls["n"] == count_before + 1

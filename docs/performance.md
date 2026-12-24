@@ -10,16 +10,18 @@
 
 | 順 | 対象 | 状態 |
 |---|---|---|
-| 1 | `geometry`、`kinematics`、証拠の層のうち通過の幾何（`evidence/passage.py`） | 確定。着手 |
-| 2 | `lanes`、`conflict`、`maneuvers/turns`、`maneuvers/merges`、`regions` | 確定。1の後 |
+| 1 | `geometry`、`kinematics`、証拠の層のうち通過の幾何（`evidence/passage.py`） | 完了。669 → 325 ms/シーン（00020の80シーン、A1・A3・B2の合計） |
+| 2 | `lanes`、`conflict`、`maneuvers/turns`、`maneuvers/merges`、`regions`、`geometry.swept_path`、検出器をまたぐ計算の使い回し | 完了。259 → 172 ms/シーン（00047の60シーン、A1・A3・B2の合計） |
 | 3 | `lane_paths`、`lane_order`、`maneuvers/lane_changes` | レビュー後 |
-| 4 | 証拠の判定規則、検出器 | 仕様1.7への改修と合否の確認が終わってから |
+| 4 | `behavior`、証拠の判定規則、検出器 | 仕様1.7への改修と合否の確認が終わってから |
 
 ## 責務
 
 - **`kernels.py`**: numbaで変換した数値計算のループだけを置く。受け取るのは配列と数値だけで、シーン・レーン・車両を知らない。しきい値を持たない。
 - **`geometry.py`、`kinematics.py`**: 上の層に見せる窓口。入力の検査、型の変換、特別な場合の扱いはここで行い、`kernels` を呼ぶ。上の層は `kernels` を直接呼ばない（例外は `lanes` と `conflict`）。
 - 同じ計算（折れ線への投影、長さ、矩形と多角形の重なりなど）は1か所に置く。各層にある写しは、`geometry` の関数に置き換えて消す。
+
+- **`ScenarioContext.memo`**: 1つのシーンで何度も聞かれる事実（ある車の旋回、合流、経路など）を、シーンが生きている間だけ覚える。使うのは事実を答える関数の側で、検出器が自前の辞書を持ち回らない。返した結果は書き換えない。
 
 ## 守ること
 

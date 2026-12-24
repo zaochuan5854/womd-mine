@@ -21,7 +21,6 @@ evidence that motion changed are answered by the shared layers:
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -278,15 +277,9 @@ def _build_encounter(
 def _analyze(ctx: ScenarioContext, config: B2Config) -> _Analysis:
     agents = ctx.scenario.agents
     n_agents = len(agents.ids)
-    merge_cache: dict[int, list[Merge]] = {}
 
     def merges_for(agent: int) -> list[Merge]:
-        key = int(agent)
-        cached = merge_cache.get(key)
-        if cached is None:
-            cached = maneuvers.merges.find_merges(ctx, key)
-            merge_cache[key] = cached
-        return cached
+        return maneuvers.merges.find_merges(ctx, int(agent))
 
     subject_merges: dict[int, list[Merge]] = {}
     needs_sites = False
@@ -368,14 +361,7 @@ def _analyze(ctx: ScenarioContext, config: B2Config) -> _Analysis:
 
 
 def _cached_analysis(ctx: ScenarioContext, config: B2Config) -> _Analysis:
-    key = id(config)
-    cached = getattr(ctx, "_b2_layered_analysis", None)
-    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
-        return cached[1]
-    analysis = _analyze(ctx, config)
-    with contextlib.suppress(Exception):
-        ctx._b2_layered_analysis = (key, analysis)  # type: ignore[attr-defined]
-    return analysis
+    return ctx.memo(("detectors.b2.analysis", config), lambda: _analyze(ctx, config))
 
 
 def detect(ctx: ScenarioContext) -> list[Event]:

@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 
+from womomine import kernels
 from womomine.types import Agents, Scenario
 
 DT = 0.1
@@ -82,31 +83,20 @@ def interpolate_agents(
             vel=vel,
         )
 
-    two_pi = 2.0 * np.pi
-    for i in range(n):
-        obs_idx = np.flatnonzero(observed[i])
-        if obs_idx.size < 2:
-            continue
-        for lo, hi in zip(obs_idx[:-1], obs_idx[1:], strict=False):
-            gap_len = int(hi - lo - 1)
-            if gap_len <= 0 or gap_len > max_gap_steps:
-                continue
-            fill = np.arange(lo + 1, hi)
-            frac = (fill - lo) / float(hi - lo)
-            # xy and velocity: linear interpolation.
-            xy[i, fill] = (
-                xy[i, lo][None, :] * (1.0 - frac[:, None]) + xy[i, hi][None, :] * frac[:, None]
-            )
-            vel[i, fill] = (
-                vel[i, lo][None, :] * (1.0 - frac[:, None]) + vel[i, hi][None, :] * frac[:, None]
-            )
-            # Heading: shortest angular difference.
-            h0 = float(heading[i, lo])
-            h1 = float(heading[i, hi])
-            delta = ((h1 - h0 + np.pi) % two_pi) - np.pi
-            heading[i, fill] = (h0 + frac * delta).astype(np.float32)
-            valid[i, fill] = True
-            interpolated_mask[i, fill] = True
+    xy = np.ascontiguousarray(xy, dtype=np.float32)
+    heading = np.ascontiguousarray(heading, dtype=np.float32)
+    vel = np.ascontiguousarray(vel, dtype=np.float32)
+    valid = np.ascontiguousarray(valid, dtype=np.bool_)
+    interpolated_mask = np.ascontiguousarray(interpolated_mask, dtype=np.bool_)
+    kernels.interpolate_gaps(
+        np.ascontiguousarray(observed, dtype=np.bool_),
+        xy,
+        heading,
+        vel,
+        valid,
+        interpolated_mask,
+        max_gap_steps,
+    )
 
     return InterpolationResult(
         valid=valid,
@@ -127,7 +117,9 @@ def interpolate(
     return interpolate_agents(_as_agents(scenario_or_agents), max_gap_s=max_gap_s, dt=dt)
 
 
-def _extract_vel_valid(obj: Any, valid: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray | None]:
+def _extract_vel_valid(
+    obj: Any, valid: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray | None]:
     if hasattr(obj, "vel"):
         vel = np.asarray(obj.vel, dtype=np.float32)
         if valid is None and hasattr(obj, "valid"):
@@ -173,32 +165,18 @@ def longitudinal_acceleration(
         raise ValueError(f"velocity must have shape (...,T,2), got {vel.shape}")
     lead_shape = vel.shape[:-2]
     t_len = vel.shape[-2]
-    vel_flat = vel.reshape((-1, t_len, 2))
-    mask_flat = None if vmask is None else np.asarray(vmask, dtype=bool).reshape((-1, t_len))
-    sp = speed(vel_flat, mask_flat)
-    n = sp.shape[0]
-    out = np.full((n, t_len), np.nan, dtype=np.float32)
     if window_s <= 0:
         raise ValueError("window_s must be positive")
-    half_steps = 0.5 * window_s / dt
-
-    def _sample_at(pos: float) -> np.ndarray | None:
-        lo = int(np.floor(pos))
-        hi = int(np.ceil(pos))
-        if lo < 0 or hi >= t_len:
-            return None
-        if lo == hi:
-            return sp[:, lo]
-        w = pos - lo
-        return sp[:, lo] * (1.0 - w) + sp[:, hi] * w
-
-    for t in range(t_len):
-        before = _sample_at(t - half_steps)
-        after = _sample_at(t + half_steps)
-        if before is None or after is None:
-            continue
-        # NaNs propagate naturally for invalid speeds.
-        out[:, t] = ((after - before) / float(window_s)).astype(np.float32)
+    vel_flat = np.ascontiguousarray(vel.reshape((-1, t_len, 2)), dtype=np.float32)
+    if vmask is None:
+        mask_flat = np.ones((vel_flat.shape[0], t_len), dtype=np.bool_)
+    else:
+        mask_flat = np.ascontiguousarray(
+            np.asarray(vmask, dtype=bool).reshape((-1, t_len)), dtype=np.bool_
+        )
+    n = vel_flat.shape[0]
+    out = np.empty((n, t_len), dtype=np.float32)
+    kernels.longitudinal_acceleration(vel_flat, mask_flat, out, float(window_s), float(dt))
     return out.reshape(lead_shape + (t_len,))
 
 
