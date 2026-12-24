@@ -44,15 +44,15 @@ class RegionConfig:
     backward_extension_m: float = 120.0
     # Cap for backward branches at lanes with several entry lanes.
     max_backward_paths: int = 16
-    # After the first body-width overlap, both routes must keep following the
-    # same road for this distance (unless a route ends first while still
-    # inside the width). At ~10 m/s urban speed this is 4 s, and two paths
-    # crossing at >= ~6 degrees separate beyond the combined body width within
-    # it; a temporary shallow touch is therefore not a merge or lane change.
-    same_path_min_m: float = 40.0
-    # Sampling resolution for the same-road check: finer than the 1 m joining
-    # slice and about a quarter of a vehicle length.
-    same_path_step_m: float = 1.0
+    # Two agents share a road when, for a stretch of this length, they drive
+    # along the same centre line in the same direction. Paths crossing at a
+    # shallow angle overlap for longer than that but never line up, whereas a
+    # merge followed by an early turn off, or a roundabout, does line up.
+    same_road_min_m: float = 8.0
+    same_road_offset_fraction: float = 0.6  # of the combined half widths
+    same_road_max_angle_rad: float = np.deg2rad(8.0)
+    same_road_chord_m: float = 4.0  # directions are taken over this length
+    same_road_step_m: float = 1.0
 
 
 DEFAULT_CONFIG = RegionConfig()
@@ -465,61 +465,40 @@ def _came_from_different_place(
     Following means its start position and direction lie on the leading route
     extended backward along the lane (within the combined body width). When
     several upstream lanes are possible, matching any one counts as following.
+    A follower also drives through the place where the leader started; one that
+    enters further on (another roundabout entry, say) does not.
     """
     max_offset = 0.5 * (ahead_width + behind_width)
+    if geometry.polyline_project(behind_points, ahead_points[0])[1] > max_offset:
+        return True
     for backtrack in _backward_extension_paths(ctx, ahead_agent, ahead_points, config):
         if _route_start_on_path(behind_points, backtrack, max_offset, config):
             return False
     return True
 
 
-def _first_shared_run(
-    route: np.ndarray,
-    other: np.ndarray,
-    half_width: float,
-    step: float,
-) -> tuple[float, bool]:
-    """Forward length of the first run within ``half_width`` of ``other``.
-
-    Returns ``(length, reaches_route_end)``. A run that continues to the end of
-    the route is reported as reaching the end; a route that ends while still
-    overlapping is not evidence of parting.
-    """
-    length = geometry.polyline_length(route)
-    if length <= 1e-9:
-        return 0.0, True
-    n = max(1, int(np.ceil(length / step)))
-    ss = np.linspace(0.0, length, n + 1)
-    samples = geometry.polyline_sample_positions(route, ss)
-    dist = geometry.polyline_distances(samples, other)
-    inside = dist <= half_width + 1e-9
-    if not np.any(inside):
-        return 0.0, False
-    first = int(np.argmax(inside))
-    after = inside[first:]
-    if bool(np.all(after)):
-        return float(length - ss[first]), True
-    first_out = first + int(np.argmin(after))
-    return float(ss[first_out] - ss[first]), False
-
-
-def _keeps_same_road(
-    pts_s: np.ndarray,
-    pts_o: np.ndarray,
-    half_width: float,
-    config: RegionConfig,
+def _share_a_road(
+    route: np.ndarray, other: np.ndarray, half_width: float, config: RegionConfig
 ) -> bool:
-    for route, other in ((pts_s, pts_o), (pts_o, pts_s)):
-        run_length, reaches_end = _first_shared_run(
-            route, other, half_width, config.same_path_step_m
-        )
-        if reaches_end:
-            if run_length <= 1e-9:
-                return False
-            continue
-        if run_length < config.same_path_min_m - 1e-9:
-            return False
-    return True
+    """Whether both routes line up on one centre line for a while."""
+    step = config.same_road_step_m
+    samples = geometry.polyline_sample_positions(
+        route, np.arange(0.0, geometry.polyline_length(route), step)
+    )
+    lag = int(round(config.same_road_chord_m / step))
+    if len(samples) <= lag:
+        return False
+    s_other, offset = geometry.polyline_arclengths(other, samples)
+    nearest = geometry.polyline_sample_positions(other, s_other)
+    chord, chord_other = samples[lag:] - samples[:-lag], nearest[lag:] - nearest[:-lag]
+    norms = np.linalg.norm(chord, axis=1) * np.linalg.norm(chord_other, axis=1)
+    aligned = np.sum(chord * chord_other, axis=1) >= norms * np.cos(config.same_road_max_angle_rad)
+    aligned &= norms > 1e-9
+    close = offset <= config.same_road_offset_fraction * half_width
+    lined_up = aligned & close[lag:] & close[:-lag]
+    return any(
+        (b - a + lag) * step >= config.same_road_min_m for a, b in geometry.true_runs(lined_up)
+    )
 
 
 def _clip_joining_start(
@@ -590,10 +569,9 @@ def joining_region(
        all upstream lanes, or straight backward when off-lane). If the
        trailing vehicle's start position and direction lie on that extension
        within the combined body width, it was simply following: ``None``.
-    2. Do they keep going the same way? From the first body-width overlap both
-       routes must stay within the combined body width for
-       ``same_path_min_m`` (or until a route ends while still inside it);
-       paths that touch at a shallow angle and part again give ``None``.
+    2. Do they then use the same road? Somewhere both must follow the same
+       centre line in the same direction; paths that touch at a shallow angle
+       and part again give ``None``.
 
     If the leading vehicle was already past the joining point when first
     observed, the area starts where its body was then.
@@ -636,7 +614,7 @@ def joining_region(
         cfg,
     ):
         return None
-    if not _keeps_same_road(pts_s, pts_o, 0.5 * (width_s + width_o), cfg):
+    if not _share_a_road(pts_s, pts_o, 0.5 * (width_s + width_o), cfg):
         return None
 
     centroid = np.asarray([first.centroid.x, first.centroid.y], dtype=np.float64)

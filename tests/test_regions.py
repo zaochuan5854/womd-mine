@@ -201,7 +201,7 @@ def test_joining_region_for_lane_change_and_following():
     assert regions.joining_region(ctx_c, 0, cs, 1, co) is None
 
 
-def test_joining_region_following_with_noisy_start_or_curved_shared_path():
+def test_joining_region_following_with_noisy_start():
     scn = synth.following_same_lane()
     ctx = _ctx(scn)
     fs = regions.agent_routes(ctx, 0)[0].points
@@ -212,14 +212,6 @@ def test_joining_region_following_with_noisy_start_or_curved_shared_path():
     noisy = fs.copy()
     noisy[0] = noisy[1] + np.array([0.02, -0.15])
     assert regions.joining_region(ctx, 0, noisy, 1, fo) is None
-
-    # One route starts halfway along the other's curved path; they follow the
-    # same lane and direction, so this is following, not a join.
-    cross = synth.crossing_two_vehicles()
-    ctx_c = _ctx(cross)
-    curved = np.array([[0.0, 0.0], [5.0, 0.0], [10.0, 0.0], [15.0, 5.0], [15.0, 15.0]])
-    ahead = np.array([[15.0, 5.0], [15.0, 20.0]])
-    assert regions.joining_region(ctx_c, 0, curved, 1, ahead) is None
 
 
 def _lane_change_scenario(target_local_x: float):
@@ -469,3 +461,18 @@ def test_regions_do_not_trigger_no_path_overlap():
     assert cw_reg is not None
     at = evidence.assess_opponent(ctx_t, 0, 1, cw_reg, subject_route=st, opponent_route=ot)
     assert at.eligibility_rejection is not evidence.RejectionReason.NO_PATH_OVERLAP
+
+
+def test_brief_shared_road_is_a_join_even_if_the_paths_part_again():
+    # Both enter the same 15 m of road from opposite sides and then part, as in
+    # a roundabout; a crossing at 12 degrees never lines up.
+    ctx = _ctx(synth.crossing_two_vehicles())
+    from_left = np.array([[-20.0, 12.0], [-8.0, 4.0], [0, 0], [15, 0], [25.0, 8.0], [35.0, 20.0]])
+    from_right = np.array([[-20.0, -12.0], [-8.0, -4.0], [0, 0], [15, 0], [45.0, 0.0]])
+    region = regions.joining_region(ctx, 0, from_left, 1, from_right)
+    assert region is not None
+    assert -8.0 < region[:, 0].mean() < 2.0
+    slope = np.tan(np.deg2rad(12.0))
+    straight = np.array([[-40.0, 0.0], [40.0, 0.0]])
+    oblique = np.array([[-40.0, -40.0 * slope], [40.0, 40.0 * slope]])
+    assert regions.joining_region(ctx, 0, straight, 1, oblique) is None
