@@ -220,7 +220,7 @@ D1は単独のイベントではなく、A〜Cに付けるタグである。A〜
 | 状況 | `signal_state`, `signal_control`, `signal_source`, `intent_source`, `d1_tag` |
 | 品質 | `left_censored`, `right_censored` |
 
-`evidence` は、その相手について成り立った3.3の証拠をすべて並べる（`subject_stopped`、`subject_decel`、`opponent_stopped`、`opponent_decel`、`short_pet`、`aborted`）。`short_pet` だけのイベントは影響の証拠が弱いので、評価で別に集計する。`location` はA3とC2で使う（A3: `entry_crosswalk`・`exit_crosswalk`・`roadway`、C2: `crosswalk`・`roadway`）。
+`evidence` は、その相手について成り立った3.3の証拠をすべて並べる（`subject_stopped`、`subject_decel`、`opponent_stopped`、`opponent_decel`、`short_pet`、`aborted`）。`short_pet` だけのイベントは影響の証拠が弱いので、評価で別に集計する。`location` はA3・C2・C3で使う（A3: `entry_crosswalk`・`exit_crosswalk`・`roadway`、C2: `crosswalk`・`roadway`、C3: `driveway`・`parking_lot`・`curb`）。
 
 `subject_max_decel` と相手の `max_decel` は、3.2の成立中とその直後（反応の遅れの分）の値とし、競合と無関係な時刻の減速を含めない。
 

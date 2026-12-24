@@ -87,17 +87,21 @@ class Evidence(StrEnum):
 
 
 class ConflictLocation(StrEnum):
-    """Where a subject's path meets a pedestrian or cyclist (A3 and C2).
+    """Where a meeting takes place (A3, C2 and C3).
 
     A3 distinguishes the crosswalk before/after the turn; C2 reports a
     crosswalk met while going straight as ``crosswalk``.  ``roadway`` is the
-    meeting place outside a crosswalk for both.
+    meeting place outside a crosswalk for both.  C3 records the off-road side
+    of the access: a driveway, a parking lot, or a curb parking position.
     """
 
     CROSSWALK = "crosswalk"
     ENTRY_CROSSWALK = "entry_crosswalk"
     EXIT_CROSSWALK = "exit_crosswalk"
     ROADWAY = "roadway"
+    DRIVEWAY = "driveway"
+    PARKING_LOT = "parking_lot"
+    CURB = "curb"
 
 
 TYPE_PRIORITY: tuple[EventType, ...] = (

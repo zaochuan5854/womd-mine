@@ -655,6 +655,40 @@ def build_two_lane_road_map() -> MapData:
     )
 
 
+def build_two_way_road_map() -> MapData:
+    """Straight two-way road: East-bound y=-OFFSET, West-bound y=+OFFSET."""
+    left_pts = np.array([[-ARM_LENGTH, -OFFSET], [ARM_LENGTH, -OFFSET]])
+    right_pts = np.array([[ARM_LENGTH, +OFFSET], [-ARM_LENGTH, +OFFSET]])
+    lanes = {
+        1: _make_lane(1, left_pts),
+        2: _make_lane(2, right_pts),
+    }
+    half_road = OFFSET + LANE_WIDTH / 2.0
+    edges = [
+        np.array([[-ARM_LENGTH, +half_road], [ARM_LENGTH, +half_road]], dtype=np.float32),
+        np.array([[-ARM_LENGTH, -half_road], [ARM_LENGTH, -half_road]], dtype=np.float32),
+    ]
+    return MapData(
+        lanes=lanes,
+        stop_signs=[],
+        crosswalks={},
+        driveways={},
+        road_edges=edges,
+        road_lines=[],
+    )
+
+
+def build_shoulder_road_map(shoulder_half_width_m: float = 5.5) -> MapData:
+    """Two East-bound lanes with paved shoulders carrying curb parking."""
+    m = build_two_lane_road_map()
+    edge_y = float(shoulder_half_width_m)
+    m.road_edges = [
+        np.array([[-ARM_LENGTH, +edge_y], [ARM_LENGTH, +edge_y]], dtype=np.float32),
+        np.array([[-ARM_LENGTH, -edge_y], [ARM_LENGTH, -edge_y]], dtype=np.float32),
+    ]
+    return m
+
+
 def _smoothstep(t: np.ndarray) -> np.ndarray:
     return t * t * (3.0 - 2.0 * t)
 
