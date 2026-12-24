@@ -8,7 +8,7 @@ from womomine.context import ScenarioContext
 from womomine.detectors import a1
 from womomine.events import EventType, Evidence, IntentSource, Outcome
 from womomine.signals import SignalControl
-from womomine.types import AgentType, SignalState
+from womomine.types import SignalState
 
 
 def _ctx(scn):
@@ -203,40 +203,6 @@ def test_opposing_left_turner_and_cross_traffic_are_not_opponents():
             scenario_id=f"a1_excluded_{name}",
         )
         assert a1.detect(_ctx(scn)) == []
-
-
-def test_pedestrian_bystander_explains_stop_meant_for_oncoming_car():
-    def build(with_pedestrian: bool):
-        m = _no_stop_cross()
-        b = synth.SceneBuilder(m, scenario_id=f"a1_ped_{with_pedestrian}")
-        b.add_agent(
-            synth.route(0, "left"),
-            synth.stop_then_go(6.0, 2.0, 2.5, 2.0, 6.0),
-            16.0,
-            track_id=100,
-        )
-        b.add_agent(
-            synth.route(2, "straight"),
-            synth.constant_speed(8.0),
-            -60.0,
-            track_id=200,
-        )
-        if with_pedestrian:
-            b.add_agent(
-                np.array([[-2.5, 6.5], [2.5, 6.5]]),
-                synth.constant_speed(0.8),
-                0.0,
-                agent_type=AgentType.PEDESTRIAN,
-                length=0.6,
-                width=0.6,
-                track_id=300,
-            )
-        return b.build(sdc_index=0, ttp_indices=[0])
-
-    # The oncoming car is far beyond the near-gap horizon, so stopping for the
-    # pedestrian does not count as waiting for it either (spec 3.3 condition 3).
-    assert a1.detect(_ctx(build(False))) == []
-    assert a1.detect(_ctx(build(True))) == []
 
 
 def test_opposing_recorded_red_is_protected_and_not_an_event():

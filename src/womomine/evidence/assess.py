@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -60,7 +59,6 @@ def assess_opponent(
     *,
     subject_route: Any = None,
     opponent_route: Any = None,
-    context_opponents: Sequence[Any] = (),
     config: EvidenceConfig = DEFAULT_CONFIG,
 ) -> OpponentAssessment:
     """Assess evidence for one opponent in one conflict region (spec 3.2-3.6)."""

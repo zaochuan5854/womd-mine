@@ -2068,6 +2068,948 @@ def steer_along(points, cum, s, x, y, heading, n_steps, step, approach, response
     return out
 
 
+# ---------------------------------------------------------------------------
+# Selection-stage checks (perf-select): route separation and polygon nearest
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polylines_within_distance(a, b, max_distance):
+    """Whether the minimum distance between two polylines is <= max_distance.
+
+    Segment pairs are pruned by their axis-aligned bounds first.  Single-point
+    polylines are handled as points against the other polyline's segments.
+    """
+    na = a.shape[0]
+    nb = b.shape[0]
+    if na == 0 or nb == 0:
+        return False
+    if na == 1 and nb == 1:
+        dx = a[0, 0] - b[0, 0]
+        dy = a[0, 1] - b[0, 1]
+        return np.sqrt(dx * dx + dy * dy) <= max_distance
+    if na == 1:
+        px = a[0, 0]
+        py = a[0, 1]
+        for j in range(nb - 1):
+            d = _point_segment_distance(
+                px, py, b[j, 0], b[j, 1], b[j + 1, 0], b[j + 1, 1]
+            )
+            if d <= max_distance:
+                return True
+        return False
+    if nb == 1:
+        px = b[0, 0]
+        py = b[0, 1]
+        for i in range(na - 1):
+            d = _point_segment_distance(
+                px, py, a[i, 0], a[i, 1], a[i + 1, 0], a[i + 1, 1]
+            )
+            if d <= max_distance:
+                return True
+        return False
+    for i in range(na - 1):
+        ax = a[i, 0]
+        ay = a[i, 1]
+        bx = a[i + 1, 0]
+        by = a[i + 1, 1]
+        aminx = min(ax, bx)
+        amaxx = max(ax, bx)
+        aminy = min(ay, by)
+        amaxy = max(ay, by)
+        for j in range(nb - 1):
+            cx = b[j, 0]
+            cy = b[j, 1]
+            dx = b[j + 1, 0]
+            dy = b[j + 1, 1]
+            if (
+                aminx > max(cx, dx) + max_distance
+                or min(cx, dx) > amaxx + max_distance
+                or aminy > max(cy, dy) + max_distance
+                or min(cy, dy) > amaxy + max_distance
+            ):
+                continue
+            if _segment_segment_distance(ax, ay, bx, by, cx, cy, dx, dy) <= max_distance:
+                return True
+    return False
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def points_polygon_nearest(verts, offsets, signs, points, out_dist, out_x, out_y):
+    """Distance from points to a polygon and the nearest boundary point.
+
+    Distance matches :func:`points_polygon_distances` (zero inside the outer
+    ring and outside holes); ``out_x``/``out_y`` hold the nearest point on the
+    ring edges.
+    """
+    n_rings = offsets.shape[0] - 1
+    for j in range(points.shape[0]):
+        px = points[j, 0]
+        py = points[j, 1]
+        best = np.inf
+        best_x = np.nan
+        best_y = np.nan
+        for k in range(n_rings):
+            start = offsets[k]
+            end = offsets[k + 1]
+            if end - start < 1:
+                continue
+            for idx in range(start, end):
+                nxt = idx + 1
+                if nxt == end:
+                    nxt = start
+                ax = verts[idx, 0]
+                ay = verts[idx, 1]
+                bx = verts[nxt, 0]
+                by = verts[nxt, 1]
+                sx = bx - ax
+                sy = by - ay
+                l2 = sx * sx + sy * sy
+                if l2 <= 0.0:
+                    qx = ax
+                    qy = ay
+                else:
+                    t = ((px - ax) * sx + (py - ay) * sy) / l2
+                    if t < 0.0:
+                        t = 0.0
+                    elif t > 1.0:
+                        t = 1.0
+                    qx = ax + t * sx
+                    qy = ay + t * sy
+                ex = px - qx
+                ey = py - qy
+                d = np.sqrt(ex * ex + ey * ey)
+                if d < best:
+                    best = d
+                    best_x = qx
+                    best_y = qy
+        out_x[j] = best_x
+        out_y[j] = best_y
+        if best <= 0.0:
+            out_dist[j] = 0.0
+            continue
+        inside = False
+        for k in range(n_rings):
+            start = offsets[k]
+            end = offsets[k + 1]
+            if end - start < 3:
+                continue
+            ring_in = False
+            jx = verts[end - 1, 0]
+            jy = verts[end - 1, 1]
+            for idx in range(start, end):
+                ix = verts[idx, 0]
+                iy = verts[idx, 1]
+                crosses = ((iy > py) != (jy > py)) and (px < (jx - ix) * (py - iy) / (jy - iy) + ix)
+                if crosses:
+                    ring_in = not ring_in
+                jx = ix
+                jy = iy
+            if k == 0:
+                inside = ring_in
+            elif ring_in:
+                inside = False
+        out_dist[j] = 0.0 if inside else best
+
+
+# ---------------------------------------------------------------------------
+# Lane matching, turn recognition and future-path loops (perf-select)
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_runs(lane_ids, out_lane, out_start, out_end):
+    """Run-length encoding of a lane-id series; returns the run count."""
+    n = lane_ids.shape[0]
+    if n == 0:
+        return 0
+    count = 0
+    start = 0
+    cur = lane_ids[0]
+    for i in range(1, n):
+        val = lane_ids[i]
+        if val != cur:
+            out_lane[count] = cur
+            out_start[count] = start
+            out_end[count] = i - 1
+            count += 1
+            start = i
+            cur = val
+    out_lane[count] = cur
+    out_start[count] = start
+    out_end[count] = n - 1
+    return count + 1
+
+
+@njit(cache=True, parallel=False, fastmath=False, inline="always")
+def _csr_contains(indptr, indices, row, value):
+    k = indptr[row]
+    end = indptr[row + 1]
+    while k < end:
+        if indices[k] == value:
+            return True
+        k += 1
+    return False
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_transition_matrix(
+    union_dense,
+    succ_indptr,
+    succ_indices,
+    pred_indptr,
+    pred_indices,
+    adj_indptr,
+    adj_indices,
+    log_same,
+    log_succ,
+    log_pred,
+    log_adj,
+    log_succ_adj,
+    log_adj_succ,
+    log_off_enter,
+    log_off_stay,
+    log_off_exit,
+    log_disconnected,
+    out,
+):
+    """Log transition weights among the candidate lanes plus the off state."""
+    u_count = union_dense.shape[0]
+    n = u_count + 1
+    off = u_count
+    for i in range(n):
+        for j in range(n):
+            out[i, j] = log_disconnected
+    for i in range(u_count):
+        di = union_dense[i]
+        out[i, i] = log_same
+        for j in range(u_count):
+            if i == j:
+                continue
+            dj = union_dense[j]
+            if _csr_contains(succ_indptr, succ_indices, di, dj):
+                out[i, j] = log_succ
+            elif _csr_contains(pred_indptr, pred_indices, di, dj):
+                out[i, j] = log_pred
+            elif _csr_contains(adj_indptr, adj_indices, di, dj):
+                out[i, j] = log_adj
+            else:
+                in_adj_of_succ = False
+                for k in range(succ_indptr[di], succ_indptr[di + 1]):
+                    succ = succ_indices[k]
+                    if _csr_contains(adj_indptr, adj_indices, succ, dj):
+                        in_adj_of_succ = True
+                        break
+                if in_adj_of_succ:
+                    out[i, j] = log_succ_adj
+                else:
+                    in_succ_of_adj = False
+                    for k in range(adj_indptr[di], adj_indptr[di + 1]):
+                        adj = adj_indices[k]
+                        if _csr_contains(succ_indptr, succ_indices, adj, dj):
+                            in_succ_of_adj = True
+                            break
+                    if in_succ_of_adj:
+                        out[i, j] = log_adj_succ
+        out[i, off] = log_off_enter
+    for j in range(u_count):
+        out[off, j] = log_off_exit
+    out[off, off] = log_off_stay
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def observed_sequence(xy, valid, t0, out):
+    """Contiguous observed positions from ``t0`` with consecutive duplicates removed."""
+    n = valid.shape[0]
+    if t0 < 0 or t0 >= n or not valid[t0]:
+        return 0
+    count = 0
+    for t in range(t0, n):
+        if not valid[t]:
+            break
+        x = xy[t, 0]
+        y = xy[t, 1]
+        if count == 0:
+            out[0, 0] = x
+            out[0, 1] = y
+            count = 1
+        else:
+            dx = x - out[count - 1, 0]
+            dy = y - out[count - 1, 1]
+            if np.sqrt(dx * dx + dy * dy) > 1e-9:
+                out[count, 0] = x
+                out[count, 1] = y
+                count += 1
+    return count
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_span_ids(lane_ids, t0, count, out):
+    """Distinct consecutive non-negative lane ids in ``[t0, t0+count)``."""
+    n = lane_ids.shape[0]
+    end = min(n, t0 + count)
+    n_out = 0
+    for t in range(t0, end):
+        lid = lane_ids[t]
+        if lid >= 0 and (n_out == 0 or out[n_out - 1] != lid):
+            out[n_out] = lid
+            n_out += 1
+    return n_out
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_sample_segment(points, cum, seg_unit, s_cur, take, step, out):
+    """Positions sampled every ``step`` along a lane from ``s_cur`` for ``take`` metres."""
+    n = max(1, int(np.ceil(take / step)))
+    last_seg = seg_unit.shape[0] - 1
+    for k in range(n + 1):
+        s = s_cur + take * k / n
+        idx = np.searchsorted(cum, s, side="right") - 1
+        if idx < 0:
+            idx = 0
+        elif idx > last_seg:
+            idx = last_seg
+        local = s - cum[idx]
+        out[k, 0] = points[idx, 0] + local * seg_unit[idx, 0]
+        out[k, 1] = points[idx, 1] + local * seg_unit[idx, 1]
+    return n + 1
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def consecutive_runs(indices, out_starts, out_ends):
+    """Inclusive runs of consecutive integer indices; returns the run count."""
+    n = indices.shape[0]
+    if n == 0:
+        return 0
+    count = 0
+    start = int(indices[0])
+    prev = start
+    for i in range(1, n):
+        val = int(indices[i])
+        if val != prev + 1:
+            out_starts[count] = start
+            out_ends[count] = prev
+            count += 1
+            start = val
+        prev = val
+    out_starts[count] = start
+    out_ends[count] = prev
+    return count + 1
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def direction_intervals(
+    codes,
+    lane_ids,
+    run_starts,
+    run_ends,
+    out_dir,
+    out_start,
+    out_end,
+    out_conn_start,
+    out_conn_count,
+    out_conn_lanes,
+):
+    """Contiguous same-direction connector intervals inside valid runs."""
+    count = 0
+    conn_total = 0
+    n_runs = run_starts.shape[0]
+    for r in range(n_runs):
+        t = int(run_starts[r])
+        run_end = int(run_ends[r])
+        while t <= run_end:
+            d = codes[t]
+            if d == 0:
+                t += 1
+                continue
+            a = t
+            while t <= run_end and codes[t] == d:
+                t += 1
+            b = t - 1
+            out_dir[count] = d
+            out_start[count] = a
+            out_end[count] = b
+            out_conn_start[count] = conn_total
+            n_conn = 0
+            for k in range(a, b + 1):
+                lid = lane_ids[k]
+                found = False
+                for c in range(n_conn):
+                    if out_conn_lanes[conn_total + c] == lid:
+                        found = True
+                        break
+                if not found:
+                    out_conn_lanes[conn_total + n_conn] = lid
+                    n_conn += 1
+            out_conn_count[count] = n_conn
+            conn_total += n_conn
+            count += 1
+    return count, conn_total
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def trailing_below_count(steps, values, threshold):
+    """Number of trailing entries of ``steps`` whose value is finite and below threshold."""
+    count = 0
+    for i in range(steps.shape[0] - 1, -1, -1):
+        v = values[steps[i]]
+        if np.isfinite(v) and v < threshold:
+            count += 1
+        else:
+            break
+    return count
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def clip_polyline_near(
+    points_a,
+    points_b,
+    limit,
+    out_points,
+    out_piece_start,
+    out_piece_end,
+):
+    """Keep the connected segments of A within ``limit`` of polyline B.
+
+    Returns ``(point_count, piece_count)``; each piece is a contiguous run of
+    kept segments written to ``out_points``.
+    """
+    na = points_a.shape[0]
+    nb = points_b.shape[0]
+    if na < 2 or nb < 2:
+        return 0, 0
+    count = 0
+    pieces = 0
+    in_piece = False
+    for i in range(na - 1):
+        ax = points_a[i, 0]
+        ay = points_a[i, 1]
+        bx = points_a[i + 1, 0]
+        by = points_a[i + 1, 1]
+        aminx = min(ax, bx)
+        amaxx = max(ax, bx)
+        aminy = min(ay, by)
+        amaxy = max(ay, by)
+        near = False
+        for j in range(nb - 1):
+            cx = points_b[j, 0]
+            cy = points_b[j, 1]
+            dx = points_b[j + 1, 0]
+            dy = points_b[j + 1, 1]
+            if (
+                aminx > max(cx, dx) + limit
+                or min(cx, dx) > amaxx + limit
+                or aminy > max(cy, dy) + limit
+                or min(cy, dy) > amaxy + limit
+            ):
+                continue
+            if _segment_segment_distance(ax, ay, bx, by, cx, cy, dx, dy) <= limit:
+                near = True
+                break
+        if near:
+            if not in_piece:
+                out_piece_start[pieces] = count
+                in_piece = True
+            if count == 0 or ax != out_points[count - 1, 0] or ay != out_points[count - 1, 1]:
+                out_points[count, 0] = ax
+                out_points[count, 1] = ay
+                count += 1
+            if bx != out_points[count - 1, 0] or by != out_points[count - 1, 1]:
+                out_points[count, 0] = bx
+                out_points[count, 1] = by
+                count += 1
+        elif in_piece:
+            out_piece_end[pieces] = count
+            pieces += 1
+            in_piece = False
+    if in_piece:
+        out_piece_end[pieces] = count
+        pieces += 1
+    return count, pieces
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_match_emissions(
+    pts_valid,
+    h_valid,
+    cand_mask,
+    union_idx,
+    seg_s0,
+    seg_vec,
+    seg_l2,
+    seg_unit,
+    seg_cum_start,
+    seg_len,
+    seg_heading,
+    lane_seg_start,
+    lane_seg_count,
+    lane_own_turn,
+    obs_delta,
+    radius,
+    sigma_d_turn,
+    sigma_d_straight,
+    sigma_h_turn,
+    sigma_h_straight,
+    turn_lane_angle,
+    turn_sign_penalty,
+    turn_sign_min_lane,
+    turn_sign_min_obs,
+    pi,
+    two_pi,
+    lane_emit,
+    out_s,
+    out_d,
+    out_herr,
+):
+    """Project candidate (time, lane) pairs and fill HMM emissions."""
+    t_count = pts_valid.shape[0]
+    u_count = cand_mask.shape[1]
+    for u in range(u_count):
+        dense = union_idx[u]
+        cnt = lane_seg_count[dense]
+        if cnt <= 0:
+            continue
+        start = lane_seg_start[dense]
+        own = lane_own_turn[dense]
+        turning = abs(own) >= turn_lane_angle
+        sigma_d = sigma_d_turn if turning else sigma_d_straight
+        sigma_h = sigma_h_turn if turning else sigma_h_straight
+        for t in range(t_count):
+            if not cand_mask[t, u]:
+                continue
+            px = pts_valid[t, 0]
+            py = pts_valid[t, 1]
+            best_d2 = np.inf
+            best_seg = start
+            best_t = 0.0
+            best_gx = 0.0
+            best_gy = 0.0
+            for k in range(start, start + cnt):
+                ax = seg_s0[k, 0]
+                ay = seg_s0[k, 1]
+                vx = seg_vec[k, 0]
+                vy = seg_vec[k, 1]
+                l2 = seg_l2[k]
+                if l2 < 1e-18:
+                    l2 = 1e-18
+                tt = ((px - ax) * vx + (py - ay) * vy) / l2
+                if tt < 0.0:
+                    tt = 0.0
+                elif tt > 1.0:
+                    tt = 1.0
+                gx = ax + tt * vx
+                gy = ay + tt * vy
+                dx = px - gx
+                dy = py - gy
+                d2 = dx * dx + dy * dy
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_seg = k
+                    best_t = tt
+                    best_gx = gx
+                    best_gy = gy
+            dist = np.sqrt(best_d2)
+            if not (np.isfinite(dist) and dist <= radius + 1e-6):
+                continue
+            dx = px - best_gx
+            dy = py - best_gy
+            ux = seg_unit[best_seg, 0]
+            uy = seg_unit[best_seg, 1]
+            out_s[u, t] = seg_cum_start[best_seg] + best_t * seg_len[best_seg]
+            out_d[u, t] = ux * dy - uy * dx
+            raw = h_valid[t] - seg_heading[best_seg]
+            herr = np.mod(raw + pi, two_pi) - pi
+            out_herr[u, t] = herr
+            value = -0.5 * ((dist / sigma_d) ** 2 + (herr / sigma_h) ** 2)
+            if turn_sign_penalty > 0.0:
+                delta = obs_delta[t]
+                if (
+                    abs(own) >= turn_sign_min_lane
+                    and abs(delta) >= turn_sign_min_obs
+                    and ((own > 0.0) != (delta > 0.0))
+                ):
+                    value -= turn_sign_penalty
+            lane_emit[u, t] = value
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_samples(s0, s1, lane_arr, n_per_seg, step, out_pts, out_lane, out_heading):
+    """KD-tree sample points in the same (sample index, segment index) order."""
+    n_seg = s0.shape[0]
+    count = 0
+    max_n = 0
+    for i in range(n_seg):
+        if n_per_seg[i] > max_n:
+            max_n = n_per_seg[i]
+    for k in range(max_n):
+        for i in range(n_seg):
+            n = n_per_seg[i]
+            if k >= n:
+                continue
+            frac = (k + 0.5) / n
+            ax = s0[i, 0]
+            ay = s0[i, 1]
+            bx = s1[i, 0]
+            by = s1[i, 1]
+            out_pts[count, 0] = ax + frac * (bx - ax)
+            out_pts[count, 1] = ay + frac * (by - ay)
+            out_lane[count] = lane_arr[i]
+            out_heading[count] = np.arctan2(by - ay, bx - ax)
+            count += 1
+    return count
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_crossing_pairs(
+    s0,
+    s1,
+    seg_lane_idx,
+    lane_start,
+    lane_end,
+    min_cx,
+    min_cy,
+    n_cx,
+    n_cy,
+    cell,
+    endpoint_margin,
+    out_mask,
+):
+    """Mark lane pairs whose centerline segments cross or overlap (same grid rules)."""
+    m = s0.shape[0]
+    k_lanes = lane_start.shape[0]
+    if m == 0:
+        return
+    c0x = np.empty(m, dtype=np.int64)
+    c0y = np.empty(m, dtype=np.int64)
+    c1x = np.empty(m, dtype=np.int64)
+    c1y = np.empty(m, dtype=np.int64)
+    seg_minx = np.empty(m, dtype=np.float64)
+    seg_maxx = np.empty(m, dtype=np.float64)
+    seg_miny = np.empty(m, dtype=np.float64)
+    seg_maxy = np.empty(m, dtype=np.float64)
+    for i in range(m):
+        ax = s0[i, 0]
+        ay = s0[i, 1]
+        bx = s1[i, 0]
+        by = s1[i, 1]
+        minx = min(ax, bx)
+        maxx = max(ax, bx)
+        miny = min(ay, by)
+        maxy = max(ay, by)
+        seg_minx[i] = minx
+        seg_maxx[i] = maxx
+        seg_miny[i] = miny
+        seg_maxy[i] = maxy
+        c0x[i] = int(np.floor(minx / cell)) - min_cx
+        c1x[i] = int(np.floor(maxx / cell)) - min_cx
+        c0y[i] = int(np.floor(miny / cell)) - min_cy
+        c1y[i] = int(np.floor(maxy / cell)) - min_cy
+    n_cells = n_cx * n_cy
+    offsets = np.zeros(n_cells + 1, dtype=np.int64)
+    for i in range(m):
+        for cx in range(c0x[i], c1x[i] + 1):
+            for cy in range(c0y[i], c1y[i] + 1):
+                offsets[cx * n_cy + cy + 1] += 1
+    for c in range(n_cells):
+        offsets[c + 1] += offsets[c]
+    total = int(offsets[n_cells])
+    cursor = offsets[:-1].copy()
+    cell_segs = np.empty(total, dtype=np.int64)
+    for i in range(m):
+        for cx in range(c0x[i], c1x[i] + 1):
+            for cy in range(c0y[i], c1y[i] + 1):
+                pos = cx * n_cy + cy
+                cell_segs[cursor[pos]] = i
+                cursor[pos] += 1
+    eps = 1e-9
+    for c in range(n_cells):
+        start = offsets[c]
+        end = offsets[c + 1]
+        for ii in range(start, end - 1):
+            lo = cell_segs[ii]
+            for jj in range(ii + 1, end):
+                hi = cell_segs[jj]
+                if lo == hi:
+                    continue
+                li = seg_lane_idx[lo]
+                lj = seg_lane_idx[hi]
+                if li == lj:
+                    continue
+                if (
+                    seg_minx[lo] > seg_maxx[hi] + eps
+                    or seg_minx[hi] > seg_maxx[lo] + eps
+                    or seg_miny[lo] > seg_maxy[hi] + eps
+                    or seg_miny[hi] > seg_maxy[lo] + eps
+                ):
+                    continue
+                a = lo
+                b = hi
+                if li > lj:
+                    a = hi
+                    b = lo
+                    tmp = li
+                    li = lj
+                    lj = tmp
+                flat = li * k_lanes + lj
+                if out_mask[flat]:
+                    continue
+                p0x = s0[a, 0]
+                p0y = s0[a, 1]
+                rx = s1[a, 0] - p0x
+                ry = s1[a, 1] - p0y
+                q0x = s0[b, 0]
+                q0y = s0[b, 1]
+                sx = s1[b, 0] - q0x
+                sy = s1[b, 1] - q0y
+                qmpx = q0x - p0x
+                qmpy = q0y - p0y
+                denom = rx * sy - ry * sx
+                hit = False
+                t_hit = 0.0
+                if abs(denom) > 1e-10:
+                    t = (qmpx * sy - qmpy * sx) / denom
+                    u = (qmpx * ry - qmpy * rx) / denom
+                    if t >= -eps and t <= 1.0 + eps and u >= -eps and u <= 1.0 + eps:
+                        hit = True
+                        t_hit = t
+                else:
+                    rlen2 = rx * rx + ry * ry
+                    if rlen2 < 1e-18:
+                        rlen2 = 1e-18
+                    t0 = (qmpx * rx + qmpy * ry) / rlen2
+                    t1 = ((sx + qmpx) * rx + (sy + qmpy) * ry) / rlen2
+                    lo_t = max(0.0, min(t0, t1))
+                    hi_t = min(1.0, max(t0, t1))
+                    if (hi_t - lo_t) * np.sqrt(rlen2) > 1.0:
+                        hit = True
+                        t_hit = 0.5 * (lo_t + hi_t)
+                if not hit:
+                    continue
+                ix = p0x + t_hit * rx
+                iy = p0y + t_hit * ry
+                li_idx = li
+                lj_idx = lj
+                d1 = np.sqrt(
+                    (ix - lane_start[li_idx, 0]) ** 2 + (iy - lane_start[li_idx, 1]) ** 2
+                )
+                d2 = np.sqrt(
+                    (ix - lane_end[li_idx, 0]) ** 2 + (iy - lane_end[li_idx, 1]) ** 2
+                )
+                d3 = np.sqrt(
+                    (ix - lane_start[lj_idx, 0]) ** 2 + (iy - lane_start[lj_idx, 1]) ** 2
+                )
+                d4 = np.sqrt(
+                    (ix - lane_end[lj_idx, 0]) ** 2 + (iy - lane_end[lj_idx, 1]) ** 2
+                )
+                if min(min(d1, d2), min(d3, d4)) > endpoint_margin:
+                    out_mask[flat] = True
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def lane_candidate_compact(
+    dists,
+    idxs,
+    h_valid,
+    sample_heading,
+    sample_lane_idx,
+    sample_bike,
+    exclude_bike,
+    use_gate,
+    gate_rad,
+    k_query,
+    two_pi,
+    pi,
+    dense_lane_ids,
+    out_active,
+    out_mask,
+):
+    """Candidate lanes without materialising an all-lanes mask per time step."""
+    t_len = dists.shape[0]
+    n_q = dists.shape[1]
+    k_lanes = dense_lane_ids.shape[0]
+    n_samples = sample_heading.shape[0]
+    seen = np.zeros(k_lanes, dtype=np.bool_)
+    dense = 0
+    for t in range(t_len):
+        hv = h_valid[t]
+        count = 0
+        for q in range(n_q):
+            d = dists[t, q]
+            if not np.isfinite(d):
+                continue
+            idx = idxs[t, q]
+            if idx < 0 or idx >= n_samples:
+                continue
+            keep = True
+            if use_gate:
+                sh = sample_heading[idx]
+                if np.isfinite(sh):
+                    diff = hv - sh
+                    wrapped = (diff + pi) % two_pi - pi
+                    if abs(wrapped) > gate_rad:
+                        keep = False
+            if not keep:
+                continue
+            count += 1
+            li = sample_lane_idx[idx]
+            if li >= 0 and not (exclude_bike and sample_bike[idx]):
+                seen[li] = True
+        if count >= k_query:
+            dense = 1
+    count_active = 0
+    for li in range(k_lanes):
+        if seen[li]:
+            out_active[count_active] = li
+            count_active += 1
+    if count_active > 1:
+        ids = np.empty(count_active, dtype=np.int64)
+        for u in range(count_active):
+            ids[u] = dense_lane_ids[out_active[u]]
+        order = np.argsort(ids)
+        tmp = np.empty(count_active, dtype=np.int64)
+        for u in range(count_active):
+            tmp[u] = out_active[u]
+        for u in range(count_active):
+            out_active[u] = tmp[order[u]]
+    mapping = np.full(k_lanes, -1, dtype=np.int64)
+    for u in range(count_active):
+        mapping[out_active[u]] = u
+    for t in range(t_len):
+        hv = h_valid[t]
+        for q in range(n_q):
+            d = dists[t, q]
+            if not np.isfinite(d):
+                continue
+            idx = idxs[t, q]
+            if idx < 0 or idx >= n_samples:
+                continue
+            if use_gate:
+                sh = sample_heading[idx]
+                if np.isfinite(sh):
+                    diff = hv - sh
+                    wrapped = (diff + pi) % two_pi - pi
+                    if abs(wrapped) > gate_rad:
+                        continue
+            li = sample_lane_idx[idx]
+            if li < 0 or (exclude_bike and sample_bike[idx]):
+                continue
+            u = mapping[li]
+            if u >= 0:
+                out_mask[t, u] = True
+    return dense, count_active
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def first_moving_heading(valid, xy, vel, heading, min_speed):
+    """First finite heading at a moving step, or the first finite heading."""
+    n = valid.shape[0]
+    first_h = np.nan
+    for t in range(n):
+        if not valid[t]:
+            continue
+        if not (np.isfinite(xy[t, 0]) and np.isfinite(xy[t, 1])):
+            continue
+        h = heading[t]
+        if not np.isfinite(h):
+            continue
+        if first_h != first_h:
+            first_h = h
+        vx = vel[t, 0]
+        vy = vel[t, 1]
+        speed = np.sqrt(vx * vx + vy * vy)
+        if np.isfinite(speed) and speed >= min_speed:
+            return float(h)
+    return float(first_h)
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def polyline_polygon_intersects(points, verts, offsets, signs):
+    """Whether a polyline touches or enters a polygon (including its boundary)."""
+    n_pts = points.shape[0]
+    n_rings = offsets.shape[0] - 1
+    if n_pts == 0:
+        return False
+    if _point_in_polygon(verts, offsets, signs, points[0, 0], points[0, 1]):
+        return True
+    if n_pts == 1:
+        px = points[0, 0]
+        py = points[0, 1]
+        for k in range(n_rings):
+            start = offsets[k]
+            end = offsets[k + 1]
+            if end - start < 1:
+                continue
+            for idx in range(start, end):
+                nxt = idx + 1
+                if nxt == end:
+                    nxt = start
+                if (
+                    _point_segment_distance(
+                        px, py, verts[idx, 0], verts[idx, 1], verts[nxt, 0], verts[nxt, 1]
+                    )
+                    <= 1e-12
+                ):
+                    return True
+        return False
+    for i in range(n_pts - 1):
+        ax = points[i, 0]
+        ay = points[i, 1]
+        bx = points[i + 1, 0]
+        by = points[i + 1, 1]
+        for k in range(n_rings):
+            start = offsets[k]
+            end = offsets[k + 1]
+            if end - start < 1:
+                continue
+            for idx in range(start, end):
+                nxt = idx + 1
+                if nxt == end:
+                    nxt = start
+                if _segments_intersect(
+                    ax, ay, bx, by, verts[idx, 0], verts[idx, 1], verts[nxt, 0], verts[nxt, 1]
+                ):
+                    return True
+    return False
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def run_approach_heading(speeds, heading, steps, min_speed):
+    """Heading at the first moving finite step, else the first finite heading."""
+    n = steps.shape[0]
+    first_h = np.nan
+    for i in range(n):
+        t = steps[i]
+        h = heading[t]
+        if not np.isfinite(h):
+            continue
+        if first_h != first_h:
+            first_h = h
+        sp = speeds[t]
+        if np.isfinite(sp) and sp >= min_speed:
+            return float(h)
+    return float(first_h)
+
+
+@njit(cache=True, parallel=False, fastmath=False)
+def relative_progress_degrees(heading, steps, approach_heading, pi, two_pi, out):
+    """Degrees of unwrapped heading relative to the approach heading."""
+    n = steps.shape[0]
+    if n == 0:
+        return 0
+    correction = 0.0
+    prev = 0.0
+    for i in range(n):
+        t = steps[i]
+        wrapped = heading[t] - approach_heading
+        wrapped = (wrapped + pi) % two_pi - pi
+        if i > 0:
+            delta = wrapped - prev
+            if delta > pi:
+                correction -= two_pi
+            elif delta < -pi:
+                correction += two_pi
+        out[i] = (wrapped + correction) * 57.29577951308232
+        prev = wrapped
+    return n
+
 @njit(cache=True, parallel=False, fastmath=False)
 def polyline_tangents_prepared(seg, seg_len, cum, total, s_values, out_x, out_y, out_valid):
     """Unit tangents at each arclength, matching geometry.polyline_tangent."""
