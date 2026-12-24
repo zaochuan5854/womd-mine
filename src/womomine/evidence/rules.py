@@ -879,31 +879,33 @@ def waited(side: SideFacts) -> Finding:
     )
 
 
-def _passage_signal_delay(
-    motion: AgentMotion,
-    timing: PairTiming,
-    passage_enter: float | None,
+def _short_pet_signal_explained(
+    late_motion: AgentMotion,
+    late_enter: float,
+    first_exit: float | None,
     cfg: EvidenceConfig,
-) -> RejectionReason | None:
-    if passage_enter is None:
-        return None
-    hi = min(N_STEPS - 1, int(np.ceil(passage_enter)))
-    window_steps = np.flatnonzero(timing.window)
-    lo = int(window_steps.min()) if window_steps.size else max(0, hi - int(round(3.0 / cfg.dt)))
-    lo = max(0, min(lo, hi))
-    steps = np.arange(lo, hi + 1)
+) -> bool:
+    """Whether a short PET was caused by recorded red holding the later side.
+
+    Only the side that entered the region later can make the gap signal-timed.
+    Its red-caused stop/deceleration must still be present at or after the
+    earlier side's actual exit minus ``short_pet_signal_margin_s``.  Stop signs
+    and a red that ended earlier do not explain why the two passed so close
+    together.
+    """
+    if first_exit is None:
+        return False
+    # Red after the later side already entered this region belongs to a later
+    # crossing, not to waiting for this one.
+    last_allowed = min(N_STEPS - 1, int(np.ceil(float(late_enter))))
+    red_hold = late_motion.causes[RejectionReason.SIGNAL] & (
+        late_motion.low | late_motion.braking
+    )
+    steps = np.flatnonzero(red_hold[: last_allowed + 1])
     if steps.size == 0:
-        return None
-    slow = (motion.low | motion.braking)[steps]
-    if not np.any(slow):
-        return None
-    sig = motion.causes[RejectionReason.SIGNAL][steps]
-    stop = motion.causes[RejectionReason.STOP_SIGN][steps]
-    if np.all(sig[slow]):
-        return RejectionReason.SIGNAL
-    if np.all(stop[slow]):
-        return RejectionReason.STOP_SIGN
-    return None
+        return False
+    margin_steps = cfg.short_pet_signal_margin_s / cfg.dt
+    return bool(float(steps[-1]) >= float(first_exit) - margin_steps - 1e-9)
 
 
 def short_pet(side: SideFacts, other_motion: AgentMotion) -> Finding:
@@ -946,20 +948,22 @@ def short_pet(side: SideFacts, other_motion: AgentMotion) -> Finding:
     opponent_pass = timing.opponent
     s_enter = subject_pass.actual_enter if subject_pass is not None else None
     o_enter = opponent_pass.actual_enter if opponent_pass is not None else None
-    rejection: RejectionReason | None = None
-    # Opponent arrival determined by a signal or stop sign first.
+    # Only recorded red holding the side that entered later until the earlier
+    # side had almost left the region can make the gap signal-timed.
     opp_motion = side.motion if side.is_opponent else other_motion
     subj_motion = other_motion if side.is_opponent else side.motion
-    opp_enter = o_enter
-    subj_enter = s_enter
-    opp_delay = _passage_signal_delay(opp_motion, timing, opp_enter, cfg)
-    subj_delay = _passage_signal_delay(subj_motion, timing, subj_enter, cfg)
-    if opp_delay is not None:
-        rejection = opp_delay
-    elif subj_delay is not None:
-        rejection = subj_delay
-    elif (subject_pass is not None and subject_pass.start_basis != "observed") or (
-        opponent_pass is not None and opponent_pass.start_basis != "observed"
+    rejection: RejectionReason | None = None
+    if s_enter is not None and o_enter is not None:
+        if o_enter <= s_enter:
+            late_motion, first_pass, late_enter = subj_motion, opponent_pass, s_enter
+        else:
+            late_motion, first_pass, late_enter = opp_motion, subject_pass, o_enter
+        first_exit = first_pass.actual_exit if first_pass is not None else None
+        if _short_pet_signal_explained(late_motion, late_enter, first_exit, cfg):
+            rejection = RejectionReason.SIGNAL
+    if rejection is None and (
+        (subject_pass is not None and subject_pass.start_basis != "observed")
+        or (opponent_pass is not None and opponent_pass.start_basis != "observed")
     ):
         rejection = RejectionReason.INFERRED_ONLY
     run = timing.conflict_runs[0] if timing.conflict_runs else (0, 0)

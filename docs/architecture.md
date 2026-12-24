@@ -305,8 +305,11 @@ summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
   待った分は残る。
 - 相手（車両・自転車）が自分の記録された赤信号で停止線の手前で止まり、主体が
   領域を出るまで動かない場合は競合にしない（`opponent_held_by_signal`）。信号は
-  歩行者に当てない。短いPETでも、双方の実際の通過がない場合、相手の到着が
-  信号・停止標識で決まっていた場合は `short_pet` を棄却する。
+  歩行者に当てない。短いPETでも、双方の実際の通過がない場合は `short_pet` を
+  棄却する。信号で説明できるのは、後に領域へ入った側が、先に入った側の実際の
+  退出の `short_pet_signal_margin_s`（0.5秒）前以降まで記録赤による停止・減速を
+  続けていた場合だけとする。それより早く終わった赤、先に入った側の赤、停止標識は
+  棄却理由にしない。
 - 歩行者の待ちは `crosswalk_signals.walk_series` が `HELD` の間は
   `pedestrian_signal` とし、信号が不明な場合は同じ横断歩道の他の歩行者や
   横断歩道に沿う車列が `pedestrian_sync_s` 以内に同時に動き出したら信号待ちと

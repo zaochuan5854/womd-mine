@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-import numpy as np
+from dataclasses import replace
 
-from womomine import synth
+import numpy as np
+import pytest
+
+from womomine import geometry, synth
 from womomine.context import ScenarioContext
 from womomine.detectors import b2
 from womomine.events import EventType, Evidence, Outcome
@@ -324,3 +327,88 @@ def test_merge_entered_by_lane_change_is_not_excluded():
     assert event.type is EventType.B2
     assert event.outcome is Outcome.WENT_FIRST
     assert [o.id for o in event.opponents] == [101]
+
+
+def _near_merge_scene(separation: float, speed: float = 2.0, s0_a: float = 34.0, s0_b: float = 34.0):
+    half = 0.5 * float(separation)
+
+    def lane(lid, points, entry=None, exit=None):
+        return Lane(
+            id=lid,
+            type=LaneType.SURFACE_STREET,
+            speed_limit_mps=11.0,
+            interpolating=False,
+            centerline=np.asarray(points, dtype=np.float32),
+            entry_lanes=list(entry or []),
+            exit_lanes=list(exit or []),
+            left_neighbors=[],
+            right_neighbors=[],
+        )
+
+    map_data = MapData(
+        lanes={
+            1: lane(1, [[-30.0, 1.75], [0.0, 1.75], [2.0, half], [10.0, half]], exit=[3]),
+            2: lane(2, [[-30.0, -1.75], [0.0, -1.75], [2.0, -half], [10.0, -half]], exit=[3]),
+            3: lane(3, [[10.0, 0.0], [80.0, 0.0]], entry=[1, 2]),
+        },
+        stop_signs=[],
+        crosswalks={},
+        driveways={},
+        road_edges=[],
+        road_lines=[],
+    )
+
+    def route(side: int) -> np.ndarray:
+        y = half if side > 0 else -half
+        return np.array(
+            [[-30.0, side * 1.75], [0.0, side * 1.75], [2.0, y], [10.0, y], [80.0, 0.0]],
+            dtype=np.float64,
+        )
+
+    builder = synth.SceneBuilder(map_data, scenario_id="near_merge_lateral")
+    builder.add_agent(route(+1), synth.constant_speed(speed), s0_a)
+    builder.add_agent(route(-1), synth.constant_speed(speed), s0_b)
+    return builder.build(sdc_index=0, ttp_indices=[0])
+
+
+def test_same_column_approach_lanes_are_not_b2_opponents():
+    # With these map lanes the two observed pre-merge paths stay 0.6 or 0.9 m
+    # apart: never 1 m apart.  Such a pair is one column, not a merge conflict.
+    for separation in (0.6, 0.9):
+        ctx = _ctx(_near_merge_scene(separation))
+        base = b2._analyze(
+            ctx,
+            replace(b2.CONFIG, min_lateral_offset_m=0.0),
+        )
+        assert len(base.events) == 1
+        assert b2.detect(ctx) == []
+
+    # Exactly 1.0 m counts as separated: the boundary pair remains an event.
+    boundary_ctx = _ctx(_near_merge_scene(1.0))
+    events = b2.detect(boundary_ctx)
+    assert len(events) == 1
+    assert events[0].type is EventType.B2
+    assert [o.id for o in events[0].opponents] == [101]
+
+
+def test_lateral_offsets_ignore_projection_beyond_route_ends_and_keep_unmeasurable():
+    route = np.array([[0.0, 0.0], [10.0, 0.0]], dtype=np.float64)
+    points = np.array(
+        [[5.0, 1.0], [5.0, -2.0], [-1.0, 0.0], [11.0, 0.0], [0.0, 2.0], [10.0, -2.0]],
+        dtype=np.float64,
+    )
+    offsets = geometry.polyline_lateral_offsets(points, route)
+    assert offsets[0] == pytest.approx(1.0)
+    assert offsets[1] == pytest.approx(2.0)
+    assert np.isnan(offsets[2]) and np.isnan(offsets[3])
+    assert offsets[4] == pytest.approx(2.0)
+    assert offsets[5] == pytest.approx(2.0)
+
+    ctx = _ctx(_near_merge_scene(0.6))
+    m0 = merges.find_merges(ctx, 0)[0]
+    m1 = merges.find_merges(ctx, 1)[0]
+    assert not b2._separate_approach_lanes(ctx, 0, m0, 1, m1, b2.CONFIG)
+    # No route segment to project onto -> no measurable point -> keep opponent.
+    no_route0 = replace(m0, route=m0.route[:1])
+    no_route1 = replace(m1, route=m1.route[:1])
+    assert b2._separate_approach_lanes(ctx, 0, no_route0, 1, no_route1, b2.CONFIG)

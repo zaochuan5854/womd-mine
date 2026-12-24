@@ -254,6 +254,53 @@ def project_polyline_many(points: Any, queries: Any) -> tuple[np.ndarray, np.nda
     return out_s, out_d, out_idx
 
 
+def polyline_lateral_offsets(points: Any, route: Any) -> np.ndarray:
+    """Perpendicular offsets of points from a polyline, NaN outside its ends.
+
+    A point whose nearest point on the polyline is the start or end vertex
+    because its projection lies beyond that end is excluded (NaN).  Points at
+    the route's own vertices or on interior segments keep their offset.
+    """
+    route_pts = np.ascontiguousarray(np.asarray(route, dtype=np.float64).reshape(-1, 2))
+    queries = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
+    out = np.full(queries.shape[0], np.nan, dtype=np.float64)
+    if route_pts.shape[0] < 2 or queries.shape[0] == 0:
+        return out
+    if not (np.isfinite(route_pts).all() and np.isfinite(queries).all()):
+        keep = np.isfinite(queries).all(axis=1)
+        if np.any(keep) and np.isfinite(route_pts).all():
+            out[keep] = polyline_lateral_offsets(queries[keep], route_pts)
+        return out
+    seg = np.diff(route_pts, axis=0)
+    seg_len = np.linalg.norm(seg, axis=1)
+    nonzero = np.flatnonzero(seg_len > 1e-12)
+    if nonzero.size == 0:
+        return out
+    total = float(np.sum(seg_len))
+    s, d, _idx = project_polyline_many(route_pts, queries)
+    good = np.isfinite(s) & np.isfinite(d)
+    tol = 1e-9
+    first_seg = int(nonzero[0])
+    last_seg = int(nonzero[-1])
+    first_vec = seg[first_seg]
+    last_vec = seg[last_seg]
+    at_start = good & (s <= 1e-9)
+    if np.any(at_start):
+        t0 = ((queries[at_start] - route_pts[first_seg]) @ first_vec) / float(seg_len[first_seg] ** 2)
+        outside_start = np.zeros_like(t0, dtype=bool)
+        outside_start[t0 < -tol] = True
+        idx = np.flatnonzero(at_start)
+        good[idx[outside_start]] = False
+    at_end = good & (s >= total - 1e-9)
+    if np.any(at_end):
+        t1 = ((queries[at_end] - route_pts[last_seg]) @ last_vec) / float(seg_len[last_seg] ** 2)
+        outside_end = t1 > 1.0 + tol
+        idx = np.flatnonzero(at_end)
+        good[idx[outside_end]] = False
+    out[good] = d[good]
+    return out
+
+
 def _polyline_sample_positions_ref(pts: np.ndarray, ss: np.ndarray) -> np.ndarray:
     if pts.shape[0] < 2:
         return np.repeat(pts[:1], ss.shape[0], axis=0)

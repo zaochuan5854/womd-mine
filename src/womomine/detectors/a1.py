@@ -599,7 +599,6 @@ def _analyze(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
                 ctx,
                 turn,
                 t_start=int(assessed.summary.t_start or 0),
-                t_decision=assessed.summary.t_decision,
             )
             if signal.control not in _EVENT_ALLOWED_SIGNAL:
                 for assessment in assessed.summary.assessments:

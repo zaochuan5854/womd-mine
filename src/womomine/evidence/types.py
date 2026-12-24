@@ -140,6 +140,12 @@ class EvidenceConfig:
     Margin and PET:
     - ``near_gap_s=3.0`` is spec 3.3 condition 3 (overlap or less than 3 s
       between the two intervals; B1-B3 may set ``short_pet_s=2.0``).
+    - ``short_pet_signal_margin_s=0.5``: a short PET is signal-timed only when
+      the later side was stopped/slowing for recorded red until at least 0.5 s
+      before the earlier side actually left the region.  Earlier release, the
+      first side's red and stop signs do not explain the PET; 0.5 s is the
+      spec's minimum conflict duration and allows only a normal reaction around
+      the earlier side's exit.
     - ``pet_grid_m=0.5`` samples the region to measure PET at the same place.
     - ``yield_overlap_s=3.0`` is spec 3.5.
     - ``stop_sign...``/``signal...`` units are seconds/metres at 10 Hz.
@@ -171,6 +177,11 @@ class EvidenceConfig:
     decel_drop_cyclist_mps: float = 1.0
     decel_drop_cyclist_ratio: float = 0.25
     pedestrian_stop_ratio: float = 0.5
+    # A red signal explains a short PET only while the later side was still
+    # held at the line until this close to the earlier side's actual exit.
+    # 0.5 s is the same scale as `min_conflict_s`: a red that ended earlier
+    # had already released both drivers before the gap could be caused by it.
+    short_pet_signal_margin_s: float = 0.5
     short_pet_s: float = 3.0
     near_gap_s: float = 3.0
     # Arriving this soon after the other has left still calls for slowing

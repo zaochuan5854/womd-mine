@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
 from womomine import geometry, synth
 from womomine.context import ScenarioContext
 from womomine.detectors import a3
 from womomine.events import ConflictLocation, EventType, Outcome
+from womomine.maneuvers.turns import TurnDirection
 from womomine.types import AgentType
 
 PED = dict(agent_type=AgentType.PEDESTRIAN, length=0.6, width=0.6)
@@ -321,3 +324,87 @@ def test_far_right_hook_cyclist_is_still_a_roadway_candidate():
     candidate, _encounter = found[0]
     assert candidate.location is ConflictLocation.ROADWAY
     assert candidate.route is not None
+
+
+def _ped_before_left_stop_scene(ped_raw_x: float):
+    b = synth.SceneBuilder(
+        synth.build_cross_intersection_map(with_stop_signs=False),
+        scenario_id="pre_stop_roadway",
+    )
+    b.add_agent(synth.route(0, "left"), synth.constant_speed(4.0), 16.0)
+    b.add_agent(
+        np.array([[ped_raw_x, -6.0], [ped_raw_x, 6.0]], dtype=np.float64),
+        synth.constant_speed(1.2),
+        0.0,
+        **PED,
+    )
+    return b.build()
+
+
+def test_roadway_region_before_stop_line_is_not_opponent():
+    # Off-crosswalk crossing in front of the approach but before the stop line.
+    before = _ped_before_left_stop_scene(-9.5)
+    ctx_before = _ctx(before)
+    assert a3.encounters(ctx_before) == []
+
+    # Without a known stop line the same geometry stays a roadway candidate.
+    turn = a3._subject_turns(ctx_before)[0][0]
+    assert turn.stop_line_xy is not None
+    places = a3._turn_places(ctx_before, 0, replace(turn, stop_line_xy=None), a3.DEFAULT_CONFIG)
+    assert [(p.location, len(p.candidates)) for p in places] == [(ConflictLocation.ROADWAY, 1)]
+
+    # The same sort of crossing just past the stop line still qualifies.
+    after = _ped_before_left_stop_scene(-4.0)
+    ctx_after = _ctx(after)
+    locations = [
+        c.location
+        for enc, _turn in a3.encounters(ctx_after)
+        for c in enc.candidates
+        if c.agent == 1
+    ]
+    assert ConflictLocation.ROADWAY in locations
+
+    # A region straddling the stop line is not wholly before it.
+    straddle = _ped_before_left_stop_scene(-5.0)
+    ctx_straddle = _ctx(straddle)
+    straddle_locations = [
+        c.location
+        for enc, _turn in a3.encounters(ctx_straddle)
+        for c in enc.candidates
+        if c.agent == 1
+    ]
+    assert ConflictLocation.ROADWAY in straddle_locations
+
+
+def test_right_hook_cyclist_region_before_stop_line_is_excluded():
+    b = synth.SceneBuilder(
+        synth.build_cross_intersection_map(with_stop_signs=False),
+        scenario_id="right_hook_stop_line",
+    )
+    b.add_agent(synth.route(0, "right"), synth.constant_speed(4.0), 20.0)
+    b.add_agent(
+        np.array([[-30.0, -3.5], [30.0, -3.5]], dtype=np.float64),
+        synth.constant_speed(4.0),
+        22.0,
+        **CYC,
+    )
+    scn = b.build()
+    ctx = _ctx(scn)
+    turns = a3._subject_turns(ctx)[0]
+    assert turns
+    turn = turns[0]
+    assert turn.direction is TurnDirection.RIGHT
+    assert a3._is_right_hook_cyclist(ctx, turn, 1, a3.DEFAULT_CONFIG)
+    before = a3._turn_places(ctx, 0, turn, a3.DEFAULT_CONFIG)
+    candidate = next(
+        c for p in before for c in p.candidates if c.agent == 1
+    )
+    region = candidate.region.reshape(-1, 2)
+    s_region, _d = geometry.polyline_arclengths(turn.route, region)
+    s_max = float(np.max(s_region[np.isfinite(s_region)]))
+    # Put the stop line at/after every point of the region: it is now wholly
+    # before the stop line and must be dropped on the right-hook path too.
+    stop_at_region = geometry.polyline_sample_positions(turn.route, np.array([s_max]))
+    shifted = replace(turn, stop_line_xy=stop_at_region[0])
+    after = a3._roadway_places(ctx, 0, shifted, set(), a3.DEFAULT_CONFIG)
+    assert all(c.agent != 1 for p in after for c in p.candidates)
