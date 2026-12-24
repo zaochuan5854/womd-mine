@@ -476,3 +476,80 @@ def test_brief_shared_road_is_a_join_even_if_the_paths_part_again():
     straight = np.array([[-40.0, 0.0], [40.0, 0.0]])
     oblique = np.array([[-40.0, -40.0 * slope], [40.0, 40.0 * slope]])
     assert regions.joining_region(ctx, 0, straight, 1, oblique) is None
+
+
+@pytest.mark.data
+def test_crossing_region_precheck_agrees_with_polygon_on_real_routes():
+    """The necessary-condition shortcut must not change any real route-pair answer."""
+    from womomine.io.cache import cache_path, load_scenario
+
+    shards = (0, 20)
+    for shard in shards:
+        if not cache_path("training", shard).exists():
+            pytest.skip(f"training cache shard {shard:05d} not available")
+    tested = 0
+    rejected = 0
+    overlapping = 0
+    cfg = regions.DEFAULT_CONFIG
+    original = regions._routes_could_overlap
+    original_pair_sweeps = regions._pair_sweeps
+
+    def full_pair_sweeps(ctx, subject, pts_s, opponent, pts_o, config):
+        sweep_s, _ = regions._sweep_for_route(ctx, subject, pts_s, config)
+        sweep_o, _ = regions._sweep_for_route(ctx, opponent, pts_o, config)
+        return sweep_s, sweep_o
+
+    try:
+        for shard in shards:
+            for idx in range(12):
+                scenario = load_scenario("training", shard, idx)
+                ctx = _ctx(scenario)
+                routes = []
+                for agent in range(len(scenario.agents.ids)):
+                    for route in regions.agent_routes(ctx, agent):
+                        if route.points.shape[0] >= 2:
+                            routes.append((agent, route.points))
+                if len(routes) < 2:
+                    continue
+                rng = np.random.default_rng(10000 + shard * 100 + idx)
+                for _ in range(14):
+                    i, j = rng.choice(len(routes), size=2, replace=False)
+                    subject, pts_s = routes[int(i)]
+                    opponent, pts_o = routes[int(j)]
+                    if subject == opponent:
+                        continue
+                    pts_s = np.asarray(pts_s, dtype=np.float64)
+                    pts_o = np.asarray(pts_o, dtype=np.float64)
+                    pre = original(ctx, subject, pts_s, opponent, pts_o)
+                    regions._routes_could_overlap = lambda *args: True
+                    regions._pair_sweeps = full_pair_sweeps
+                    try:
+                        polygon_answer = regions._crossing_region(
+                            ctx, subject, pts_s, opponent, pts_o, cfg
+                        )
+                    finally:
+                        regions._routes_could_overlap = original
+                        regions._pair_sweeps = original_pair_sweeps
+                    fast_answer = regions._crossing_region(
+                        ctx, subject, pts_s, opponent, pts_o, cfg
+                    )
+                    tested += 1
+                    if not pre:
+                        rejected += 1
+                        assert polygon_answer is None
+                    if polygon_answer is not None:
+                        overlapping += 1
+                        assert pre
+                    if fast_answer is None or polygon_answer is None:
+                        assert fast_answer is polygon_answer
+                    else:
+                        fast_poly = Polygon(fast_answer)
+                        ref_poly = Polygon(polygon_answer)
+                        assert fast_poly.symmetric_difference(ref_poly).area <= 1e-6
+                        assert abs(fast_poly.area - ref_poly.area) <= 1e-6
+    finally:
+        regions._routes_could_overlap = original
+        regions._pair_sweeps = original_pair_sweeps
+    assert tested >= 200
+    assert rejected >= 20
+    assert overlapping >= 20

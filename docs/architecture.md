@@ -157,7 +157,6 @@ class Conflict:
 - 動作の層は「何をしたか」だけを答え、理由（障害物の回避、私道への出入りなど）で結果を消さない。理由らしいものは `doubts` に書く。
 - 動作の層は、主体にも相手にも同じように使う（A1は対向車の右折を、B3は相手の車線変更を、同じ関数で調べる）。
 - 下の層は、情報を黙って捨てない。わずかに条件を満たさなかった動作は `doubts` に理由を付けて返し、進路が決まらない相手は経路を複数返す。使うかどうかは上の層が決める。
-- 種別の相手ではないが、主体が動きを変えた本当の理由かもしれないエージェント（A1の判定中の横断歩行者など）は、`Encounter.bystanders` で渡す。
 - 必要な判断がどの層にもない場合は、検出器の中に書き足さず、どの層の責務かを添えて報告する。取り決めを直すのは上流の担当者の仕事とする。
 - 速度最適化の対象と守ることは [performance.md](performance.md) に従う。
 - 依存の向きは `tests/test_layers.py` で確かめる。
@@ -251,7 +250,7 @@ def explained_by_leader(scenario, agent, interval, ...) -> bool  # 同一経路�
 ```
 assess_opponent(ctx, subject, opponent, region, *,
                 subject_route=None, opponent_route=None,
-                context_opponents=(), config=EvidenceConfig())
+                config=EvidenceConfig())
     -> OpponentAssessment
 summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
 ```

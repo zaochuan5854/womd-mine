@@ -109,6 +109,47 @@ def warmup_kernels() -> float:
                 rings, np.array([[2.0, 2.0]]), np.array([0.0]), 0.5, 0.5
             )
             geometry.points_polygon_distances(rings, np.array([[2.0, 2.0]]))
+            if hasattr(geometry, "points_polygon_nearest"):
+                geometry.points_polygon_nearest(rings, q)
+            if hasattr(geometry, "polyline_intersects_polygon"):
+                geometry.polyline_intersects_polygon(pts, rings)
+    if hasattr(geometry, "polylines_within_distance"):
+        geometry.polylines_within_distance(pts, q, 5.0)
+    if hasattr(geometry, "clip_polyline_near"):
+        geometry.clip_polyline_near(pts, q, 5.0)
+    if hasattr(geometry, "approach_heading_from_speeds"):
+        geometry.approach_heading_from_speeds(
+            np.array([1.0], dtype=np.float64),
+            np.array([0.0], dtype=np.float64),
+            np.array([0], dtype=np.int64),
+            0.3,
+        )
+        geometry.relative_progress_degrees(
+            np.array([0.0, 0.1], dtype=np.float64),
+            np.array([0, 1], dtype=np.int64),
+            0.0,
+        )
+    if hasattr(geometry, "first_moving_heading"):
+        geometry.first_moving_heading(
+            np.array([True], dtype=np.bool_),
+            np.zeros((1, 2), dtype=np.float64),
+            np.zeros((1, 2), dtype=np.float64),
+            np.zeros(1, dtype=np.float64),
+            0.3,
+        )
+    if hasattr(geometry, "consecutive_runs"):
+        geometry.consecutive_runs(np.array([0, 1, 2], dtype=np.int64))
+        geometry.direction_intervals(
+            np.array([1, 1, 0], dtype=np.int8),
+            np.array([10, 10, 10], dtype=np.int64),
+            np.array([0], dtype=np.int64),
+            np.array([2], dtype=np.int64),
+        )
+        geometry.trailing_below_count(
+            np.array([0, 1], dtype=np.int64),
+            np.array([1.0, 0.5], dtype=np.float64),
+            1.0,
+        )
     obs = np.array([[True, False, True]], dtype=np.bool_)
     xy = np.array([[[0.0, 0.0], [np.nan, np.nan], [2.0, 0.0]]], dtype=np.float32)
     h = np.array([[0.0, np.nan, 0.0]], dtype=np.float32)
@@ -125,8 +166,11 @@ def warmup_kernels() -> float:
 
     lane_scn = synth.crossing_two_vehicles()
     lane_graph = lanes.LaneGraph(lane_scn.map)
+    if lane_graph._lane_ids:
+        lane_graph.is_intersection_lane(int(lane_graph._lane_ids[0]))
     track = lanes.match_lanes(lane_scn, 0, graph=lane_graph)
     lanes.future_paths(lane_scn, lane_graph, track, 0, 0, horizon_m=5.0)
+    lanes.future_paths(lane_scn, lane_graph, track, 0, 0, horizon_m=60.0)
     return time.perf_counter() - t0
 
 

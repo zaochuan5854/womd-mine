@@ -40,10 +40,7 @@ region and the evidence that motion changed come from the shared layers:
 4. ``regions.joining_region(..., known_join=True)`` gives the short common area
    of the subject's lane-change route and the opponent's route.  ``None`` means
    no B1 conflict for that pair.
-5. Vehicles ahead of the subject in the source lane (and similar vehicles that
-   are not opponents) are handed to the evidence layer as bystanders, so a
-   leader in the old lane can explain slowing.
-6. ``encounter.assess`` applies the shared rules with ``short_pet_s=2.0``;
+5. ``encounter.assess`` applies the shared rules with ``short_pet_s=2.0``;
    only opponents with evidence become an ``Event``.
 """
 
@@ -304,58 +301,6 @@ def _candidate_for_opponent(
     return None
 
 
-def _bystanders(
-    ctx: ScenarioContext,
-    subject: int,
-    change: LaneChange,
-    candidate_agents: set[int],
-) -> tuple[OpponentCandidate, ...]:
-    """Vehicles that may explain the subject's motion other than an opponent.
-
-    Mostly the vehicle ahead in the source lane during the movement; a slow
-    vehicle there is also what ``obstacle_avoidance`` points at.
-    """
-    agents: list[int] = []
-    seen: set[int] = set(candidate_agents)
-    for t in _window_steps(change):
-        neighbours = lane_order.neighbours_in_lane(
-            ctx,
-            subject,
-            int(change.from_lane),
-            t,
-            route=change.route,
-        )
-        ahead = neighbours.ahead
-        if ahead is None:
-            continue
-        agent = int(ahead.agent)
-        if agent == subject or agent in seen:
-            continue
-        seen.add(agent)
-        agents.append(agent)
-    out: list[OpponentCandidate] = []
-    for agent in agents:
-        for route in _agent_route_points(ctx, agent, int(change.from_lane)):
-            region = regions.crossing_region(
-                ctx,
-                subject,
-                change.route,
-                agent,
-                route,
-            )
-            if region is None:
-                continue
-            out.append(
-                OpponentCandidate(
-                    agent=int(agent),
-                    region=np.asarray(region, dtype=np.float64),
-                    route=np.asarray(route, dtype=np.float64),
-                )
-            )
-            break
-    return tuple(out)
-
-
 def _minimal_encounter(subject: int, change: LaneChange, config: B1Config) -> Encounter:
     return Encounter(
         type=EventType.B1,
@@ -374,13 +319,11 @@ def _build_encounter(
     change: LaneChange,
 ) -> Encounter | None:
     candidates: list[OpponentCandidate] = []
-    candidate_agents: set[int] = set()
     for opponent in _candidate_agents(ctx, subject, change, config):
         candidate = _candidate_for_opponent(ctx, subject, change, opponent)
         if candidate is None:
             continue
         candidates.append(candidate)
-        candidate_agents.add(int(opponent))
     if not candidates:
         return None
     return Encounter(
@@ -388,7 +331,6 @@ def _build_encounter(
         subject=int(subject),
         route=np.asarray(change.route, dtype=np.float64),
         candidates=tuple(candidates),
-        bystanders=_bystanders(ctx, subject, change, candidate_agents),
         intent_source=IntentSource.OBSERVED,
         evidence_config=config.evidence,
     )

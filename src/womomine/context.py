@@ -9,6 +9,7 @@ no import is needed).
 from __future__ import annotations
 
 import dataclasses
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -16,7 +17,16 @@ import numpy as np
 
 from womomine.kinematics import InterpolationResult, interpolate_agents
 from womomine.signals import ImputedSignals, SignalView, load_imputed_signals
-from womomine.types import Scenario, subject_indices
+from womomine.types import AgentType, Scenario, subject_indices
+
+_ARRAY_KEY_CACHE: dict[int, tuple[weakref.ReferenceType[Any], tuple[Any, ...]]] = {}
+_ARRAY_KEY_CACHE_LIMIT = 512
+
+
+def _array_key_cleanup(ref: weakref.ReferenceType[Any], key: int) -> None:
+    current = _ARRAY_KEY_CACHE.get(key)
+    if current is not None and current[0] is ref:
+        _ARRAY_KEY_CACHE.pop(key, None)
 
 
 def _memo_key(value: Any) -> Any:
@@ -24,12 +34,31 @@ def _memo_key(value: Any) -> Any:
 
     Arrays are keyed by their shape, dtype and bytes so two equal arrays with
     different identities share a cached answer, and changed contents never do.
+    A read-only array cannot change, so its key (and the hash of its bytes) is
+    remembered for the array's lifetime and not rebuilt on every lookup.
     Lists/tuples/dicts are normalised recursively; other hashable values
     (including frozen config dataclasses) are kept as they are.
     """
     if isinstance(value, np.ndarray):
+        writable = bool(value.flags.writeable)
+        cache_key = id(value)
+        if not writable:
+            hit = _ARRAY_KEY_CACHE.get(cache_key)
+            if hit is not None and hit[0]() is value:
+                return hit[1]
         arr = np.ascontiguousarray(value)
-        return ("ndarray", arr.dtype.str, arr.shape, arr.tobytes())
+        result = ("ndarray", arr.dtype.str, arr.shape, arr.tobytes())
+        if not writable:
+            if len(_ARRAY_KEY_CACHE) >= _ARRAY_KEY_CACHE_LIMIT:
+                _ARRAY_KEY_CACHE.clear()
+            try:
+                ref = weakref.ref(
+                    value, lambda r, k=cache_key: _array_key_cleanup(r, k)
+                )
+            except TypeError:  # pragma: no cover - ndarray normally supports weakrefs
+                return result
+            _ARRAY_KEY_CACHE[cache_key] = (ref, result)
+        return result
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, tuple):
@@ -177,7 +206,9 @@ class ScenarioContext:
         else:
             from womomine import lanes  # lazy: other work stream
 
-            track = lanes.match_lanes(self.scenario, idx, graph=self.lane_graph)
+            track = lanes.match_lanes(
+                self.scenario, idx, graph=self.lane_graph, interp=self.interp
+            )
         self._lane_tracks[idx] = track
         return track
 
@@ -205,8 +236,14 @@ class ScenarioContext:
         if key not in self._future_paths:
             from womomine import lanes
 
+            agent_type = int(self.scenario.agents.types[key[0]])
+            track = (
+                self.lane_track(key[0])
+                if agent_type in (int(AgentType.VEHICLE), int(AgentType.CYCLIST))
+                else None
+            )
             self._future_paths[key] = lanes.future_paths(
-                self.scenario, self.lane_graph, self.lane_track(key[0]), key[0], key[1]
+                self.scenario, self.lane_graph, track, key[0], key[1], interp=self.interp
             )
         return self._future_paths[key]
 

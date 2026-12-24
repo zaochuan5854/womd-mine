@@ -1,7 +1,7 @@
 """A1: left turn with an oncoming straight or right-turning vehicle.
 
 The detector answers only "who turns left here, and which oncoming vehicle can
-be the opponent (and who else may explain the subject's motion)".  Turns, routes,
+be the opponent".  Turns, routes,
 regions, evidence, signal control and event assembly come from the shared
 layers described in ``docs/architecture.md``.
 """
@@ -61,15 +61,10 @@ class A1Config:
     subject turn connector.  The shared turn route extends 15 m past the
     connector, so 25 m covers the junction and that exit stretch while keeping
     an unrelated crossing on the approach out.
-
-    ``bystander_min_heading_diff_deg``: vehicles travelling in nearly the same
-    direction as the subject are leaders/followers (handled by the shared
-    evidence layer), not bystanders; this threshold removes them.
     """
 
     opposite_min_deg: float = 150.0
     junction_near_m: float = 25.0
-    bystander_min_heading_diff_deg: float = 30.0
     evidence_config: EvidenceConfig = EVIDENCE_CONFIG
 
 
@@ -93,13 +88,6 @@ def _angle_difference_deg(a: float, b: float) -> float:
     return float(abs(np.degrees(_wrap_angle(float(a) - float(b)))))
 
 
-def _valid_steps(ctx: ScenarioContext, agent: int) -> np.ndarray:
-    interp = ctx.interp
-    valid = np.asarray(interp.valid[agent], dtype=bool)
-    finite = np.isfinite(interp.xy[agent]).all(axis=1) & np.isfinite(interp.heading[agent])
-    return np.flatnonzero(valid & finite)
-
-
 def _lane_end_heading(ctx: ScenarioContext, lane_id: int) -> float | None:
     lane = ctx.scenario.map.lanes.get(int(lane_id))
     if lane is None:
@@ -114,35 +102,17 @@ def _lane_end_heading(ctx: ScenarioContext, lane_id: int) -> float | None:
 
 def _observed_heading(ctx: ScenarioContext, agent: int) -> float | None:
     interp = ctx.interp
-    steps = _valid_steps(ctx, agent)
-    if steps.size == 0:
-        return None
-    vel = np.asarray(interp.vel[agent, steps], dtype=np.float64)
-    speeds = np.linalg.norm(vel, axis=1)
-    for idx, t in enumerate(steps.tolist()):
-        if np.isfinite(speeds[idx]) and speeds[idx] >= 0.3:
-            h = float(interp.heading[agent, t])
-            if np.isfinite(h):
-                return h
-    for t in steps.tolist():
-        h = float(interp.heading[agent, t])
-        if np.isfinite(h):
-            return h
-    return None
+    h = geometry.first_moving_heading(
+        interp.valid[agent],
+        interp.xy[agent],
+        interp.vel[agent],
+        interp.heading[agent],
+        0.3,
+    )
+    return float(h) if np.isfinite(h) else None
 
 
-def _approach_heading(
-    ctx: ScenarioContext, agent: int, turns: list[Turn] | None = None
-) -> float | None:
-    """Travel direction before entering the junction.
-
-    A clear turn's own approach heading wins.  Otherwise the first moving
-    observed heading is used, unless the first lane in the lane track is
-    already an intersection connector: then that heading may already be in
-    the turn, so the first non-intersection lane's end heading is used.
-    """
-    if turns:
-        return float(turns[0].approach_heading)
+def _compute_base_approach_heading(ctx: ScenarioContext, agent: int) -> float | None:
     observed = _observed_heading(ctx, agent)
     track = ctx.lane_track(agent)
     graph = ctx.lane_graph
@@ -171,6 +141,30 @@ def _approach_heading(
     return observed
 
 
+def _base_approach_heading(ctx: ScenarioContext, agent: int) -> float | None:
+    idx = int(agent)
+    return ctx.memo(
+        ("detectors.a1.approach_heading", idx),
+        lambda: _compute_base_approach_heading(ctx, idx),
+    )
+
+
+def _approach_heading(
+    ctx: ScenarioContext, agent: int, turns: list[Turn] | None = None
+) -> float | None:
+    """Travel direction before entering the junction.
+
+    A clear turn's own approach heading wins.  Otherwise the first moving
+    observed heading is used, unless the first lane in the lane track is
+    already an intersection connector: then that heading may already be in
+    the turn, so the first non-intersection lane's end heading is used.
+    The base heading is computed once per agent in a scene.
+    """
+    if turns:
+        return float(turns[0].approach_heading)
+    return _base_approach_heading(ctx, agent)
+
+
 def _turn_connector_points(ctx: ScenarioContext, turn: Turn) -> np.ndarray:
     parts: list[np.ndarray] = []
     for raw_lid in turn.connector_lanes:
@@ -185,23 +179,46 @@ def _turn_connector_points(ctx: ScenarioContext, turn: Turn) -> np.ndarray:
     return np.vstack(parts)
 
 
+def _connector_line(ctx: ScenarioContext, turn: Turn) -> LineString | Any | None:
+    key = ("detectors.a1.connector_line", tuple(int(v) for v in turn.connector_lanes))
+    return ctx.memo(key, lambda: _build_connector_line(ctx, turn))
+
+
+def _build_connector_line(ctx: ScenarioContext, turn: Turn) -> LineString | Any | None:
+    connector = _turn_connector_points(ctx, turn)
+    if connector.shape[0] == 0:
+        return None
+    if connector.shape[0] >= 2:
+        return LineString(connector)
+    from shapely.geometry import Point
+
+    return Point(float(connector[0, 0]), float(connector[0, 1]))
+
+
+def _region_polygon(ctx: ScenarioContext, region: np.ndarray) -> Polygon:
+    return ctx.memo(
+        ("detectors.a1.region_polygon", region),
+        lambda: _build_region_polygon(region),
+    )
+
+
+def _build_region_polygon(region: np.ndarray) -> Polygon:
+    pts = np.asarray(region, dtype=np.float64).reshape(-1, 2)
+    poly = Polygon(pts)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    return poly
+
+
 def _region_near_subject_junction(
     ctx: ScenarioContext, turn: Turn, region: np.ndarray, config: A1Config
 ) -> bool:
-    connector = _turn_connector_points(ctx, turn)
-    if connector.shape[0] == 0:
+    line = _connector_line(ctx, turn)
+    if line is None:
         return True
-    poly = Polygon(np.asarray(region, dtype=np.float64).reshape(-1, 2))
-    if not poly.is_valid:
-        poly = poly.buffer(0)
+    poly = _region_polygon(ctx, region)
     if poly.is_empty:
         return False
-    if connector.shape[0] >= 2:
-        line = LineString(connector)
-    else:
-        from shapely.geometry import Point
-
-        line = Point(float(connector[0, 0]), float(connector[0, 1]))
     return float(poly.distance(line)) <= config.junction_near_m + 1e-9
 
 
@@ -267,6 +284,23 @@ def _region_for_option(
     return regions.crossing_region(ctx, subject, subject_route, opponent, option.points)
 
 
+def _observed_sweep(
+    ctx: ScenarioContext,
+    opponent: int,
+    points: np.ndarray,
+    length: float,
+) -> Polygon | None:
+    sample_step = 0.5
+    count = max(2, int(np.ceil(length / sample_step)) + 1)
+    ss = np.linspace(0.0, length, count)
+    sample_points = geometry.polyline_sample_positions(points, ss)
+    sample_points = geometry.polyline_dedupe(sample_points, 1e-9)
+    if sample_points.shape[0] < 2:
+        return None
+    length_m, width_m = geometry.agent_size(ctx.scenario.agents, int(opponent))
+    return geometry.swept_path(sample_points, 0.5 * length_m, 0.5 * width_m)
+
+
 def _observed_part_reaches_region(
     ctx: ScenarioContext,
     opponent: int,
@@ -276,36 +310,28 @@ def _observed_part_reaches_region(
     length = float(np.clip(option.observed_length, 0.0, geometry.polyline_length(option.points)))
     if length <= 1e-6:
         return False
-    sample_step = 0.5
-    count = max(2, int(np.ceil(length / sample_step)) + 1)
-    ss = np.linspace(0.0, length, count)
-    sample_points = geometry.polyline_sample_positions(option.points, ss)
-    keep = [0]
-    for i in range(1, len(sample_points)):
-        if float(np.linalg.norm(sample_points[i] - sample_points[keep[-1]])) > 1e-9:
-            keep.append(i)
-    sample_points = sample_points[keep]
-    if sample_points.shape[0] < 2:
-        return False
-    length_m, width_m = geometry.agent_size(ctx.scenario.agents, int(opponent))
-    sweep = geometry.swept_path(sample_points, 0.5 * length_m, 0.5 * width_m)
+    sweep = ctx.memo(
+        (
+            "detectors.a1.observed_sweep",
+            int(opponent),
+            option.points,
+            length,
+        ),
+        lambda: _observed_sweep(ctx, int(opponent), option.points, length),
+    )
     if sweep is None:
         return False
-    poly = Polygon(np.asarray(region, dtype=np.float64).reshape(-1, 2))
-    if not poly.is_valid:
-        poly = poly.buffer(0)
+    poly = _region_polygon(ctx, region)
     if poly.is_empty:
         return False
     return float(sweep.intersection(poly).area) > 1e-3
 
 
-def _region_progress(subject_route: np.ndarray, region: np.ndarray) -> float:
+def _region_progress(ctx: ScenarioContext, subject_route: np.ndarray, region: np.ndarray) -> float:
     pts = np.asarray(region, dtype=np.float64).reshape(-1, 2)
     if pts.shape[0] == 0:
         return float("inf")
-    poly = Polygon(pts)
-    if not poly.is_valid:
-        poly = poly.buffer(0)
+    poly = _region_polygon(ctx, region)
     if poly.is_empty:
         return float("inf")
     centroid = poly.centroid
@@ -344,7 +370,6 @@ def _opponent_options(
     subject_turn: Turn,
     opponent: int,
     turns: list[Turn],
-    routes: list[Any],
     config: A1Config,
 ) -> tuple[list[_RouteOption] | None, list[Turn]]:
     """Candidate route options for one oncoming vehicle, or ``None`` to exclude."""
@@ -371,7 +396,7 @@ def _opponent_options(
             for t in right_turns
         ], relevant
     options: list[_RouteOption] = []
-    for route in routes:
+    for route in regions.agent_routes(ctx, opponent):
         lane_ids = tuple(int(v) for v in (route.lane_ids or ()))
         kind = _route_kind(ctx, lane_ids)
         if kind == "left":
@@ -394,7 +419,6 @@ def _select_opponent_candidate(
     subject_turn: Turn,
     opponent: int,
     turns: list[Turn],
-    routes: list[Any],
     config: A1Config,
 ) -> tuple[OpponentCandidate | None, str | None, dict[str, float | int | None] | None]:
     """Return (candidate, near_miss_condition, values)."""
@@ -405,7 +429,6 @@ def _select_opponent_candidate(
         subject_turn,
         opponent,
         turns,
-        routes,
         config,
     )
     if not options:
@@ -428,13 +451,13 @@ def _select_opponent_candidate(
     if observed:
         option, region = min(
             observed,
-            key=lambda item: _region_progress(subject_route, item[1]),
+            key=lambda item: _region_progress(ctx, subject_route, item[1]),
         )
     elif len(covered) == len(options):
         option, region = min(
             covered,
             key=lambda item: (
-                _region_progress(subject_route, item[1]),
+                _region_progress(ctx, subject_route, item[1]),
                 0 if item[0].kind == "straight" else 1,
             ),
         )
@@ -454,46 +477,6 @@ def _select_opponent_candidate(
         None,
         None,
     )
-
-
-def _bystanders(
-    ctx: ScenarioContext,
-    subject: int,
-    subject_route: np.ndarray,
-    subject_turn: Turn,
-    excluded: set[int],
-    config: A1Config,
-) -> tuple[OpponentCandidate, ...]:
-    scenario = ctx.scenario
-    agents = scenario.agents
-    result: list[OpponentCandidate] = []
-    for other in range(len(agents.ids)):
-        if other == subject or other in excluded:
-            continue
-        agent_type = int(agents.types[other])
-        if agent_type == int(AgentType.VEHICLE):
-            heading = _approach_heading(ctx, other)
-            if heading is not None and (
-                _angle_difference_deg(subject_turn.approach_heading, heading)
-                < config.bystander_min_heading_diff_deg
-            ):
-                continue
-        best: tuple[float, OpponentCandidate] | None = None
-        for route in regions.agent_routes(ctx, other):
-            region = regions.crossing_region(ctx, subject, subject_route, other, route.points)
-            if region is None:
-                continue
-            candidate = OpponentCandidate(
-                agent=int(other),
-                region=np.asarray(region, dtype=np.float64),
-                route=np.asarray(route.points, dtype=np.float64),
-            )
-            progress = _region_progress(subject_route, region)
-            if best is None or progress < best[0]:
-                best = (progress, candidate)
-        if best is not None:
-            result.append(best[1])
-    return tuple(result)
 
 
 def _minimal_encounter(subject: int, turn: Turn, config: A1Config) -> Encounter:
@@ -543,7 +526,6 @@ def _analyze(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
         for turn in clear_turns:
             subject_route = np.asarray(turn.route, dtype=np.float64)
             candidates: list[OpponentCandidate] = []
-            candidate_agents: set[int] = set()
             intent_misses: list[tuple[int, dict[str, float | int | None]]] = []
             for opponent in range(agent_count):
                 if opponent == subject:
@@ -557,12 +539,10 @@ def _analyze(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
                     turn,
                     opponent,
                     find_turns(ctx, opponent),
-                    regions.agent_routes(ctx, opponent),
                     config,
                 )
                 if candidate is not None:
                     candidates.append(candidate)
-                    candidate_agents.add(int(opponent))
                 elif condition == "opponent_intent_unknown":
                     intent_misses.append((int(opponent), values or {}))
             encounter = Encounter(
@@ -571,14 +551,6 @@ def _analyze(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
                 route=subject_route,
                 candidates=tuple(candidates),
                 intent_source=turn.intent_source,
-                bystanders=_bystanders(
-                    ctx,
-                    subject,
-                    subject_route,
-                    turn,
-                    candidate_agents,
-                    config,
-                ),
                 evidence_config=config.evidence_config,
             )
             for opponent, values in intent_misses:
@@ -591,6 +563,8 @@ def _analyze(ctx: ScenarioContext, config: A1Config) -> _AnalysisResult:
                         values,
                     )
                 )
+            if not candidates:
+                continue
             assessed = assess(ctx, encounter)
             near_misses.extend(evidence_near_misses(ctx, assessed))
             if not assessed.has_evidence:

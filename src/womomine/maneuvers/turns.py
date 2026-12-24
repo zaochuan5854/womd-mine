@@ -144,20 +144,23 @@ def _valid_steps(ctx: ScenarioContext, agent: int) -> np.ndarray:
     return np.flatnonzero(valid & finite)
 
 
+def _agent_speeds(ctx: ScenarioContext, agent: int) -> np.ndarray:
+    idx = int(agent)
+
+    def build() -> np.ndarray:
+        interp = ctx.interp
+        valid = np.asarray(interp.valid[idx], dtype=bool)
+        return np.asarray(
+            kinematics.speed(interp.vel[idx], valid), dtype=np.float64
+        )
+
+    return ctx.memo(("turns.agent_speeds", idx), build)
+
+
 def _valid_runs(steps: np.ndarray) -> list[tuple[int, int]]:
     if steps.size == 0:
         return []
-    runs: list[tuple[int, int]] = []
-    start = int(steps[0])
-    prev = start
-    for value in steps[1:].tolist():
-        value = int(value)
-        if value != prev + 1:
-            runs.append((start, prev))
-            start = value
-        prev = value
-    runs.append((start, prev))
-    return runs
+    return geometry.consecutive_runs(steps)
 
 
 def _lane_points(scenario: Scenario, lane_id: int) -> np.ndarray:
@@ -344,29 +347,75 @@ def _is_dedicated_for(ctx: ScenarioContext, lane_id: int, direction: TurnDirecti
     return exits == {TurnType.RIGHT}
 
 
-def _driveway_polygons(scenario: Scenario) -> list[Polygon]:
-    polys: list[Polygon] = []
-    for verts in scenario.map.driveways.values():
-        arr = np.asarray(verts, dtype=np.float64).reshape(-1, 2)
-        if arr.shape[0] < 3 or not np.isfinite(arr).all():
-            continue
-        poly = Polygon(arr)
-        if not poly.is_valid:
-            poly = poly.buffer(0)
-        if not poly.is_empty:
-            polys.append(poly)
-    return polys
+def _driveway_geoms(
+    ctx: ScenarioContext,
+) -> tuple[tuple[int, np.ndarray, float, float, float, float], ...]:
+    def build() -> tuple[tuple[int, np.ndarray, float, float, float, float], ...]:
+        out: list[tuple[int, np.ndarray, float, float, float, float]] = []
+        for idx, verts in enumerate(ctx.scenario.map.driveways.values()):
+            arr = np.asarray(verts, dtype=np.float64).reshape(-1, 2)
+            if arr.shape[0] < 3 or not np.isfinite(arr).all():
+                continue
+            out.append(
+                (
+                    idx,
+                    arr,
+                    float(np.min(arr[:, 0])),
+                    float(np.min(arr[:, 1])),
+                    float(np.max(arr[:, 0])),
+                    float(np.max(arr[:, 1])),
+                )
+            )
+        return tuple(out)
+
+    return ctx.memo(("turns.driveway_geoms",), build)
 
 
-def _in_driveway(polys: list[Polygon], points: np.ndarray) -> bool:
-    if not polys or len(points) == 0:
+def _build_driveway_geom(
+    arr: np.ndarray,
+) -> tuple[Polygon | None, geometry.PolygonRings | None]:
+    poly = Polygon(arr)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    if poly.is_empty:
+        return None, None
+    return poly, geometry.prepare_polygon(poly)
+
+
+def _in_driveway(
+    ctx: ScenarioContext,
+    driveways: tuple[tuple[int, np.ndarray, float, float, float, float], ...],
+    points: np.ndarray,
+) -> bool:
+    if not driveways or len(points) == 0:
         return False
-    for xy in points:
-        if not np.isfinite(xy).all():
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    finite = np.isfinite(pts).all(axis=1)
+    if not np.any(finite):
+        return False
+    valid_pts = pts[finite]
+    pminx = float(valid_pts[:, 0].min())
+    pmaxx = float(valid_pts[:, 0].max())
+    pminy = float(valid_pts[:, 1].min())
+    pmaxy = float(valid_pts[:, 1].max())
+    for idx, arr, minx, miny, maxx, maxy in driveways:
+        if pmaxx < minx or pminx > maxx or pmaxy < miny or pminy > maxy:
             continue
-        pt = Point(float(xy[0]), float(xy[1]))
-        if any(poly.covers(pt) for poly in polys):
-            return True
+        poly, rings = ctx.memo(
+            ("turns.driveway_geom", idx),
+            lambda arr=arr: _build_driveway_geom(arr),
+        )
+        if poly is None:
+            continue
+        if rings is not None:
+            distances = geometry.points_polygon_distances(rings, valid_pts)
+            if np.any(distances <= 1e-9):
+                return True
+        else:
+            for xy in valid_pts:
+                pt = Point(float(xy[0]), float(xy[1]))
+                if poly.covers(pt):
+                    return True
     return False
 
 
@@ -466,18 +515,21 @@ def _capture_route(
     interp = ctx.interp
     valid = np.asarray(interp.valid[agent], dtype=bool)
     finite = np.isfinite(interp.xy[agent]).all(axis=1)
-    obs_pts: list[np.ndarray] = []
-    last_obs_t: int | None = None
-    for t in range(int(t_first), int(run_end) + 1):
-        if bool(valid[t]) and bool(finite[t]):
-            obs_pts.append(np.asarray(interp.xy[agent, t], dtype=np.float64))
-            last_obs_t = t
-    if obs_pts:
-        observed = _dedupe_points(np.asarray(obs_pts, dtype=np.float64))
+    start_t = int(t_first)
+    end_t = int(run_end)
+    if end_t >= start_t:
+        sel = np.flatnonzero(valid[start_t : end_t + 1] & finite[start_t : end_t + 1]) + start_t
+    else:
+        sel = np.zeros(0, dtype=np.int64)
+    if sel.size:
+        obs_pts = np.asarray(interp.xy[agent, sel], dtype=np.float64)
+        last_obs_t: int | None = int(sel[-1])
+        observed = _dedupe_points(obs_pts)
         # Keep track's last observed lane if the points collapse to one point.
         if observed.shape[0] == 0:
             observed = np.asarray([obs_pts[0]], dtype=np.float64)
     else:
+        last_obs_t = None
         observed = np.zeros((0, 2), dtype=np.float64)
     observed_length = geometry.polyline_length(observed)
 
@@ -487,13 +539,10 @@ def _capture_route(
         first_connector = int(connector_lanes[0])
         last_xy = observed[-1] if observed.shape[0] else None
         last_lane = -1
-        if last_xy is not None:
-            for t in range(int(run_end), int(t_first) - 1, -1):
-                if bool(valid[t]) and bool(finite[t]):
-                    lid = int(ctx.lane_track(agent).lane_id[t])
-                    if lid >= 0 and lid in scenario.map.lanes:
-                        last_lane = lid
-                    break
+        if last_xy is not None and last_obs_t is not None:
+            lid = int(ctx.lane_track(agent).lane_id[last_obs_t])
+            if lid >= 0 and lid in scenario.map.lanes:
+                last_lane = lid
         prefix: list[int] = []
         if (
             last_lane >= 0
@@ -648,33 +697,27 @@ def _heading_series(ctx: ScenarioContext, agent: int, steps: list[int]) -> np.nd
 def _relative_progress(
     ctx: ScenarioContext, agent: int, approach_heading: float, steps: list[int]
 ) -> np.ndarray:
-    headings = _heading_series(ctx, agent, steps)
-    if headings.size == 0:
+    if not steps:
         return np.zeros(0, dtype=np.float64)
-    wrapped = _wrap_angle(headings - float(approach_heading))
-    return np.degrees(np.unwrap(wrapped))
+    return geometry.relative_progress_degrees(
+        ctx.interp.heading[agent], steps, float(approach_heading)
+    )
 
 
 def _approach_heading_outside(
-    ctx: ScenarioContext, agent: int, run_steps: list[int]
+    ctx: ScenarioContext,
+    agent: int,
+    run_steps: list[int],
+    speeds: np.ndarray | None = None,
 ) -> float | None:
     """Observed travel direction at the first moving step of the run."""
-    interp = ctx.interp
     if not run_steps:
         return None
-    steps = np.asarray(run_steps, dtype=np.int64)
-    headings = np.asarray(interp.heading[agent, steps], dtype=np.float64)
-    finite = np.isfinite(headings)
-    if not np.any(finite):
-        return None
-    valid = np.asarray(interp.valid[agent], dtype=bool)
-    speeds = np.asarray(kinematics.speed(interp.vel[agent], valid), dtype=np.float64)
-    step_speeds = speeds[steps]
-    step_speeds = np.where(np.isfinite(step_speeds), step_speeds, 0.0)
-    moving = finite & (step_speeds >= 0.3)
-    if np.any(moving):
-        return float(headings[int(np.flatnonzero(moving)[0])])
-    return float(headings[int(np.flatnonzero(finite)[0])])
+    if speeds is None:
+        speeds = _agent_speeds(ctx, agent)
+    return geometry.approach_heading_from_speeds(
+        speeds, ctx.interp.heading[agent], run_steps, 0.3
+    )
 
 
 def _approach_lane_for_interval(
@@ -719,6 +762,7 @@ def _approach_heading_for_interval(
     approach_lane: int | None,
     observed_approach: bool,
     connector_lanes: tuple[int, ...],
+    speeds: np.ndarray | None = None,
 ) -> float:
     scenario = ctx.scenario
     prior_steps = [t for t in run_steps if t < interval_start]
@@ -727,11 +771,11 @@ def _approach_heading_for_interval(
         # connector; do not let an overlapping connector overwrite it with
         # a map entry lane heading (straight traffic can be mis-assigned a
         # turn connector near the shared exit).
-        h = _approach_heading_outside(ctx, agent, prior_steps)
+        h = _approach_heading_outside(ctx, agent, prior_steps, speeds)
         if h is not None:
             return h
     if observed_approach and not prior_steps:
-        h = _approach_heading_outside(ctx, agent, run_steps)
+        h = _approach_heading_outside(ctx, agent, run_steps, speeds)
         if h is not None:
             return h
     if approach_lane is not None:
@@ -743,7 +787,7 @@ def _approach_heading_for_interval(
         h = _polyline_start_heading(pts)
         if h is not None:
             return h
-    h = _approach_heading_outside(ctx, agent, run_steps)
+    h = _approach_heading_outside(ctx, agent, run_steps, speeds)
     return float(h) if h is not None else 0.0
 
 
@@ -847,34 +891,45 @@ def _exit_lane_observed(
 # Near-miss (connector missing) detection
 
 
+def _connector_lane_geoms(
+    ctx: ScenarioContext, direction: TurnDirection
+) -> tuple[tuple[int, np.ndarray, np.ndarray, np.ndarray], ...]:
+    def build() -> tuple[tuple[int, np.ndarray, np.ndarray, np.ndarray], ...]:
+        scenario = ctx.scenario
+        graph = ctx.lane_graph
+        out: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+        wanted = _matching_turn_type(direction)
+        for raw_lid, lane in scenario.map.lanes.items():
+            lid = int(raw_lid)
+            try:
+                if not graph.is_intersection_lane(lid):
+                    continue
+                if graph.turn_type(lid) is not wanted:
+                    continue
+            except (KeyError, ValueError):
+                continue
+            pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
+            if pts.shape[0] < 2:
+                continue
+            out.append((lid, pts, np.min(pts, axis=0), np.max(pts, axis=0)))
+        return tuple(out)
+
+    return ctx.memo(("turns.connector_lane_geoms", direction.value), build)
+
+
 def _connector_geometry_near_path(
     ctx: ScenarioContext,
     turn_points: np.ndarray,
     direction: TurnDirection,
     config: TurnConfig,
 ) -> tuple[int, ...] | None:
-    scenario = ctx.scenario
-    graph = ctx.lane_graph
     if len(turn_points) == 0:
         return None
     tp_min = np.min(turn_points, axis=0)
     tp_max = np.max(turn_points, axis=0)
     margin = float(config.connector_proximity_m)
     best: tuple[float, int] | None = None
-    for lid, lane in scenario.map.lanes.items():
-        lid = int(lid)
-        try:
-            if not graph.is_intersection_lane(lid):
-                continue
-            if graph.turn_type(lid) is not _matching_turn_type(direction):
-                continue
-        except (KeyError, ValueError):
-            continue
-        pts = np.asarray(lane.centerline, dtype=np.float64).reshape(-1, 2)
-        if pts.shape[0] < 2:
-            continue
-        p_min = np.min(pts, axis=0)
-        p_max = np.max(pts, axis=0)
+    for lid, pts, p_min, p_max in _connector_lane_geoms(ctx, direction):
         if (
             p_max[0] < tp_min[0] - margin
             or p_min[0] > tp_max[0] + margin
@@ -908,6 +963,7 @@ def _observed_candidate(
     run_steps: list[int],
     next_start: int | None,
     config: TurnConfig,
+    speeds: np.ndarray | None = None,
 ) -> Turn | None:
     scenario = ctx.scenario
     sign = 1.0 if direction is TurnDirection.LEFT else -1.0
@@ -922,6 +978,7 @@ def _observed_candidate(
         approach_lane,
         observed_approach,
         connector_lanes,
+        speeds,
     )
     # Progress over the run up to the next turn interval (if any).
     segment_end = int(run[1]) if next_start is None else min(int(run[1]), int(next_start) - 1)
@@ -978,20 +1035,16 @@ def _observed_candidate(
         return None
     # Points for driveway check: near the connector / turn interval.
     cpts = _connector_points(scenario, connector_lanes)
-    check_pts: list[np.ndarray] = []
-    for t in seg_steps:
-        xy = np.asarray(ctx.interp.xy[agent, t], dtype=np.float64)
-        if interval_start <= t <= interval_end:
-            check_pts.append(xy)
-            continue
-        if cpts.shape[0] >= 2:
-            _s, d = geometry.polyline_project(cpts, xy)
-            if d <= config.driveway_check_radius_m:
-                check_pts.append(xy)
-    if check_pts:
-        drive_polys = _driveway_polygons(scenario)
-        if _in_driveway(drive_polys, np.asarray(check_pts, dtype=np.float64)):
-            return None
+    seg_arr = np.asarray(seg_steps, dtype=np.int64)
+    seg_xy = np.asarray(ctx.interp.xy[agent, seg_arr], dtype=np.float64).reshape(-1, 2)
+    inside = (seg_arr >= int(interval_start)) & (seg_arr <= int(interval_end))
+    if cpts.shape[0] >= 2 and seg_arr.size:
+        _s, dist = geometry.polyline_arclengths(cpts, seg_xy)
+        keep = inside | (dist <= config.driveway_check_radius_m)
+    else:
+        keep = inside
+    if np.any(keep) and _in_driveway(ctx, _driveway_geoms(ctx), seg_xy[keep]):
+        return None
 
     t_turn_start = _turn_start_step(seg_steps, progress, sign, config.turn_start_deg)
     exit_lane = _exit_lane_observed(ctx, agent, run_steps, interval_end)
@@ -1071,6 +1124,7 @@ def _waiting_turns(
     run: tuple[int, int],
     run_steps: list[int],
     config: TurnConfig,
+    speeds: np.ndarray | None = None,
 ) -> list[Turn]:
     scenario = ctx.scenario
     graph = ctx.lane_graph
@@ -1079,20 +1133,16 @@ def _waiting_turns(
     if not run_steps:
         return []
     last_t = int(run_steps[-1])
-    valid = np.asarray(interp.valid[agent], dtype=bool)
-    speeds = kinematics.speed(interp.vel[agent], valid)
+    if speeds is None:
+        speeds = _agent_speeds(ctx, agent)
     last_speed = float(speeds[last_t]) if np.isfinite(speeds[last_t]) else None
     if last_speed is None or last_speed >= config.wait_speed_mps:
         return []
     # Require a short slow/stop run ending at the last observed step (or a
     # full stop at the very last step).
-    slow_count = 0
-    for t in reversed(run_steps):
-        sp = float(speeds[t]) if np.isfinite(speeds[t]) else config.wait_speed_mps
-        if sp < config.wait_speed_mps:
-            slow_count += 1
-        else:
-            break
+    slow_count = geometry.trailing_below_count(
+        np.asarray(run_steps, dtype=np.int64), speeds, config.wait_speed_mps
+    )
     duration_s = max(0, slow_count - 1) * DT
     if duration_s < config.wait_min_s and last_speed >= 0.2:
         return []
@@ -1152,7 +1202,7 @@ def _waiting_turns(
 
     approach_heading = None
     if approach_lane is not None:
-        h0 = _approach_heading_outside(ctx, agent, run_steps)
+        h0 = _approach_heading_outside(ctx, agent, run_steps, speeds)
         approach_heading = h0 if h0 is not None else _lane_end_heading(scenario, approach_lane)
     if approach_heading is None and observed_connectors:
         cpts = _connector_points(scenario, observed_connectors)
@@ -1160,7 +1210,7 @@ def _waiting_turns(
         if h is not None:
             approach_heading = h
     if approach_heading is None:
-        h = _approach_heading_outside(ctx, agent, run_steps)
+        h = _approach_heading_outside(ctx, agent, run_steps, speeds)
         if h is None:
             return []
         approach_heading = h
@@ -1282,13 +1332,14 @@ def _fallback_turns(
     run: tuple[int, int],
     run_steps: list[int],
     config: TurnConfig,
+    speeds: np.ndarray | None = None,
 ) -> list[Turn]:
     """Heading turn near a map connector that the lane matcher did not assign."""
     scenario = ctx.scenario
     track = ctx.lane_track(agent)
     if len(run_steps) < 2:
         return []
-    base_heading = _approach_heading_outside(ctx, agent, run_steps)
+    base_heading = _approach_heading_outside(ctx, agent, run_steps, speeds)
     if base_heading is None:
         return []
     progress = _relative_progress(ctx, agent, base_heading, run_steps)
@@ -1363,12 +1414,14 @@ def _fallback_turns(
         ):
             aborted = True
     cpts = _connector_points(scenario, connectors)
-    check_pts = [
-        np.asarray(ctx.interp.xy[agent, t], dtype=np.float64)
-        for t in run_steps
-        if float(np.linalg.norm(np.asarray(ctx.interp.xy[agent, t]) - cpts[0])) <= 50.0
-    ]
-    if _in_driveway(_driveway_polygons(scenario), np.asarray(check_pts, dtype=np.float64)):
+    run_arr = np.asarray(run_steps, dtype=np.int64)
+    run_xy = np.asarray(ctx.interp.xy[agent, run_arr], dtype=np.float64).reshape(-1, 2)
+    if cpts.shape[0]:
+        keep = np.linalg.norm(run_xy - cpts[0], axis=1) <= 50.0
+        check_pts = run_xy[keep]
+    else:
+        check_pts = run_xy
+    if _in_driveway(ctx, _driveway_geoms(ctx), check_pts):
         return []
     if aborted:
         stage = TurnStage.ABORTED
@@ -1477,40 +1530,44 @@ def _find_turns(ctx: ScenarioContext, agent: int, cfg: TurnConfig) -> list[Turn]
     if not np.any(cap_agent):
         return []
     # Fast exit: a vehicle with no heading change and no slow end cannot turn.
-    if float(np.max(kinematics.speed(ctx.interp.vel[idx], ctx.interp.valid[idx]))) < 1.0:
+    speeds = _agent_speeds(ctx, idx)
+    if float(np.max(speeds)) < 1.0:
         return []
     track = ctx.lane_track(idx)
     lane_ids = np.asarray(track.lane_id, dtype=np.int64)
-    # Per-step connector direction label.
-    step_dir: list[TurnDirection | None] = [None] * N_STEPS
-    for t in steps.tolist():
-        lid = int(lane_ids[t])
+    # Per-step connector direction label (0 none, 1 left, 2 right), mapped
+    # once per distinct lane the track visits.
+    codes = np.zeros(N_STEPS, dtype=np.int8)
+    step_lanes = lane_ids[steps]
+    unique_lanes = np.unique(step_lanes)
+    lane_codes = np.zeros(unique_lanes.shape[0], dtype=np.int8)
+    for k, lid in enumerate(unique_lanes.tolist()):
         if lid < 0:
             continue
-        step_dir[int(t)] = _connector_direction(ctx, lid)
-    # Contiguous intervals (within a valid run) of the same connector direction.
-    intervals: list[tuple[TurnDirection, int, int, tuple[int, ...]]] = []
-    for run in valid_runs:
-        t = int(run[0])
-        run_end = int(run[1])
-        while t <= run_end:
-            d = step_dir[t]
-            if d is None:
-                t += 1
-                continue
-            a = t
-            connectors: list[int] = []
-            while t <= run_end and step_dir[t] is d:
-                lid = int(lane_ids[t])
-                if lid not in connectors:
-                    connectors.append(lid)
-                t += 1
-            b = t - 1
-            intervals.append((d, a, b, tuple(connectors)))
+        direction = _connector_direction(ctx, int(lid))
+        if direction is TurnDirection.LEFT:
+            lane_codes[k] = 1
+        elif direction is TurnDirection.RIGHT:
+            lane_codes[k] = 2
+    if unique_lanes.size:
+        codes[steps] = lane_codes[np.searchsorted(unique_lanes, step_lanes)]
+    run_starts = np.asarray([r[0] for r in valid_runs], dtype=np.int64)
+    run_ends = np.asarray([r[1] for r in valid_runs], dtype=np.int64)
+    raw_intervals = geometry.direction_intervals(codes, lane_ids, run_starts, run_ends)
+    intervals: list[tuple[TurnDirection, int, int, tuple[int, ...]]] = [
+        (
+            TurnDirection.LEFT if code == 1 else TurnDirection.RIGHT,
+            a,
+            b,
+            connectors,
+        )
+        for code, a, b, connectors in raw_intervals
+    ]
 
     results: list[Turn] = []
     for r_index, run in enumerate(valid_runs):
-        run_steps = [int(s) for s in steps.tolist() if run[0] <= int(s) <= run[1]]
+        run_mask = (steps >= run[0]) & (steps <= run[1])
+        run_steps = steps[run_mask].tolist()
         run_intervals = [
             (i, item) for i, item in enumerate(intervals) if run[0] <= item[1] <= run[1]
         ]
@@ -1530,6 +1587,7 @@ def _find_turns(ctx: ScenarioContext, agent: int, cfg: TurnConfig) -> list[Turn]
                 run_steps,
                 next_start,
                 cfg,
+                speeds,
             )
             if cand is not None:
                 run_observed.append(cand)
@@ -1538,15 +1596,18 @@ def _find_turns(ctx: ScenarioContext, agent: int, cfg: TurnConfig) -> list[Turn]
             continue
         # No observed matching connector in this run.  First try a heading
         # turn near a map connector (lane matcher missed the connector).
-        fallback = _fallback_turns(ctx, idx, run, run_steps, cfg)
+        fallback = _fallback_turns(ctx, idx, run, run_steps, cfg, speeds)
         if fallback:
             results.extend(fallback)
             continue
         # Finally, a vehicle still waiting at the end of the observation.
-        if r_index == len(valid_runs) - 1:
-            waiting = _waiting_turns(ctx, idx, run, run_steps, cfg)
-            if waiting:
-                results.extend(waiting)
+        if r_index == len(valid_runs) - 1 and run_steps:
+            last_t = int(run_steps[-1])
+            last_speed = float(speeds[last_t]) if np.isfinite(speeds[last_t]) else None
+            if last_speed is not None and last_speed < cfg.wait_speed_mps:
+                waiting = _waiting_turns(ctx, idx, run, run_steps, cfg, speeds)
+                if waiting:
+                    results.extend(waiting)
     # Merge duplicate candidates for the same physical turn (lane matching can
     # flap between overlapping connectors inside a large intersection).
     deduped: list[Turn] = []

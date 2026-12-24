@@ -76,7 +76,6 @@ def _left_encounter(
     scn,
     *,
     candidates: tuple[OpponentCandidate, ...] | None = None,
-    bystanders: tuple[OpponentCandidate, ...] = (),
     config: evidence.EvidenceConfig = evidence.DEFAULT_CONFIG,
 ) -> Encounter:
     region = _local_region(scn, synth.left_turn_conflict_point())
@@ -87,7 +86,6 @@ def _left_encounter(
         subject=0,
         route=_local_route(scn, 0, "left"),
         candidates=candidates,
-        bystanders=bystanders,
         intent_source=IntentSource.OBSERVED,
         evidence_config=config,
     )
@@ -332,72 +330,6 @@ def test_condition_near_miss_identity_and_roundtrip():
     assert near_miss_from_json(near_miss_to_json(nm)) == nm
     nm_none = condition_near_miss(ctx, encounter, None, "intent_unknown", {"dist_m": 12.5})
     assert nm_none.opponent_id is None
-
-
-def _pedestrian_left_turn_scene(*, wait_s: float, opp_s0: float):
-    b = synth.SceneBuilder(synth.build_cross_intersection_map(with_stop_signs=False))
-    b.add_agent(synth.route(0, "left"), synth.stop_then_go(6.0, 2.0, wait_s, 2.0, 6.0), 16.0)
-    b.add_agent(synth.route(2, "straight"), synth.constant_speed(8.0), opp_s0)
-    b.add_agent(
-        np.array([[7.0, -5.0], [7.0, 5.0]]),
-        synth.constant_speed(0.8),
-        0.0,
-        agent_type=synth.AgentType.PEDESTRIAN,
-        length=0.6,
-        width=0.6,
-    )
-    return b.build()
-
-
-def test_bystander_pedestrian_only_explains_stop_for_oncoming_car():
-    scn = _pedestrian_left_turn_scene(wait_s=1.5, opp_s0=-50.0)
-    ctx = _ctx(scn)
-    oncoming = OpponentCandidate(
-        1,
-        _local_region(scn, synth.left_turn_conflict_point()),
-        _local_route(scn, 2, "straight"),
-    )
-    pedestrian = OpponentCandidate(
-        2,
-        _local_region(scn, np.array([7.0, -1.75]), 1.5),
-        np.asarray([[7.0, -5.0], [7.0, 5.0]], dtype=np.float64) - scn.origin[:2],
-    )
-    with_bystander = assess(
-        ctx, _left_encounter(scn, candidates=(oncoming,), bystanders=(pedestrian,))
-    )
-    # Another waiting agent does not remove evidence for this opponent when
-    # launching would still conflict with it.
-    assert Evidence.SUBJECT_STOPPED in with_bystander.assessments[0].evidence
-    assert with_bystander.has_evidence
-    assert [o.id for o in build_event(ctx, with_bystander).opponents] == [101]
-    alone = assess(ctx, _left_encounter(scn, candidates=(oncoming,)))
-    assert Evidence.SUBJECT_STOPPED in alone.assessments[0].evidence
-
-
-def test_bystander_pedestrian_gone_evidence_for_oncoming_car_remains():
-    scn = _pedestrian_left_turn_scene(wait_s=4.5, opp_s0=-40.0)
-    ctx = _ctx(scn)
-    oncoming = OpponentCandidate(
-        1,
-        _local_region(scn, synth.left_turn_conflict_point()),
-        _local_route(scn, 2, "straight"),
-    )
-    pedestrian = OpponentCandidate(
-        2,
-        _local_region(scn, np.array([7.0, -1.75]), 1.5),
-        np.asarray([[7.0, -5.0], [7.0, 5.0]], dtype=np.float64) - scn.origin[:2],
-    )
-    assessed = assess(ctx, _left_encounter(scn, candidates=(oncoming,), bystanders=(pedestrian,)))
-    assessment = assessed.assessments[0]
-    assert Evidence.SUBJECT_STOPPED in assessment.evidence
-    assert Evidence.SUBJECT_DECEL not in assessment.evidence
-    event = build_event(ctx, assessed)
-    assert [o.id for o in event.opponents] == [101]
-    assert event.num_opponents == 1
-    without_bystander = build_event(ctx, assess(ctx, _left_encounter(scn, candidates=(oncoming,))))
-    assert event.rejected_gaps == without_bystander.rejected_gaps
-    misses = evidence_near_misses(ctx, assessed)
-    assert all(m.opponent_id != 102 for m in misses)
 
 
 def test_red_does_not_explain_a_stop_that_ends_while_still_red():

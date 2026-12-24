@@ -246,6 +246,69 @@ def _sweep_for_route(
     return poly, points
 
 
+def _buffer_pieces(
+    pieces: list[np.ndarray],
+    half_w: float,
+    config: RegionConfig,
+) -> Any | None:
+    polys: list[Polygon] = []
+    for piece in pieces:
+        poly = geometry.swept_path(piece, 0.0, float(half_w), config.path_buffer_quad_segs)
+        if poly is not None and not poly.is_empty:
+            polys.append(poly)
+    if not polys:
+        return None
+    if len(polys) == 1:
+        return polys[0]
+    return shapely.union_all(polys)
+
+
+def _pair_sweeps(
+    ctx: ScenarioContext,
+    subject: int,
+    pts_s: np.ndarray,
+    opponent: int,
+    pts_o: np.ndarray,
+    config: RegionConfig,
+) -> tuple[Any | None, Any | None]:
+    """Sweeps restricted to the parts of each path near the other path.
+
+    Parts farther than the summed half widths cannot contribute to the
+    intersection, so buffering only the near pieces gives the same overlap.
+    """
+    len_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
+    len_o, width_o = geometry.agent_size(ctx.scenario.agents, int(opponent))
+    half_w_s = 0.5 * float(width_s)
+    half_w_o = 0.5 * float(width_o)
+    ext_s = geometry.extend_path_ends(pts_s, 0.5 * float(len_s))
+    ext_o = geometry.extend_path_ends(pts_o, 0.5 * float(len_o))
+    if ext_s is None or ext_o is None:
+        return None, None
+    limit = half_w_s + half_w_o + 1e-5
+    pieces_s = geometry.clip_polyline_near(ext_s, ext_o, limit)
+    pieces_o = geometry.clip_polyline_near(ext_o, ext_s, limit)
+    if not pieces_s or not pieces_o:
+        return None, None
+    return (
+        _buffer_pieces(pieces_s, half_w_s, config),
+        _buffer_pieces(pieces_o, half_w_o, config),
+    )
+
+
+def route_sweep(
+    ctx: ScenarioContext,
+    agent: int,
+    route: np.ndarray,
+) -> object | None:
+    """Body-width sweep polygon of one route (shared cache with crossing regions)."""
+    cfg = DEFAULT_CONFIG
+    pts = geometry.route_points(route)
+    if pts is None:
+        return None
+    sweep, _ = _sweep_for_route(ctx, int(agent), pts, cfg)
+    return sweep
+
+
 def crossing_region(
     ctx: ScenarioContext,
     subject: int,
@@ -292,11 +355,47 @@ def _route_sweep_bounds(
     )
 
 
+def _route_sweep_bounds_cached(
+    ctx: ScenarioContext,
+    agent: int,
+    points: np.ndarray,
+    config: RegionConfig,
+) -> tuple[float, float, float, float] | None:
+    return ctx.memo(
+        ("regions.sweep_bounds", int(agent), points, config),
+        lambda: _route_sweep_bounds(ctx, int(agent), points, config),
+    )
+
+
 def _bounds_overlap(
     a: tuple[float, float, float, float],
     b: tuple[float, float, float, float],
 ) -> bool:
     return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
+
+
+def _routes_could_overlap(
+    ctx: ScenarioContext,
+    subject: int,
+    pts_s: np.ndarray,
+    opponent: int,
+    pts_o: np.ndarray,
+) -> bool:
+    """Necessary condition for two body-width swept paths to overlap.
+
+    The sweeps extend each path by half a body length at both ends and buffer
+    it by half the body width.  If the extended polylines are farther apart
+    than the summed half widths, the buffers cannot intersect; pairs that are
+    close enough are left to the exact polygon intersection.
+    """
+    length_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
+    length_o, width_o = geometry.agent_size(ctx.scenario.agents, int(opponent))
+    ext_s = geometry.extend_path_ends(pts_s, 0.5 * float(length_s))
+    ext_o = geometry.extend_path_ends(pts_o, 0.5 * float(length_o))
+    if ext_s is None or ext_o is None:
+        return False
+    margin = 0.5 * (float(width_s) + float(width_o)) + 1e-6
+    return geometry.polylines_within_distance(ext_s, ext_o, margin)
 
 
 def _crossing_region(
@@ -307,16 +406,17 @@ def _crossing_region(
     pts_o: np.ndarray,
     cfg: RegionConfig,
 ) -> np.ndarray | None:
-    bounds_s = _route_sweep_bounds(ctx, subject, pts_s, cfg)
-    bounds_o = _route_sweep_bounds(ctx, opponent, pts_o, cfg)
+    bounds_s = _route_sweep_bounds_cached(ctx, subject, pts_s, cfg)
+    bounds_o = _route_sweep_bounds_cached(ctx, opponent, pts_o, cfg)
     if (
         bounds_s is None
         or bounds_o is None
         or not _bounds_overlap(bounds_s, bounds_o)
     ):
         return None
-    sweep_s, _ = _sweep_for_route(ctx, subject, pts_s, cfg)
-    sweep_o, _ = _sweep_for_route(ctx, opponent, pts_o, cfg)
+    if not _routes_could_overlap(ctx, subject, pts_s, opponent, pts_o):
+        return None
+    sweep_s, sweep_o = _pair_sweeps(ctx, subject, pts_s, opponent, pts_o, cfg)
     if sweep_s is None or sweep_o is None:
         return None
     common = shapely.make_valid(sweep_s.intersection(sweep_o))
@@ -699,16 +799,17 @@ def _joining_region(
     known_join: bool,
     cfg: RegionConfig,
 ) -> np.ndarray | None:
-    bounds_s = _route_sweep_bounds(ctx, subject, pts_s, cfg)
-    bounds_o = _route_sweep_bounds(ctx, opponent, pts_o, cfg)
+    bounds_s = _route_sweep_bounds_cached(ctx, subject, pts_s, cfg)
+    bounds_o = _route_sweep_bounds_cached(ctx, opponent, pts_o, cfg)
     if (
         bounds_s is None
         or bounds_o is None
         or not _bounds_overlap(bounds_s, bounds_o)
     ):
         return None
-    sweep_s, _ = _sweep_for_route(ctx, subject, pts_s, cfg)
-    sweep_o, _ = _sweep_for_route(ctx, opponent, pts_o, cfg)
+    if not _routes_could_overlap(ctx, subject, pts_s, opponent, pts_o):
+        return None
+    sweep_s, sweep_o = _pair_sweeps(ctx, subject, pts_s, opponent, pts_o, cfg)
     if sweep_s is None or sweep_o is None:
         return None
     len_s, width_s = geometry.agent_size(ctx.scenario.agents, int(subject))
@@ -793,6 +894,26 @@ def crosswalk_region(
     )
 
 
+def _crosswalk_polygon(ctx: ScenarioContext, crosswalk_id: int) -> Polygon | None:
+    cid = int(crosswalk_id)
+
+    def build() -> Polygon | None:
+        raw = ctx.scenario.map.crosswalks.get(cid)
+        if raw is None:
+            return None
+        coords = np.asarray(raw, dtype=np.float64).reshape(-1, 2)
+        if coords.shape[0] < 3 or not np.isfinite(coords).all():
+            return None
+        crosswalk = shapely.make_valid(Polygon(coords))
+        if not isinstance(crosswalk, Polygon) or crosswalk.is_empty or crosswalk.area <= 0.0:
+            crosswalk = geometry.largest_polygon(crosswalk)
+        if crosswalk is None or crosswalk.is_empty or crosswalk.area <= 0.0:
+            return None
+        return crosswalk
+
+    return ctx.memo(("regions.crosswalk_polygon", cid), build)
+
+
 def _crosswalk_region(
     ctx: ScenarioContext,
     crosswalk_id: int,
@@ -800,28 +921,15 @@ def _crosswalk_region(
     pts: np.ndarray,
     cfg: RegionConfig,
 ) -> np.ndarray | None:
-    raw = ctx.scenario.map.crosswalks.get(int(crosswalk_id))
-    if raw is None:
+    crosswalk = _crosswalk_polygon(ctx, crosswalk_id)
+    if crosswalk is None:
         return None
-    coords = np.asarray(raw, dtype=np.float64).reshape(-1, 2)
-    if coords.shape[0] < 3 or not np.isfinite(coords).all():
-        return None
-    bounds = _route_sweep_bounds(ctx, subject, pts, cfg)
+    bounds = _route_sweep_bounds_cached(ctx, subject, pts, cfg)
     if bounds is None:
         return None
-    cw_bounds = (
-        float(np.min(coords[:, 0])),
-        float(np.min(coords[:, 1])),
-        float(np.max(coords[:, 0])),
-        float(np.max(coords[:, 1])),
-    )
+    cw_bounds = tuple(float(v) for v in crosswalk.bounds)
     if not _bounds_overlap(bounds, cw_bounds):
         return None
-    crosswalk = shapely.make_valid(Polygon(coords))
-    if not isinstance(crosswalk, Polygon) or crosswalk.is_empty or crosswalk.area <= 0.0:
-        crosswalk = geometry.largest_polygon(crosswalk)
-        if crosswalk is None:
-            return None
     sweep, _ = _sweep_for_route(ctx, subject, pts, cfg)
     if sweep is None:
         return None

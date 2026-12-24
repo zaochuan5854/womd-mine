@@ -1323,7 +1323,7 @@ def extend_path_ends(points: np.ndarray, half_l: float) -> np.ndarray | None:
 # caller's points array is released, so nothing survives a finished scene.
 _SWEPT_CACHE: dict[
     tuple[int, tuple[int, ...], float, float, int],
-    tuple[weakref.ReferenceType[Any], bytes, Polygon],
+    tuple[weakref.ReferenceType[Any], bytes | None, bool, Polygon],
 ] = {}
 _SWEPT_CACHE_LIMIT = 128
 
@@ -1357,10 +1357,15 @@ def swept_path(
     key = (id(pts), pts.shape, float(half_l), float(half_w), int(quad_segs))
     payload: bytes | None = None
     if cacheable:
-        payload = pts.tobytes()
         hit = _SWEPT_CACHE.get(key)
-        if hit is not None and hit[0]() is pts and hit[1] == payload:
-            return hit[2]
+        if hit is not None and hit[0]() is pts:
+            if hit[2] and not pts.flags.writeable:
+                return hit[3]
+            payload = pts.tobytes()
+            if hit[1] == payload:
+                return hit[3]
+        elif pts.flags.writeable:
+            payload = pts.tobytes()
     extended = extend_path_ends(pts, float(half_l))
     if extended is None:
         return None
@@ -1377,11 +1382,13 @@ def swept_path(
     if cacheable and result is not None:
         if len(_SWEPT_CACHE) >= _SWEPT_CACHE_LIMIT:
             _SWEPT_CACHE.clear()
+        readonly = not bool(pts.flags.writeable)
+        stored_payload = None if readonly else payload
         try:
             ref = weakref.ref(pts, lambda r, k=key: _swept_cache_cleanup(r, k))
         except TypeError:  # pragma: no cover - defensive
             return result
-        _SWEPT_CACHE[key] = (ref, payload, result)
+        _SWEPT_CACHE[key] = (ref, stored_payload, readonly, result)
     return result
 
 
@@ -1477,3 +1484,172 @@ def route_points(route: Any) -> np.ndarray | None:
             return result
         _ROUTE_POINTS_CACHE[cache_key] = (ref, stored)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Selection-stage helpers (perf-select): route separation and polygon nearest
+
+
+def polylines_within_distance(points_a: Any, points_b: Any, max_distance: float) -> bool:
+    """Whether two polylines come within ``max_distance`` of each other.
+
+    Non-finite input returns ``True`` (the caller must not reject on it).
+    """
+    a = np.ascontiguousarray(np.asarray(points_a, dtype=np.float64).reshape(-1, 2))
+    b = np.ascontiguousarray(np.asarray(points_b, dtype=np.float64).reshape(-1, 2))
+    if a.shape[0] == 0 or b.shape[0] == 0:
+        return False
+    dist = float(max_distance)
+    if not (np.isfinite(dist) and np.isfinite(a).all() and np.isfinite(b).all()):
+        return True
+    return bool(kernels.polylines_within_distance(a, b, dist))
+
+
+def points_polygon_nearest(
+    rings: PolygonRings, points: Any
+) -> tuple[np.ndarray, np.ndarray]:
+    """Distance from points to a polygon and their nearest boundary points."""
+    pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
+    n = pts.shape[0]
+    dist = np.empty(n, dtype=np.float64)
+    nx = np.empty(n, dtype=np.float64)
+    ny = np.empty(n, dtype=np.float64)
+    if n:
+        kernels.points_polygon_nearest(
+            rings.vertices, rings.offsets, rings.signs, pts, dist, nx, ny
+        )
+    return dist, np.column_stack((nx, ny))
+
+
+def consecutive_runs(indices: Any) -> list[tuple[int, int]]:
+    """Inclusive ``(start, end)`` runs of consecutive integer indices."""
+    arr = np.ascontiguousarray(np.asarray(indices, dtype=np.int64).reshape(-1))
+    if arr.shape[0] == 0:
+        return []
+    starts = np.empty(arr.shape[0], dtype=np.int64)
+    ends = np.empty(arr.shape[0], dtype=np.int64)
+    count = int(kernels.consecutive_runs(arr, starts, ends))
+    return [(int(starts[i]), int(ends[i])) for i in range(count)]
+
+
+def direction_intervals(
+    codes: Any,
+    lane_ids: Any,
+    run_starts: Any,
+    run_ends: Any,
+) -> list[tuple[int, int, int, tuple[int, ...]]]:
+    """Connector intervals as ``(code, start, end, connector_lane_ids)``."""
+    c = np.ascontiguousarray(np.asarray(codes, dtype=np.int8).reshape(-1))
+    lids = np.ascontiguousarray(np.asarray(lane_ids, dtype=np.int64).reshape(-1))
+    rs = np.ascontiguousarray(np.asarray(run_starts, dtype=np.int64).reshape(-1))
+    re = np.ascontiguousarray(np.asarray(run_ends, dtype=np.int64).reshape(-1))
+    if rs.shape[0] == 0:
+        return []
+    n = max(1, c.shape[0] + 1)
+    out_dir = np.empty(n, dtype=np.int8)
+    out_start = np.empty(n, dtype=np.int64)
+    out_end = np.empty(n, dtype=np.int64)
+    out_conn_start = np.empty(n, dtype=np.int64)
+    out_conn_count = np.empty(n, dtype=np.int64)
+    out_conn_lanes = np.empty(max(1, c.shape[0]), dtype=np.int64)
+    count, _total = kernels.direction_intervals(
+        c,
+        lids,
+        rs,
+        re,
+        out_dir,
+        out_start,
+        out_end,
+        out_conn_start,
+        out_conn_count,
+        out_conn_lanes,
+    )
+    result: list[tuple[int, int, int, tuple[int, ...]]] = []
+    for i in range(int(count)):
+        start = int(out_conn_start[i])
+        n_conn = int(out_conn_count[i])
+        connectors = tuple(int(v) for v in out_conn_lanes[start : start + n_conn])
+        result.append((int(out_dir[i]), int(out_start[i]), int(out_end[i]), connectors))
+    return result
+
+
+def trailing_below_count(steps: Any, values: Any, threshold: float) -> int:
+    """Number of trailing steps whose value is finite and below ``threshold``."""
+    st = np.ascontiguousarray(np.asarray(steps, dtype=np.int64).reshape(-1))
+    vals = np.ascontiguousarray(np.asarray(values, dtype=np.float64).reshape(-1))
+    if st.shape[0] == 0:
+        return 0
+    return int(kernels.trailing_below_count(st, vals, float(threshold)))
+
+
+def clip_polyline_near(points_a: Any, points_b: Any, limit: float) -> list[np.ndarray]:
+    """Connected pieces of ``points_a`` within ``limit`` of ``points_b``."""
+    a = np.ascontiguousarray(np.asarray(points_a, dtype=np.float64).reshape(-1, 2))
+    b = np.ascontiguousarray(np.asarray(points_b, dtype=np.float64).reshape(-1, 2))
+    if a.shape[0] < 2 or b.shape[0] < 2:
+        return []
+    if not (np.isfinite(a).all() and np.isfinite(b).all() and np.isfinite(limit)):
+        return [a]
+    out_points = np.empty((2 * a.shape[0], 2), dtype=np.float64)
+    piece_start = np.empty(a.shape[0], dtype=np.int64)
+    piece_end = np.empty(a.shape[0], dtype=np.int64)
+    _count, pieces = kernels.clip_polyline_near(
+        a, b, float(limit), out_points, piece_start, piece_end
+    )
+    return [
+        out_points[int(piece_start[k]) : int(piece_end[k])].copy()
+        for k in range(int(pieces))
+    ]
+
+
+def first_moving_heading(
+    valid: Any, xy: Any, vel: Any, heading: Any, min_speed: float
+) -> float:
+    """First finite heading at a step moving at least ``min_speed`` (NaN if none)."""
+    v = np.ascontiguousarray(np.asarray(valid, dtype=np.bool_).reshape(-1))
+    p = np.ascontiguousarray(np.asarray(xy, dtype=np.float64).reshape(-1, 2))
+    u = np.ascontiguousarray(np.asarray(vel, dtype=np.float64).reshape(-1, 2))
+    h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    return float(kernels.first_moving_heading(v, p, u, h, float(min_speed)))
+
+
+def polyline_intersects_polygon(points: Any, rings: PolygonRings) -> bool:
+    """Whether a polyline intersects or lies in a prepared polygon."""
+    pts = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape(-1, 2))
+    if pts.shape[0] == 0:
+        return False
+    if not np.isfinite(pts).all():
+        return True
+    return bool(
+        kernels.polyline_polygon_intersects(
+            pts, rings.vertices, rings.offsets, rings.signs
+        )
+    )
+
+
+def approach_heading_from_speeds(
+    speeds: Any, heading: Any, steps: Any, min_speed: float
+) -> float | None:
+    """Heading at the first moving step (or first finite heading), or ``None``."""
+    sp = np.ascontiguousarray(np.asarray(speeds, dtype=np.float64).reshape(-1))
+    h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    st = np.ascontiguousarray(np.asarray(steps, dtype=np.int64).reshape(-1))
+    if st.shape[0] == 0:
+        return None
+    value = float(kernels.run_approach_heading(sp, h, st, float(min_speed)))
+    return value if np.isfinite(value) else None
+
+
+def relative_progress_degrees(
+    heading: Any, steps: Any, approach_heading: float
+) -> np.ndarray:
+    """Unwrapped relative heading in degrees over ``steps``."""
+    h = np.ascontiguousarray(np.asarray(heading, dtype=np.float64).reshape(-1))
+    st = np.ascontiguousarray(np.asarray(steps, dtype=np.int64).reshape(-1))
+    out = np.empty(st.shape[0], dtype=np.float64)
+    if st.shape[0] == 0:
+        return out
+    kernels.relative_progress_degrees(
+        h, st, float(approach_heading), float(np.pi), float(2.0 * np.pi), out
+    )
+    return out
