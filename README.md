@@ -53,9 +53,46 @@ cp .env.example .env
 
 相対パスは、このリポジトリの直下から数えます。同じ名前の環境変数があれば、そちらを優先します。
 
-信号の補正データは、なくても動きます。使う場合は `$WOMDMINE_DATA/signals/training.zip` に置いてください。WOMDの信号の記録には欠けが多く、赤信号での停止を見分けにくいため、補正データの有無で検出結果は変わります。データの出典は[下](#ライセンスとデータ)にあります。
+### 2. 信号の補正データを置く
 
-### 2. 元データを変換する
+この手順は任意ですが、おすすめします。
+
+WOMDの信号の記録は、約7割が欠損か不明です。そのままでは、赤信号で止まった車と、相手に譲って止まった車を区別しにくくなります。
+
+これを補うために、ミシガン大学のチームが、車の動きから信号の色を推定した**補正データ**を公開しています。このツールは、元の記録が欠けている所だけに使います。**なくても動きますが、検出結果は変わります。**
+
+**ダウンロード**: [配布元のリポジトリ](https://github.com/michigan-traffic-lab/WOMD-Traffic-Signal-Data-Improvement)で公開されています。
+
+| 対象 | ファイル | 大きさ |
+|---|---|---|
+| `training` | [training.zip](https://womdtls.s3.us-east-2.amazonaws.com/training.zip) | 約334 MB |
+| `validation` | [validation.zip](https://womdtls.s3.us-east-2.amazonaws.com/validation.zip) | 約30 MB |
+
+**保存先**: `WOMDMINE_DATA` に設定したフォルダの下に `signals` フォルダを作り、**ZIPのまま、名前を変えずに**置きます。展開は不要です（展開すると約29 GBになります）。
+
+```text
+<WOMDMINE_DATAのフォルダ>/
+└── signals/
+    ├── training.zip
+    └── validation.zip
+```
+
+**有効になる条件**: この場所にZIPがあれば、次に検出したときから自動で使われます。設定は要りません。最初の1回だけ、必要な部分を `signals/cache/` に取り出すので時間がかかります。
+
+**確認方法**: 検出の開始時に、次のような行が出れば有効です。2回目からは `built` が `skipped` に変わります。
+
+```text
+signals training shard 00000 built scenes=496
+```
+
+補正データを根拠にしたイベントは、`signal_source` が `imputed` になります。
+
+- ZIPを置く前の検出結果には反映されません。もう一度検出してください。
+- 無効にするには、`signals` フォルダを別の場所へ移します。ZIPだけを消しても、`signals/cache/` が残っていれば使われます。
+- `validation_interactive` では使いません。
+- ライセンスは非商用限定です（PolyForm Noncommercial 1.0.0）。
+
+### 3. 元データを変換する
 
 TFRecordを、読み込みの速い形式に変換します。大きさは1シャードで約19 MBです。
 
@@ -63,7 +100,7 @@ TFRecordを、読み込みの速い形式に変換します。大きさは1シ�
 uv run python -m womdmine.io.build_cache --split training --shards 0-4
 ```
 
-### 3. 検出する
+### 4. 検出する
 
 ```bash
 uv run python -m womdmine.run --split training --shards 0-4 \
@@ -73,7 +110,7 @@ uv run python -m womdmine.run --split training --shards 0-4 \
 
 結果は `$WOMDMINE_DATA/events/my_run/training/` に、1イベント1行のJSON Linesで保存されます。最初の1回は、計算部分のコンパイルに時間がかかります。
 
-### 4. もっともらしい順に見る
+### 5. もっともらしい順に見る
 
 各イベントには、0〜1の点数（`score`）が付きます。
 
@@ -102,6 +139,7 @@ uv run python -m womdmine.rank --name my_run --split training --summary
 | `type` | 上の表のID |
 | `subject_id`, `opponents` | 主体と相手。相手ごとに証拠と点数を持つ |
 | `t_start`, `t_decision`, `t_conflict`, `t_end` | 競合の開始、判断、進入、終了の時刻（0.1秒単位のステップ番号） |
+| `signal_source` | 信号の色の根拠。`recorded`（元の記録）、`imputed`（補正データ）、`inferred`（軌跡から推定） |
 | `outcome` | `yielded`（譲った）、`went_first`（先に行った）、`aborted`（中断した）、`unresolved`（決まらないまま終わった） |
 | `min_pet` | 2者が同じ場所を通った時間差の最小値（秒） |
 | `track_jump` | 記録の位置が不自然に跳んでいる。点数は下げてある |
@@ -149,5 +187,5 @@ uv run ruff check src tests
 
 - WOMDのデータは含みません。[Waymo Open Dataset](https://waymo.com/open/) から入手し、その利用規約に従ってください。
 - `proto/` の定義ファイルはWaymoのものです。ライセンスは [third_party/waymo_open_dataset/LICENSE](third_party/waymo_open_dataset/LICENSE) にあります。
-- 信号の補正データは、Yan et al. (2025) [Improving Traffic Signal Data Quality for the Waymo Open Motion Dataset](https://arxiv.org/abs/2506.07150) のもので、[配布元のリポジトリ](https://github.com/michigan-traffic-lab/WOMD-Traffic-Signal-Data-Improvement)から入手できます。PolyForm Noncommercial 1.0.0で公開されており、商用には使えません。
+- 信号の補正データは、Yan et al. (2025) [Improving Traffic Signal Data Quality for the Waymo Open Motion Dataset](https://arxiv.org/abs/2506.07150) のものです。入手方法は「[信号の補正データを置く](#2-信号の補正データを置く)」にあります。PolyForm Noncommercial 1.0.0で公開されており、商用には使えません。
 - このリポジトリ自体のライセンスは、まだ決めていません。
