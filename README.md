@@ -149,5 +149,5 @@ uv run ruff check src tests
 
 - WOMDのデータは含みません。[Waymo Open Dataset](https://waymo.com/open/) から入手し、その利用規約に従ってください。
 - `proto/` の定義ファイルはWaymoのものです。ライセンスは [third_party/waymo_open_dataset/LICENSE](third_party/waymo_open_dataset/LICENSE) にあります。
-- 信号の補正データは、Yan et al. (2025) [Traffic Signal Imputation for Waymo Open Motion Dataset](https://arxiv.org/abs/2506.07150) のものです。PolyForm Noncommercial 1.0.0で公開されており、商用には使えません。
+- 信号の補正データは、Yan et al. (2025) [Improving Traffic Signal Data Quality for the Waymo Open Motion Dataset](https://arxiv.org/abs/2506.07150) のもので、[配布元のリポジトリ](https://github.com/michigan-traffic-lab/WOMD-Traffic-Signal-Data-Improvement)から入手できます。PolyForm Noncommercial 1.0.0で公開されており、商用には使えません。
 - このリポジトリ自体のライセンスは、まだ決めていません。

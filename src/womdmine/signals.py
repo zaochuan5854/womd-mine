@@ -2,8 +2,8 @@
 
 Imputed traffic-signal data
 ---------------------------
-Source: Yan et al. (2025), "Traffic Signal Imputation for Waymo Open Motion
-Dataset", arXiv:2506.07150 (https://arxiv.org/abs/2506.07150).
+Source: Yan et al. (2025), "Improving Traffic Signal Data Quality for the
+Waymo Open Motion Dataset", arXiv:2506.07150 (https://arxiv.org/abs/2506.07150).
 License: PolyForm Noncommercial 1.0.0. This project is non-commercial, so the
 data may be used here; remove this feature before any commercial use. The
 external data archive is never committed to the repository.
