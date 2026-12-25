@@ -5,11 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.maneuvers.turns import find_turns
-from womomine.right_of_way import turn_signal_control
-from womomine.signals import (
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.maneuvers.turns import find_turns
+from womdmine.right_of_way import turn_signal_control
+from womdmine.signals import (
     ImputedScenario,
     ImputedSignals,
     SignalControl,
@@ -116,7 +116,7 @@ def test_signal_uses_first_step_when_stop_line_is_at_route_start():
     turn = find_turns(ctx, 0)[0]
     assert turn.t_enter is None and turn.t_first == 0
     assert turn.stop_line_xy is not None
-    from womomine import geometry
+    from womdmine import geometry
 
     assert geometry.polyline_project(turn.route, turn.stop_line_xy)[0] <= 1e-6
     res = turn_signal_control(ctx, turn, t_start=0)

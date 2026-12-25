@@ -7,15 +7,15 @@ import dataclasses
 import numpy as np
 import pytest
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.events import IntentSource
-from womomine.maneuvers.turns import (
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.events import IntentSource
+from womdmine.maneuvers.turns import (
     TurnDirection,
     TurnStage,
     find_turns,
 )
-from womomine.types import Lane, LaneType, MapData
+from womdmine.types import Lane, LaneType, MapData
 
 
 def _ctx(scn) -> ScenarioContext:
@@ -313,7 +313,7 @@ def test_connector_missing_turn_is_returned_with_doubt():
 def test_find_turns_memo_separates_configs():
     from dataclasses import replace
 
-    from womomine.maneuvers.turns import DEFAULT_CONFIG, find_turns
+    from womdmine.maneuvers.turns import DEFAULT_CONFIG, find_turns
 
     map_small, route_small = _arc_map(35.0)
     b = synth.SceneBuilder(map_small, scenario_id="cfg")

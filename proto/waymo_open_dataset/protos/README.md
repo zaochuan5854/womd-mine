@@ -18,6 +18,6 @@ Modifications:
   unchanged. Unknown fields in raw records are skipped by protobuf when
   decoding with this schema.
 - Generated `_pb2.py` modules live under
-  `src/womomine/protos/waymo_open_dataset/protos/` and are checked into git.
+  `src/womdmine/protos/waymo_open_dataset/protos/` and are checked into git.
   The import paths in the generated files are rewritten to package-relative
   imports. Regenerate with `scripts/gen_protos.sh`.

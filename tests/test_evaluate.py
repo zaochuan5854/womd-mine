@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 from scipy.stats import beta as beta_dist
 
-from womomine import synth, viz
-from womomine.evaluate import (
+from womdmine import synth, viz
+from womdmine.evaluate import (
     EvaluationPermissionError,
     beta_posterior_summary,
     check_answer_sheet,
@@ -30,8 +30,8 @@ from womomine.evaluate import (
     select_audit_items,
     wilson_interval,
 )
-from womomine.evaluate.pack import _select_opponents
-from womomine.evaluate.population import (
+from womdmine.evaluate.pack import _select_opponents
+from womdmine.evaluate.population import (
     LIKELY_RULES,
     POPULATION_RULES,
     available_likely_types,
@@ -46,8 +46,8 @@ from womomine.evaluate.population import (
     population_b1,
     population_b2,
 )
-from womomine.evaluate.sampling import _sample_stratum
-from womomine.events import (
+from womdmine.evaluate.sampling import _sample_stratum
+from womdmine.events import (
     Event,
     EventType,
     NearMiss,
@@ -56,9 +56,9 @@ from womomine.events import (
     YieldEvidence,
     near_miss_to_json,
 )
-from womomine.io.cache import cache_path, write_cache
-from womomine.lanes import LaneGraph
-from womomine.signals import SignalControl
+from womdmine.io.cache import cache_path, write_cache
+from womdmine.lanes import LaneGraph
+from womdmine.signals import SignalControl
 
 
 def _scene(

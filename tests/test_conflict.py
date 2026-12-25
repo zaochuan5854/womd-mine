@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from shapely.geometry import Point, Polygon
 
-from womomine import conflict, synth
+from womdmine import conflict, synth
 
 
 @dataclass
@@ -301,7 +301,7 @@ def test_short_gap_interpolated_and_long_gap_not_bridged():
 
 
 def test_lane_tracks_and_graph_contract_and_confidence():
-    from womomine import lanes
+    from womdmine import lanes
 
     for scene_name, expected in (
         ("following_same_lane", conflict.ConflictKind.FOLLOWING),

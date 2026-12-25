@@ -5,9 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from womomine.context import ScenarioContext
-from womomine.speed_phases import PhaseKind, SpeedPhaseConfig, speed_phases
-from womomine.types import Agents, AgentType, MapData, Scenario, Signals
+from womdmine.context import ScenarioContext
+from womdmine.speed_phases import PhaseKind, SpeedPhaseConfig, speed_phases
+from womdmine.types import Agents, AgentType, MapData, Scenario, Signals
 
 N_STEPS = 91
 DT = 0.1

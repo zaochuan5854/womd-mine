@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from womomine.events import Event, EventType, NearMiss, Opponent, Outcome, YieldEvidence
-from womomine.signals import SignalControl, SignalSource
-from womomine.types import subject_indices
+from womdmine.events import Event, EventType, NearMiss, Opponent, Outcome, YieldEvidence
+from womdmine.signals import SignalControl, SignalSource
+from womdmine.types import subject_indices
 
 
 def detect(ctx):

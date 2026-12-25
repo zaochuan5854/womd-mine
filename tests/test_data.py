@@ -6,13 +6,13 @@ import numpy as np
 import pytest
 
 from tests.helpers import point_to_polyline_distances
-from womomine.io import cache as cache_mod
-from womomine.io.cache import cache_path, iter_cache, load_scenario, validate_cache
-from womomine.io.womd import iter_scenarios
+from womdmine.io import cache as cache_mod
+from womdmine.io.cache import cache_path, iter_cache, load_scenario, validate_cache
+from womdmine.io.womd import iter_scenarios
 
 pytestmark = pytest.mark.data
 
-DEFAULT_DATA = Path("/home/user/projects/womo_mine/data")
+DEFAULT_DATA = Path("/home/user/projects/womd_mine/data")
 
 
 def find_raw(split: str, shard: int, total: int) -> Path:

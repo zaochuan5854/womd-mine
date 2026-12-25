@@ -6,12 +6,12 @@ from dataclasses import replace
 
 import numpy as np
 
-from womomine import geometry, synth
-from womomine.context import ScenarioContext
-from womomine.detectors import a3
-from womomine.events import ConflictLocation, EventType, Outcome
-from womomine.maneuvers.turns import TurnDirection
-from womomine.types import AgentType
+from womdmine import geometry, synth
+from womdmine.context import ScenarioContext
+from womdmine.detectors import a3
+from womdmine.events import ConflictLocation, EventType, Outcome
+from womdmine.maneuvers.turns import TurnDirection
+from womdmine.types import AgentType
 
 PED = dict(agent_type=AgentType.PEDESTRIAN, length=0.6, width=0.6)
 CYC = dict(agent_type=AgentType.CYCLIST, length=1.8, width=0.6)

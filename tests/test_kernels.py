@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 from shapely.geometry import LineString, Polygon
 
-from womomine import geometry, kernels, kinematics
-from womomine.evidence import passage
-from womomine.evidence.types import EvidenceConfig
-from womomine.geometry import box_polygon
+from womdmine import geometry, kernels, kinematics
+from womdmine.evidence import passage
+from womdmine.evidence.types import EvidenceConfig
+from womdmine.geometry import box_polygon
 
 # ---------------------------------------------------------------------------
 # Reference Python implementations (the former arithmetic)
@@ -577,7 +577,7 @@ def test_route_points_cache_does_not_retain_raw_arrays():
 
 
 def test_polyline_dedupe_matches_former_python_loop():
-    from womomine import geometry as geo
+    from womdmine import geometry as geo
 
     rng = np.random.default_rng(101)
 
@@ -622,7 +622,7 @@ def test_observed_heading_delta_matches_numpy_unwrap_reference():
 
 
 def test_viterbi_runs_matches_python_reference():
-    from womomine import kernels as kern
+    from womdmine import kernels as kern
 
     rng = np.random.default_rng(107)
 
@@ -692,7 +692,7 @@ def test_viterbi_runs_matches_python_reference():
 
 
 def test_lane_candidate_mask_matches_tuple_mask_reference():
-    from womomine import kernels as kern
+    from womdmine import kernels as kern
 
     rng = np.random.default_rng(109)
 

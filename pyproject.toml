@@ -1,5 +1,5 @@
 [project]
-name = "womomine"
+name = "womdmine"
 version = "0.1.0"
 description = "Detect high-judgement traffic interactions in Waymo Open Motion Dataset v1.3.1"
 requires-python = ">=3.13,<3.14"
@@ -45,4 +45,4 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-"src/womomine/protos/**" = ["E", "F", "I", "UP", "B"]
+"src/womdmine/protos/**" = ["E", "F", "I", "UP", "B"]

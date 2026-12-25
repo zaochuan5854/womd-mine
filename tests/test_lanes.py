@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from womomine import lanes, synth
-from womomine.types import (
+from womdmine import lanes, synth
+from womdmine.types import (
     Lane,
     LaneType,
     MapData,
@@ -400,7 +400,7 @@ def test_future_paths_observed_lane_straight_and_truncation():
 
 @pytest.mark.data
 def test_real_cached_training_smoke():
-    from womomine.io.cache import cache_path, load_scenario
+    from womdmine.io.cache import cache_path, load_scenario
 
     p = cache_path("training", 0)
     if not p.exists():

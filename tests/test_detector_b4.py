@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import numpy as np
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.detectors import available_detectors, b4, get_detector
-from womomine.events import EventType, Evidence, IntentSource, Outcome
-from womomine.maneuvers.avoidances import (
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.detectors import available_detectors, b4, get_detector
+from womdmine.events import EventType, Evidence, IntentSource, Outcome
+from womdmine.maneuvers.avoidances import (
     WAITING_QUEUE_CONFIG,
     AvoidanceStage,
     find_avoidances,
 )
-from womomine.stationary import is_in_queue
-from womomine.types import AgentType, StopSign
+from womdmine.stationary import is_in_queue
+from womdmine.types import AgentType, StopSign
 
 H = synth.OFFSET
 

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.detectors import available_detectors, c3, get_detector
-from womomine.events import ConflictLocation, EventType, Evidence, Outcome
-from womomine.maneuvers import road_access
-from womomine.maneuvers.road_access import RoadAccessDirection, RoadAccessKind
-from womomine.types import AgentType
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.detectors import available_detectors, c3, get_detector
+from womdmine.events import ConflictLocation, EventType, Evidence, Outcome
+from womdmine.maneuvers import road_access
+from womdmine.maneuvers.road_access import RoadAccessDirection, RoadAccessKind
+from womdmine.types import AgentType
 
 
 def _bezier(p0, p1, p2, p3, n=25):

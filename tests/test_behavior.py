@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 
-from womomine import behavior, conflict, synth
+from womdmine import behavior, conflict, synth
 
 
 @dataclass

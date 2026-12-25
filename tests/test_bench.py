@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from womomine import bench
+from womdmine import bench
 
 
 def _event(scenario: str, subject: int, **overrides):
@@ -119,6 +119,6 @@ def test_compare_rows_nested_values_and_summary_only(tmp_path):
 
 def test_warmup_and_layer_name_smoke():
     assert isinstance(bench.warmup_kernels(), float)
-    assert bench._layer_name("/x/src/womomine/geometry.py") == "geometry"
-    assert bench._layer_name("/x/src/womomine/detectors/a1.py") == "detector:a1"
+    assert bench._layer_name("/x/src/womdmine/geometry.py") == "geometry"
+    assert bench._layer_name("/x/src/womdmine/detectors/a1.py") == "detector:a1"
     assert bench._layer_name("/x/site-packages/shapely/a.py") == "shapely"

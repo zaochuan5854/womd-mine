@@ -4,7 +4,7 @@
 
 ## 1. 環境
 
-- Python 3.13、`uv` で管理。パッケージ名は `womomine`、`src/` 配置。
+- Python 3.13、`uv` で管理。パッケージ名は `womdmine`、`src/` 配置。
 - 主な依存: numpy、scipy、shapely、protobuf、zstandard、matplotlib、pytest、ruff。TensorFlowと `waymo-open-dataset` は使わない。
 - テストは `uv run pytest`、静的検査は `uv run ruff check`。どちらも通った状態でコミットする。
 - テストはNASやローカルのデータがなくても通ること。実データを使うテストには `@pytest.mark.data` を付け、データがなければスキップする。
@@ -14,15 +14,15 @@
 | 内容 | 場所 |
 |---|---|
 | 元データ（読み取り専用） | `/mnt/nas_ro/{training,validation,validation_interactive}` |
-| 作業データの根 | 環境変数 `WOMOMINE_DATA`。既定は `/home/user/projects/womo_mine/data` |
-| 圧縮保存 | `$WOMOMINE_DATA/cache/<split>/<shard番号5桁>.wmc` |
-| 信号補正データ | `$WOMOMINE_DATA/signals/<split>/` |
-| 検出結果 | `$WOMOMINE_DATA/events/<実行名>/<split>/<shard番号5桁>.jsonl` |
-| 評価 | `$WOMOMINE_DATA/eval/<評価名>/` |
+| 作業データの根 | 環境変数 `WOMDMINE_DATA`。既定は `/home/user/projects/womd_mine/data` |
+| 圧縮保存 | `$WOMDMINE_DATA/cache/<split>/<shard番号5桁>.wmc` |
+| 信号補正データ | `$WOMDMINE_DATA/signals/<split>/` |
+| 検出結果 | `$WOMDMINE_DATA/events/<実行名>/<split>/<shard番号5桁>.jsonl` |
+| 評価 | `$WOMDMINE_DATA/eval/<評価名>/` |
 
 - `data/` はGitに入れない。WOMD由来のデータや画像もコミットしない。
 - キャッシュは1シーン平均約30 KB（実測）。全データでも約10 GBの見込みで、すべてローカルに置ける。
-- ローカルの空きは約63 GB。`$WOMOMINE_DATA` の合計は40 GB以下とし、常に15 GB以上の空きを残す。
+- ローカルの空きは約63 GB。`$WOMDMINE_DATA` の合計は40 GB以下とし、常に15 GB以上の空きを残す。
 - NASは約8.5 MB/sと遅い。同じシャードを何度も読まず、同時読み込みは2本までにする。
 
 ### 分割
@@ -35,7 +35,7 @@
 
 調整中に `validation` の事例を見ない、統計を取らない。
 
-## 3. 型（`womomine/types.py`）
+## 3. 型（`womdmine/types.py`）
 
 座標はSDCの `current_time_index` 時点の位置を原点とする平行移動のみ。回転はしない。長さはm、角度はrad、時刻はステップ番号（0〜90、10 Hz）。
 
@@ -259,7 +259,7 @@ def explained_by_leader(scenario, agent, interval, ...) -> bool  # 同一経路�
 
 公開名（`assess_opponent`、`summarize`、`EvidenceConfig`、`DEFAULT_CONFIG`、
 `EventSummary`、`OpponentAssessment`、`PassageInterval`、`RejectionReason`）は
-`womomine.evidence` から使う。中は問いごとに分ける。
+`womdmine.evidence` から使う。中は問いごとに分ける。
 
 | モジュール | 答える問い |
 |---|---|
@@ -363,10 +363,10 @@ summarize(assessments, *, config=EvidenceConfig()) -> EventSummary
 
 - `events.Event` は仕様書 第7章の項目をすべて持つ。計算できない値は `None`。
 - `score` は相手・イベント・near-miss の JSON に小数4桁で丸めて出し、`Event.score` は相手の `score` の最大値から導く。`event_id` は `score` と `track_jump` を除いてハッシュするので、点数導入前と同じイベントは同じ ID のまま。`from_dict` は点数付きの行も、`score` のない古い行も読める。重複統合で同じ相手がまとまるときは大きい方の `score` を残す。
-- `python -m womomine.rank --name <run> --split training [--shards ...] [--type A1,C1] [--min-score 0.6] [--max-score ...] [--top 50] [--per-scene] [--summary] [--csv PATH] [--render DIR] [--near-misses]` は、保存済みの run を `score` の降順（同点は `shard, scenario_id, subject_id, type, event_id`）で並べる。`--per-scene` はシーン内のイベント点数の降順タプル（最大値、同点は2番目以降）でシーンを並べ、イベント数も出す。`--render` は `viz.render_case` で順位と点数が分かるファイル名の図を作る。`validation` は `--final-eval` がないと拒否し、`score` のない古い run はエラーにする。`--near-misses` は、イベントの代わりに証拠のしきい値にわずかに届かなかった候補を同じ尺度で並べる。
+- `python -m womdmine.rank --name <run> --split training [--shards ...] [--type A1,C1] [--min-score 0.6] [--max-score ...] [--top 50] [--per-scene] [--summary] [--csv PATH] [--render DIR] [--near-misses]` は、保存済みの run を `score` の降順（同点は `shard, scenario_id, subject_id, type, event_id`）で並べる。`--per-scene` はシーン内のイベント点数の降順タプル（最大値、同点は2番目以降）でシーンを並べ、イベント数も出す。`--render` は `viz.render_case` で順位と点数が分かるファイル名の図を作る。`validation` は `--final-eval` がないと拒否し、`score` のない古い run はエラーにする。`--near-misses` は、イベントの代わりに証拠のしきい値にわずかに届かなかった候補を同じ尺度で並べる。
 - `context.ScenarioContext` は次の節のとおり。他モジュールは呼ばれた時に読み込み、未実装でも単体試験できるようにする。
 - `signals.SignalView` は、レーンと時刻から `(SignalState, "recorded" | "imputed" | None)` を返す。記録が `UNKNOWN` か無い場合だけ補正データを使う。
-- 補正データは展開すると約29 GBになるので、**ZIPのまま必要な1ファイルだけを読む**。読んだ結果は `$WOMOMINE_DATA/signals/cache/<split>/` に圧縮保存する。
+- 補正データは展開すると約29 GBになるので、**ZIPのまま必要な1ファイルだけを読む**。読んだ結果は `$WOMDMINE_DATA/signals/cache/<split>/` に圧縮保存する。
 
 ### ScenarioContext
 

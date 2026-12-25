@@ -7,9 +7,9 @@ import numpy as np
 import pytest
 from shapely.geometry import Polygon
 
-from womomine import evidence, synth
-from womomine.context import ScenarioContext
-from womomine.encounter import (
+from womdmine import evidence, synth
+from womdmine.context import ScenarioContext
+from womdmine.encounter import (
     Encounter,
     OpponentCandidate,
     assess,
@@ -17,7 +17,7 @@ from womomine.encounter import (
     condition_near_miss,
     evidence_near_misses,
 )
-from womomine.events import (
+from womdmine.events import (
     ConflictLocation,
     EventType,
     Evidence,
@@ -28,7 +28,7 @@ from womomine.events import (
     near_miss_from_json,
     near_miss_to_json,
 )
-from womomine.signals import (
+from womdmine.signals import (
     SignalClassification,
     SignalControl,
     SignalSource,
@@ -349,7 +349,7 @@ def test_red_does_not_explain_a_stop_that_ends_while_still_red():
 def test_build_event_scores_and_near_miss_score_uses_original_config():
     from dataclasses import replace
 
-    from womomine.evidence import score_opponent
+    from womdmine.evidence import score_opponent
 
     scn = _left_turn_scene()
     ctx = _ctx(scn)

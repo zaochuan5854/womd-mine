@@ -1,9 +1,9 @@
 import numpy as np
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.heading_swings import HeadingSwing, heading_swings, relative_heading
-from womomine.lane_paths import lane_path
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.heading_swings import HeadingSwing, heading_swings, relative_heading
+from womdmine.lane_paths import lane_path
 
 
 def _ctx(scn):
@@ -56,7 +56,7 @@ def test_decay_only_after_turn_is_not_a_new_swing():
 
 def test_two_same_side_swings_are_separate_when_angle_dips():
     # Three parallel east-bound lanes at y = -3.5, 0, +3.5.
-    from womomine.types import Lane, LaneNeighbor, LaneType, MapData
+    from womdmine.types import Lane, LaneNeighbor, LaneType, MapData
 
     xs = np.array([-30.0, 0.0, 30.0])
     ys = {1: 3.5, 2: 0.0, 3: -3.5}

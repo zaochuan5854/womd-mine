@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.detectors import available_detectors, b3, get_detector
-from womomine.events import EventType, Evidence, Outcome
-from womomine.maneuvers.lane_changes import LaneChangeStage, find_lane_changes
-from womomine.types import Lane, LaneNeighbor, LaneType, MapData
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.detectors import available_detectors, b3, get_detector
+from womdmine.events import EventType, Evidence, Outcome
+from womdmine.maneuvers.lane_changes import LaneChangeStage, find_lane_changes
+from womdmine.types import Lane, LaneNeighbor, LaneType, MapData
 
 OFFSET = synth.OFFSET
 LEFT_LANE = np.array([[-30.0, OFFSET], [30.0, OFFSET]], dtype=np.float64)
@@ -252,8 +252,8 @@ def test_car_already_ahead_in_same_lane_is_not_an_event():
 def test_d1_ignores_pet_between_vehicles_moving_the_same_way() -> None:
     from types import SimpleNamespace
 
-    from womomine.encounter import _d1_tag
-    from womomine.evidence import DEFAULT_CONFIG, SAME_DIRECTION_CONFIG
+    from womdmine.encounter import _d1_tag
+    from womdmine.evidence import DEFAULT_CONFIG, SAME_DIRECTION_CONFIG
 
     summary = SimpleNamespace(opponents=[1], min_pet=0.5, min_ttc=None, assessments=[])
     assert _d1_tag(summary, DEFAULT_CONFIG)
@@ -263,7 +263,7 @@ def test_d1_ignores_pet_between_vehicles_moving_the_same_way() -> None:
 
 
 def test_vehicle_never_beside_the_route_is_one_column() -> None:
-    from womomine.detector_support import ever_laterally_apart
+    from womdmine.detector_support import ever_laterally_apart
 
     route = np.array([[0.0, 0.0], [50.0, 0.0]])
     along = np.column_stack([np.linspace(5.0, 30.0, 20), np.full(20, 0.4)])

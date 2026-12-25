@@ -9,16 +9,16 @@ from typing import Any
 import numpy as np
 import pytest
 
-from womomine import geometry, kinematics, lane_order, synth
-from womomine.context import ScenarioContext
-from womomine.encounter import assess, evidence_near_misses
-from womomine.evidence import motion, passage
-from womomine.evidence.motion import PhaseProfile, phase_profile
-from womomine.evidence.passage import route_projection
-from womomine.evidence.types import N_STEPS, EvidenceConfig
-from womomine.geometry import agent_size
-from womomine.io.cache import cache_path, load_scenario
-from womomine.lane_order import (
+from womdmine import geometry, kinematics, lane_order, synth
+from womdmine.context import ScenarioContext
+from womdmine.encounter import assess, evidence_near_misses
+from womdmine.evidence import motion, passage
+from womdmine.evidence.motion import PhaseProfile, phase_profile
+from womdmine.evidence.passage import route_projection
+from womdmine.evidence.types import N_STEPS, EvidenceConfig
+from womdmine.geometry import agent_size
+from womdmine.io.cache import cache_path, load_scenario
+from womdmine.lane_order import (
     AdjacentVehicle,
     LaneNeighbours,
     LaneOrderConfig,
@@ -32,11 +32,11 @@ from womomine.lane_order import (
     _speed_at,
     _vehicle_position_on_chain,
 )
-from womomine.lane_paths import LanePath, lane_path
-from womomine.maneuvers import lane_changes
-from womomine.maneuvers.lane_changes import _LaneChangeDetector
-from womomine.speed_phases import _prefixes, _solve_continuous_spline
-from womomine.types import AgentType
+from womdmine.lane_paths import LanePath, lane_path
+from womdmine.maneuvers import lane_changes
+from womdmine.maneuvers.lane_changes import _LaneChangeDetector
+from womdmine.speed_phases import _prefixes, _solve_continuous_spline
+from womdmine.types import AgentType
 
 
 def _ref_leader_masks(
@@ -224,7 +224,7 @@ def _ref_leader_masks(
 
 
 def _real_scenes(count: int = 2):
-    from womomine.io.cache import data_root
+    from womdmine.io.cache import data_root
 
     if not cache_path("training", 0, data_root()).exists():
         pytest.skip("training cache shard 0 not available")
@@ -482,8 +482,8 @@ def test_evidence_near_misses_cached_matches_fresh_context():
 
 def test_near_miss_relaxations_match_recomputed_assessments():
     from tests.test_encounter import _cross_encounter, _cross_scene
-    from womomine import evidence
-    from womomine.events import Evidence
+    from womdmine import evidence
+    from womdmine.events import Evidence
 
     scn = _cross_scene(synth.constant_speed(8.0), synth.constant_speed(8.0), oy=-40.0)
     enc = _cross_encounter(scn)
@@ -732,8 +732,8 @@ def test_lane_order_range_matches_step_reference_on_real_scenes():
 
 def test_crosswalk_vectorized_series_matches_step_loop():
     from tests.test_crosswalk_signals import _build_scene
-    from womomine import crosswalk_signals as cs
-    from womomine.types import SignalState
+    from womdmine import crosswalk_signals as cs
+    from womdmine.types import SignalState
 
     ctx, _ = _build_scene(
         {5: SignalState.GO, 9: SignalState.ARROW_GO},
@@ -775,7 +775,7 @@ def test_lazy_beside_range_matches_direct_relation():
     )
     scn = builder.build()
     ctx = _real_context(scn)
-    from womomine.lane_paths import lane_path, path_beside
+    from womdmine.lane_paths import lane_path, path_beside
 
     base = lane_path(ctx, 1)
     got = path_beside(ctx, base, 30.0, "right")
@@ -1197,7 +1197,7 @@ def test_min_ttc_and_leader_kernels_match_reference_on_real_scenes():
 
 @pytest.mark.data
 def test_beside_flat_candidates_and_pick_match_scalar_on_real_scenes():
-    from womomine.lane_paths import _lane_index
+    from womdmine.lane_paths import _lane_index
 
     for scn in _real_scenes(2):
         ctx = _real_context(scn)
@@ -1342,7 +1342,7 @@ def test_speed_kernels_match_python_reference_on_real_scenes():
 
 @pytest.mark.data
 def test_free_motion_profile_kernel_matches_python_reference_on_real_scenes():
-    from womomine import free_motion as fm
+    from womdmine import free_motion as fm
 
     for scn in _real_scenes(2):
         ctx = _real_context(scn)
@@ -1440,8 +1440,8 @@ def test_free_motion_profile_kernel_matches_python_reference_on_real_scenes():
 def test_motion_config_key_shares_only_rule_thresholds() -> None:
     from dataclasses import fields, replace
 
-    from womomine.evidence.motion import _RULE_ONLY_FIELDS, motion_config_key
-    from womomine.evidence.types import EvidenceConfig
+    from womdmine.evidence.motion import _RULE_ONLY_FIELDS, motion_config_key
+    from womdmine.evidence.types import EvidenceConfig
 
     base = EvidenceConfig()
     for f in fields(base):
@@ -1453,8 +1453,8 @@ def test_motion_config_key_shares_only_rule_thresholds() -> None:
 def test_rule_only_thresholds_are_not_read_below_the_rules() -> None:
     from pathlib import Path
 
-    import womomine.evidence as evidence
-    from womomine.evidence.motion import _RULE_ONLY_FIELDS
+    import womdmine.evidence as evidence
+    from womdmine.evidence.motion import _RULE_ONLY_FIELDS
 
     root = Path(evidence.__file__).parent
     for name in ("motion.py", "timing.py", "passage.py"):

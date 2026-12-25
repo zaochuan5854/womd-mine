@@ -1,16 +1,16 @@
 import numpy as np
 import pytest
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.lanes import LaneGraph, LaneTrack
-from womomine.maneuvers.lane_changes import (
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.lanes import LaneGraph, LaneTrack
+from womdmine.maneuvers.lane_changes import (
     DOUBT_NAMES,
     LaneChange,
     LaneChangeStage,
     find_lane_changes,
 )
-from womomine.types import Lane, LaneNeighbor, LaneType, MapData
+from womdmine.types import Lane, LaneNeighbor, LaneType, MapData
 
 
 def _bump_path(peak: float, *, center: float = 0.0, half_width: float = 8.0) -> np.ndarray:

@@ -3,16 +3,16 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from womomine.events import Evidence, IntentSource
-from womomine.evidence import (
+from womdmine.events import Evidence, IntentSource
+from womdmine.evidence import (
     EvidenceConfig,
     OpponentAssessment,
     PassageInterval,
     score_opponent,
     score_parts,
 )
-from womomine.evidence.score import DEFAULT_SCORE_CONFIG
-from womomine.types import AgentType
+from womdmine.evidence.score import DEFAULT_SCORE_CONFIG
+from womdmine.types import AgentType
 
 
 def _interval(basis: str = "observed") -> PassageInterval:
@@ -55,7 +55,7 @@ def _finding(
     e_after: float | None = 0.0,
     explanations: tuple[str, ...] = (),
 ):
-    from womomine.evidence.types import Finding
+    from womdmine.evidence.types import Finding
 
     return Finding(
         accepted=accepted,

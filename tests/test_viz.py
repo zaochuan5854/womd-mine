@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from matplotlib.text import Text
 
-from womomine import synth, viz
+from womdmine import synth, viz
 
 FORBIDDEN_EN = [
     "yielded",
@@ -481,7 +481,7 @@ def test_describe_signal_uses_entry_and_traversed_connector_only():
 
 
 def test_describe_signal_view_labels_recorded_and_imputed(tmp_path):
-    from womomine.signals import SignalView
+    from womdmine.signals import SignalView
 
     scn = signal_scenario()
     imputed = {"signals_scene": {1: np.full(91, 6, dtype=np.int8)}}
@@ -548,7 +548,7 @@ def test_resolve_opponents_prioritises_crossing_over_stopped_parallel():
 def test_render_safe_in_two_concurrent_processes(tmp_path):
     script = (
         "import sys\n"
-        "from womomine import synth, viz\n"
+        "from womdmine import synth, viz\n"
         "name, out = sys.argv[1], sys.argv[2]\n"
         "scn = synth.PREBUILT[name]()\n"
         "viz.render_case(scn, 0, out_path=out)\n"

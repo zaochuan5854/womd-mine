@@ -4,7 +4,7 @@
 
 ## 1. 作るもの
 
-- `src/womomine/detectors/<id>.py`: `detect(ctx) -> list[Event]` と `near_misses(ctx) -> list[NearMiss]`。
+- `src/womdmine/detectors/<id>.py`: `detect(ctx) -> list[Event]` と `near_misses(ctx) -> list[NearMiss]`。
 - `tests/test_detector_<id>.py`: 人工シーンでの試験。検出すべき例、検出してはいけない例、待ったまま終わる例を必ず含める。
 - `docs/detectors/<id>.md`: 判定の流れ、閾値と根拠、分かっている弱点、自己確認の結果。1〜2ページ。
 
@@ -43,11 +43,11 @@
 ## 5. 実行
 
 ```bash
-uv run python -m womomine.run --split training --shards 0,20 --detectors a1 --name a1-dev --workers 4
+uv run python -m womdmine.run --split training --shards 0,20 --detectors a1 --name a1-dev --workers 4
 ```
 
 - 他の担当も同じ計算機を使うので、同時に使うプロセスは4つまで。
-- 評価用の図は `$WOMOMINE_DATA/eval/<id>_dev/` に置き、コミットしない。
+- 評価用の図は `$WOMDMINE_DATA/eval/<id>_dev/` に置き、コミットしない。
 
 ## 6. 報告
 
@@ -72,12 +72,12 @@ uv run python -m womomine.run --split training --shards 0,20 --detectors a1 --na
 
 ### 自己確認
 
-- 1件ずつ画像を開き、**開いた直後に**、判定（正・誤・迷う）と根拠の数値を `$WOMOMINE_DATA/eval/<id>_v2/judgments.jsonl` に書く。記憶や推測で後から埋めない。開いていない例は「未確認」と書く。
+- 1件ずつ画像を開き、**開いた直後に**、判定（正・誤・迷う）と根拠の数値を `$WOMDMINE_DATA/eval/<id>_v2/judgments.jsonl` に書く。記憶や推測で後から埋めない。開いていない例は「未確認」と書く。
 - 判定は `docs/eval_criteria.md` に従う。相手が1台でも無関係なら、その点も記録する。
 - 最後の確認は、上流が指定した未使用シャードの無作為50件（足りなければ全件）で、1回だけ行う。00815、00840、00864、00887 は使用済みなので、以後は開発用とする。
 - 「反応がなかった」「無関係だった」を、数値の一律な基準で決めない。図を見て、相手がいなくても同じ動きをしたかを考える。
 - 上流が「正」と判定した例が消えたら、理由を決めつけず、どの層で落ちたかを追う。
-- 上流担当が確認した例（`$WOMOMINE_DATA/eval/review-<id>/findings.md`）は、直ったかどうかの確認だけに使う。この例に合わせた条件を足さない。直らない例は理由を書く。
+- 上流担当が確認した例（`$WOMDMINE_DATA/eval/review-<id>/findings.md`）は、直ったかどうかの確認だけに使う。この例に合わせた条件を足さない。直らない例は理由を書く。
 
 ### 初回版との比較（取り込みの条件）
 

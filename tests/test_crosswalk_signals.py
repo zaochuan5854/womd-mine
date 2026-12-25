@@ -3,11 +3,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.crosswalk_signals import WalkState, walk_series
-from womomine.signals import SignalView
-from womomine.types import AgentType, SignalState
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.crosswalk_signals import WalkState, walk_series
+from womdmine.signals import SignalView
+from womdmine.types import AgentType, SignalState
 
 N_STEPS = 91
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from womomine.events import (
+from womdmine.events import (
     TYPE_PRIORITY,
     Event,
     EventType,
@@ -22,8 +22,8 @@ from womomine.events import (
     read_jsonl,
     write_jsonl,
 )
-from womomine.signals import SignalControl, SignalSource
-from womomine.types import AgentType, SignalState
+from womdmine.signals import SignalControl, SignalSource
+from womdmine.types import AgentType, SignalState
 
 CHAPTER7_FIELDS = {
     "event_id",
@@ -349,7 +349,7 @@ def test_dedup_merges_prepopulated_also_matches():
 
 
 def _region_event(subject, opponent, region, type_="A1"):
-    from womomine.events import Event, Opponent
+    from womdmine.events import Event, Opponent
 
     return Event(
         split="training",
@@ -366,7 +366,7 @@ def _square(x, y, half=1.5):
 
 
 def test_nearby_regions_merge_but_distant_ones_do_not():
-    from womomine.events import deduplicate_events
+    from womdmine.events import deduplicate_events
 
     near = [_region_event(1, 2, _square(0, 0)), _region_event(1, 3, _square(1.0, 0.5))]
     merged = deduplicate_events(near)
@@ -378,7 +378,7 @@ def test_nearby_regions_merge_but_distant_ones_do_not():
 
 
 def test_region_bridging_two_groups_merges_all():
-    from womomine.events import deduplicate_events
+    from womdmine.events import deduplicate_events
 
     events = [
         _region_event(1, 2, _square(0, 0)),
@@ -391,7 +391,7 @@ def test_region_bridging_two_groups_merges_all():
 
 
 def test_types_compete_for_overlapping_region_and_mutual_events_are_linked():
-    from womomine.events import deduplicate_events
+    from womdmine.events import deduplicate_events
 
     events = [
         _region_event(1, 2, _square(0, 0), "A5"),

@@ -4,10 +4,10 @@ import types
 
 import numpy as np
 
-from womomine import kinematics, synth
-from womomine.context import ScenarioContext
-from womomine.signals import SignalSource, SignalView
-from womomine.types import Signals, SignalState
+from womdmine import kinematics, synth
+from womdmine.context import ScenarioContext
+from womdmine.signals import SignalSource, SignalView
+from womdmine.types import Signals, SignalState
 
 
 def _with_signals(scenario, lane_id=10):
@@ -135,7 +135,7 @@ def test_memo_key_content_config_readonly_and_invalidation():
 
     import pytest
 
-    from womomine.maneuvers.turns import TurnConfig
+    from womdmine.maneuvers.turns import TurnConfig
 
     scenario = synth.crossing_two_vehicles()
     ctx = ScenarioContext(scenario, load_signals=False)
@@ -178,7 +178,7 @@ def test_memo_key_content_config_readonly_and_invalidation():
 def test_memo_array_key_never_aliases_changed_or_reused_arrays():
     import gc
 
-    from womomine import context as context_module
+    from womdmine import context as context_module
 
     scenario = synth.crossing_two_vehicles()
     ctx = ScenarioContext(scenario, load_signals=False)
@@ -231,7 +231,7 @@ def test_memo_key_sees_every_array_element_inside_containers():
     import dataclasses
     from typing import NamedTuple
 
-    from womomine.context import _memo_key
+    from womdmine.context import _memo_key
 
     class Pair(NamedTuple):
         points: np.ndarray

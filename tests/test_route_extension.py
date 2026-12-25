@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from womomine.route_extension import (
+from womdmine.route_extension import (
     MAX_CURVATURE,
     MAX_HEADING_DIFF_RAD,
     MAX_LATERAL_OFFSET_M,
@@ -177,8 +177,8 @@ def test_kink_and_offset_beyond_curvature_radius_do_not_fold():
 
 
 def test_only_vehicles_and_cyclists_along_a_lane_follow_it():
-    from womomine.lanes import _travels_along
-    from womomine.types import AgentType
+    from womdmine.lanes import _travels_along
+    from womdmine.types import AgentType
 
     class Graph:
         def project(self, lane_id, xy):

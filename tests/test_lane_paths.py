@@ -1,10 +1,10 @@
 import numpy as np
 import pytest
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.lane_paths import lane_path, path_beside
-from womomine.types import Lane, LaneType, MapData
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.lane_paths import lane_path, path_beside
+from womdmine.types import Lane, LaneType, MapData
 
 
 def _lane(

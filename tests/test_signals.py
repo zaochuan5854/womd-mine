@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 
 from tests.helpers import write_tfrecord
-from womomine import synth
-from womomine.io.cache import data_root, load_scenario, write_cache
-from womomine.protos.waymo_open_dataset.protos import scenario_pb2
-from womomine.signals import (
+from womdmine import synth
+from womdmine.io.cache import data_root, load_scenario, write_cache
+from womdmine.protos.waymo_open_dataset.protos import scenario_pb2
+from womdmine.signals import (
     SIGNAL_CACHE_SUFFIX,
     SignalControl,
     SignalSource,
@@ -22,7 +22,7 @@ from womomine.signals import (
     signal_cache_path,
     signal_zip_path,
 )
-from womomine.types import SignalState
+from womdmine.types import SignalState
 
 N_STEPS = 91
 
@@ -328,7 +328,7 @@ def test_real_training_00000_signal_cache_if_present():
 
 
 def test_imputed_green_left_turn_needs_opposing_evidence():
-    from womomine.signals import classify_signal_control
+    from womdmine.signals import classify_signal_control
 
     for green in (3, 6):  # ARROW_GO and GO are not distinguishable when imputed
         states = [green] * 91

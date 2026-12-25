@@ -1,6 +1,6 @@
 import numpy as np
 
-from womomine.types import (
+from womdmine.types import (
     Agents,
     AgentType,
     LaneType,

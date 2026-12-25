@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 from shapely.geometry import LineString, Polygon
 
-from womomine import kinematics, synth
-from womomine.types import AgentType, LaneType
+from womdmine import kinematics, synth
+from womdmine.types import AgentType, LaneType
 
 
 def test_cross_map_right_hand_geometry_and_lane_graph():

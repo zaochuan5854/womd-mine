@@ -4,9 +4,9 @@ import numpy as np
 import pytest
 
 from tests.helpers import point_to_polyline_distances
-from womomine import synth
-from womomine.io import cache as cache_mod
-from womomine.io.cache import (
+from womdmine import synth
+from womdmine.io import cache as cache_mod
+from womdmine.io.cache import (
     CacheError,
     cache_path,
     iter_cache,
@@ -14,7 +14,7 @@ from womomine.io.cache import (
     validate_cache,
     write_cache,
 )
-from womomine.types import (
+from womdmine.types import (
     AgentType,
     Lane,
     LaneNeighbor,
@@ -177,7 +177,7 @@ def assert_scenario_roundtrip(orig, out):
 
 
 def test_cache_roundtrip_all_prebuilt_scenarios_and_load(tmp_path, monkeypatch):
-    monkeypatch.setenv("WOMOMINE_DATA", str(tmp_path))
+    monkeypatch.setenv("WOMDMINE_DATA", str(tmp_path))
     for name, fn in synth.PREBUILT.items():
         scn = fn()
         scn.split = "training"
@@ -251,7 +251,7 @@ def test_detail_arrays_dtypes_and_no_nan_in_quantized():
 
 
 def test_cache_corruption_detection_and_single_scene_load(tmp_path, monkeypatch):
-    monkeypatch.setenv("WOMOMINE_DATA", str(tmp_path))
+    monkeypatch.setenv("WOMDMINE_DATA", str(tmp_path))
     scenes = []
     for i in range(3):
         s = synth.crossing_two_vehicles()
@@ -273,7 +273,7 @@ def test_cache_corruption_detection_and_single_scene_load(tmp_path, monkeypatch)
     corrupt_mid.write_bytes(bytes(bad))
     assert not validate_cache(corrupt_mid)
     # Fast single-scene load of index 0 does not touch frame 1.
-    monkeypatch.setenv("WOMOMINE_DATA", str(tmp_path))
+    monkeypatch.setenv("WOMDMINE_DATA", str(tmp_path))
     target = cache_path("training", 2, tmp_path)
     target.write_bytes(bytes(bad))
     first = load_scenario("training", 2, 0)
@@ -361,7 +361,7 @@ def test_write_cache_atomic_failure_keeps_existing_file(tmp_path):
 
 
 def test_write_cache_overwrites_existing_and_loads_matching_fields(tmp_path, monkeypatch):
-    monkeypatch.setenv("WOMOMINE_DATA", str(tmp_path))
+    monkeypatch.setenv("WOMDMINE_DATA", str(tmp_path))
     s1 = synth.crossing_two_vehicles()
     s1.scenario_id = "first"
     s1.split = "training"

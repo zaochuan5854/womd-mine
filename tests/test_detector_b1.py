@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import numpy as np
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.detectors import available_detectors, b1, get_detector
-from womomine.events import (
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.detectors import available_detectors, b1, get_detector
+from womdmine.events import (
     Event,
     EventType,
     Evidence,
@@ -15,7 +15,7 @@ from womomine.events import (
     Outcome,
     deduplicate_events,
 )
-from womomine.maneuvers.lane_changes import LaneChangeStage, find_lane_changes
+from womdmine.maneuvers.lane_changes import LaneChangeStage, find_lane_changes
 
 OFFSET = synth.OFFSET
 LEFT_LANE = np.array([[-30.0, OFFSET], [30.0, OFFSET]])

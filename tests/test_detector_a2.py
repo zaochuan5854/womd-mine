@@ -3,13 +3,13 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.detectors import a2
-from womomine.events import EventType, Evidence, IntentSource, Outcome
-from womomine.maneuvers.turns import TurnDirection, find_turns
-from womomine.signals import SignalControl
-from womomine.types import SignalState
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.detectors import a2
+from womdmine.events import EventType, Evidence, IntentSource, Outcome
+from womdmine.maneuvers.turns import TurnDirection, find_turns
+from womdmine.signals import SignalControl
+from womdmine.types import SignalState
 
 
 def _ctx(scn):

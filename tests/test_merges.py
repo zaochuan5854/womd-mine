@@ -5,11 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.maneuvers import merges
-from womomine.maneuvers.merges import MergeStage
-from womomine.types import AgentType, Lane, LaneNeighbor, LaneType, MapData
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.maneuvers import merges
+from womdmine.maneuvers.merges import MergeStage
+from womdmine.types import AgentType, Lane, LaneNeighbor, LaneType, MapData
 
 
 def _lane(

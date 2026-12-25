@@ -5,10 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from womomine import narrow_sections, stationary, synth
-from womomine.context import ScenarioContext
-from womomine.detectors import available_detectors, c1, get_detector
-from womomine.events import EventType, Evidence, Outcome
+from womdmine import narrow_sections, stationary, synth
+from womdmine.context import ScenarioContext
+from womdmine.detectors import available_detectors, c1, get_detector
+from womdmine.events import EventType, Evidence, Outcome
 
 
 def _ctx(scenario) -> ScenarioContext:
@@ -218,7 +218,7 @@ def test_narrow_section_width_and_boundaries_from_profile():
     _add_parked(builder, 0.0, -1.0, track_id=202)
     scenario = builder.build(sdc_index=0, ttp_indices=[0])
     ctx = _ctx(scenario)
-    from womomine import detector_support
+    from womdmine import detector_support
 
     route = detector_support.agent_route_options(ctx, 0)[0].points
     profile = narrow_sections.width_profile(ctx, route, exclude_agent=0)
@@ -268,8 +268,8 @@ def test_stationary_tolerates_tracking_jitter_but_not_motion():
 
 
 def test_stopped_queue_cars_are_not_narrow_walls():
-    from womomine.stationary import is_in_queue
-    from womomine.types import StopSign
+    from womdmine.stationary import is_in_queue
+    from womdmine.types import StopSign
 
     road = synth.build_two_way_road_map(lane_offset=0.9, road_half_width=4.5)
     road.stop_signs = [
@@ -307,7 +307,7 @@ def test_stopped_queue_cars_are_not_narrow_walls():
 
 
 def _narrow_intersection_map(*, intersection: bool):
-    from womomine.types import MapData
+    from womdmine.types import MapData
 
     h = 0.9
     lanes = {

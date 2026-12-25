@@ -1,11 +1,11 @@
 import numpy as np
 import pytest
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.lane_order import neighbours_in_lane
-from womomine.lanes import LaneTrack
-from womomine.types import Lane, LaneNeighbor, LaneType, MapData
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.lane_order import neighbours_in_lane
+from womdmine.lanes import LaneTrack
+from womdmine.types import Lane, LaneNeighbor, LaneType, MapData
 
 
 def _ctx(scn, **kwargs) -> ScenarioContext:

@@ -7,10 +7,10 @@ import pytest
 
 from tests.test_encounter import _cross_encounter, _cross_scene, _ctx
 from tests.test_events import make_event
-from womomine import synth
-from womomine.encounter import assess, build_event
-from womomine.evidence.score import DEFAULT_SCORE_CONFIG
-from womomine.track_quality import jump_steps
+from womdmine import synth
+from womdmine.encounter import assess, build_event
+from womdmine.evidence.score import DEFAULT_SCORE_CONFIG
+from womdmine.track_quality import jump_steps
 
 
 def _straight(speeds: np.ndarray) -> np.ndarray:

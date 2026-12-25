@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-SRC = Path(__file__).resolve().parents[1] / "src" / "womomine"
+SRC = Path(__file__).resolve().parents[1] / "src" / "womdmine"
 
 FACTS = {"maneuvers", "lane_order", "regions"}
 JUDGEMENTS = {"evidence", "encounter", "right_of_way", "detectors"}
 
-# Module (or package) -> womomine modules it must not import.
+# Module (or package) -> womdmine modules it must not import.
 FORBIDDEN: dict[str, set[str]] = {
     "geometry": FACTS | JUDGEMENTS | {"lanes", "signals", "context", "behavior", "events"},
     "kernels": FACTS
@@ -52,7 +52,7 @@ def _imports(path: Path) -> set[str]:
             names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
         else:
             continue
-        found |= {n.split(".")[1] for n in names if n.startswith("womomine.")}
+        found |= {n.split(".")[1] for n in names if n.startswith("womdmine.")}
     return found
 
 
@@ -76,5 +76,5 @@ def test_detectors_do_not_import_each_other() -> None:
             if isinstance(node, ast.ImportFrom) and node.module:
                 parts = node.module.split(".")
                 imported = set(parts[2:3]) | {alias.name for alias in node.names}
-                if parts[:2] == ["womomine", "detectors"]:
+                if parts[:2] == ["womdmine", "detectors"]:
                     assert not imported & (names - {path.stem}), path

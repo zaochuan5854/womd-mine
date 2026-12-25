@@ -1,27 +1,27 @@
-# 盲検評価ツール（`womomine.evaluate`）
+# 盲検評価ツール（`womdmine.evaluate`）
 
 検出器の精度を、判定者に検出器の出力を見せずに測るための道具。評価の判定は**モデルによる判定**であり、人手の正解ではない。報告の冒頭にも必ずそう書く。基準は [eval_criteria.md](eval_criteria.md)、イベント定義は [event_spec.md](event_spec.md) の第3・4章に従う。
 
 ## 1. コマンド
 
-すべて `--seed` を必須で取り、同じ入力・同じ種で同じ出力を書く。出力は `$WOMOMINE_DATA/eval/<name>/` 以下（`--root` でデータ根を上書き可）。`validation` は `run` と同じく `--final-eval` がなければ拒否する。確認は `training` 00000〜00480 で行い、`00500/00600/00700/00800` と `validation*` は見ない。
+すべて `--seed` を必須で取り、同じ入力・同じ種で同じ出力を書く。出力は `$WOMDMINE_DATA/eval/<name>/` 以下（`--root` でデータ根を上書き可）。`validation` は `run` と同じく `--final-eval` がなければ拒否する。確認は `training` 00000〜00480 で行い、`00500/00600/00700/00800` と `validation*` は見ない。
 
 ```bash
-export WOMOMINE_DATA=/home/user/projects/womo_mine/data
+export WOMDMINE_DATA=/home/user/projects/womd_mine/data
 
 # 1. 層化抽出（run の events / near_misses を入力）
-uv run python -m womomine.evaluate sample \
+uv run python -m womdmine.evaluate sample \
   --name <評価名> --run <run名> --split training --shards 0 \
   --type A1 --counts det=100,det_ambiguous=20,near=40,rand_likely=60,rand_rest=30 --seed 42
 
 # 2. 判定者用パック（rater_a / rater_b）と答えの対応表（key/）を作る
-uv run python -m womomine.evaluate pack --name <評価名> --seed 42 [--max-opponents 4]
+uv run python -m womdmine.evaluate pack --name <評価名> --seed 42 [--max-opponents 4]
 
 # 3. 判定用紙の形式検査だけ
-uv run python -m womomine.evaluate score --name <評価名> --seed 42 --check-only
+uv run python -m womdmine.evaluate score --name <評価名> --seed 42 --check-only
 
 # 4. 採点（監査用紙 audit/audit_sheet.jsonl があれば記入済み行を最終判定に使う）
-uv run python -m womomine.evaluate score --name <評価名> --seed 42 \
+uv run python -m womdmine.evaluate score --name <評価名> --seed 42 \
   [--rater-a PATH] [--rater-b PATH] [--audit PATH] \
   [--audit-fraction 0.15] [--audit-min 10] [--bootstrap 2000]
 ```
@@ -31,7 +31,7 @@ uv run python -m womomine.evaluate score --name <評価名> --seed 42 \
 ## 2. 出力の置き場所
 
 ```
-$WOMOMINE_DATA/eval/<name>/
+$WOMDMINE_DATA/eval/<name>/
   key/sample.json          # 層・母集団・抽出率・抽出単位（答え側。パックの外）
   key/key.json             # 判定者番号 <-> 元の事例・相手番号 <-> トラックID の対応表
   pack/rater_a/
@@ -58,7 +58,7 @@ $WOMOMINE_DATA/eval/<name>/
 - `rand_likely`: 上のどちらでもなく、種別ごとの広い母集団にいて、かつ検出器に依存しない緩い近接条件を満たす主体。
 - `rand_rest`: 広い母集団の残り。
 
-広い母集団の条件は `womomine.evaluate.population` に登録式で置き、検出器のコード・閾値は import しない。新しい種別は `register_population("X1", fn)` で足せる（`fn(scenario, subject_index, lane_graph) -> bool`）。初期登録は緩めの条件:
+広い母集団の条件は `womdmine.evaluate.population` に登録式で置き、検出器のコード・閾値は import しない。新しい種別は `register_population("X1", fn)` で足せる（`fn(scenario, subject_index, lane_graph) -> bool`）。初期登録は緩めの条件:
 
 - **A1**: 左へ45度以上向きを変えた主体、または左折の接続を持つレーンで停止・低速（2 m/s 未満が1秒以上）。
 - **A3**: 右左折（45〜150度）した主体、または左右折の接続を持つレーンで停止・低速。

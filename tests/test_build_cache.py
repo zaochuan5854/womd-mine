@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 
 from tests.helpers import make_proto_scenario, write_tfrecord
-from womomine.io import build_cache as bc
-from womomine.io.cache import cache_path, iter_cache, validate_cache
+from womdmine.io import build_cache as bc
+from womdmine.io.cache import cache_path, iter_cache, validate_cache
 
 
 def make_raw_file(root, split: str, shard: int, scenario_ids: list[str]):
@@ -169,7 +169,7 @@ def test_cli_list_shards_and_main_build(tmp_path, monkeypatch, capsys):
     make_raw_file(data, "training", 1, ["cli-a"])
     make_raw_file(data, "training", 2, ["cli-b", "cli-c"])
     monkeypatch.setattr(bc, "NAS_RAW_ROOT", nas)
-    monkeypatch.setenv("WOMOMINE_DATA", str(data))
+    monkeypatch.setenv("WOMDMINE_DATA", str(data))
 
     rc = bc.main(["--split", "training", "--list-shards"])
     assert rc == 0
@@ -235,7 +235,7 @@ def test_cli_list_shards_and_main_build(tmp_path, monkeypatch, capsys):
     # --list-shards with no files prints an empty line and succeeds.
     empty = tmp_path / "empty_data"
     empty.mkdir()
-    monkeypatch.setenv("WOMOMINE_DATA", str(empty))
+    monkeypatch.setenv("WOMDMINE_DATA", str(empty))
     rc = bc.main(["--split", "training", "--list-shards"])
     assert rc == 0
     assert capsys.readouterr().out == "\n"

@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from womomine import run as run_mod
-from womomine import synth
-from womomine.detectors import (
+from womdmine import run as run_mod
+from womdmine import synth
+from womdmine.detectors import (
     available_detectors,
     get_detector,
     load_detectors,
@@ -17,7 +17,7 @@ from womomine.detectors import (
     run_near_misses,
     unregister_detector,
 )
-from womomine.io.cache import cache_path, write_cache
+from womdmine.io.cache import cache_path, write_cache
 
 
 def _make_scenarios_for_shard(split: str, shard: int, scenario_ids: list[str]):
@@ -77,7 +77,7 @@ def test_registry_near_misses_and_dotted_module():
 
 @pytest.fixture()
 def data_root(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("WOMOMINE_DATA", str(tmp_path))
+    monkeypatch.setenv("WOMDMINE_DATA", str(tmp_path))
     return tmp_path
 
 

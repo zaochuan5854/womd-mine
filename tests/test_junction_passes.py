@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.events import IntentSource
-from womomine.lanes import TurnType
-from womomine.maneuvers.junction_passes import (
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.events import IntentSource
+from womdmine.lanes import TurnType
+from womdmine.maneuvers.junction_passes import (
     ApproachControl,
     find_junction_passes,
 )

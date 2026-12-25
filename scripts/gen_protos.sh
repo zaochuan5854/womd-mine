@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-OUT=src/womomine/protos
+OUT=src/womdmine/protos
 rm -rf "${OUT:?}"
 mkdir -p "${OUT}"
 uv run python -m grpc_tools.protoc \

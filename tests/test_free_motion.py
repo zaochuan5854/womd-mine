@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from womomine import free_motion as fm
-from womomine.context import ScenarioContext
-from womomine.types import Agents, AgentType
+from womdmine import free_motion as fm
+from womdmine.context import ScenarioContext
+from womdmine.types import Agents, AgentType
 
 
 def _ctx(

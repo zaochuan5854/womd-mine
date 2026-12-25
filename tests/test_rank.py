@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from womomine import rank, synth
-from womomine.io.cache import cache_path, write_cache
+from womdmine import rank, synth
+from womdmine.io.cache import cache_path, write_cache
 
 
 def _row(
@@ -184,7 +184,7 @@ def test_csv_writing_event_and_scene(tmp_path: Path):
 
 
 def test_cli_table_filters_summary_validation_and_old_run(tmp_path: Path, monkeypatch, capsys):
-    monkeypatch.setenv("WOMOMINE_DATA", str(tmp_path))
+    monkeypatch.setenv("WOMDMINE_DATA", str(tmp_path))
     _write_run(
         tmp_path,
         "r1",
@@ -232,7 +232,7 @@ def test_cli_table_filters_summary_validation_and_old_run(tmp_path: Path, monkey
 
 
 def test_render_ranked_uses_viz_and_names_rank_and_score(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("WOMOMINE_DATA", str(tmp_path))
+    monkeypatch.setenv("WOMDMINE_DATA", str(tmp_path))
     builder = synth.SceneBuilder(
         synth.build_two_lane_road_map(),
         scenario_id="s-render",
@@ -264,7 +264,7 @@ def test_render_ranked_uses_viz_and_names_rank_and_score(tmp_path: Path, monkeyp
 
 
 def test_near_misses_rank_on_the_same_scale_and_skip_unscored(tmp_path: Path, monkeypatch, capsys):
-    monkeypatch.setenv("WOMOMINE_DATA", str(tmp_path))
+    monkeypatch.setenv("WOMDMINE_DATA", str(tmp_path))
     base = tmp_path / "events" / "r1" / "training"
     base.mkdir(parents=True)
     common = {"split": "training", "shard": 3, "type": "A1", "values": {}}

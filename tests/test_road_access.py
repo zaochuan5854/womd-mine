@@ -6,11 +6,11 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from womomine import geometry, synth
-from womomine.context import ScenarioContext
-from womomine.events import IntentSource
-from womomine.maneuvers import road_access
-from womomine.maneuvers.road_access import RoadAccessDirection, RoadAccessKind
+from womdmine import geometry, synth
+from womdmine.context import ScenarioContext
+from womdmine.events import IntentSource
+from womdmine.maneuvers import road_access
+from womdmine.maneuvers.road_access import RoadAccessDirection, RoadAccessKind
 
 
 def _bezier(p0, p1, p2, p3, n=25):
@@ -192,7 +192,7 @@ def test_lane_assignment_gap_is_not_access():
 
 def test_missing_connector_pass_is_not_access():
     # Two collinear lane pieces separated by an unmapped intersection gap.
-    from womomine.types import Lane, LaneType, MapData
+    from womdmine.types import Lane, LaneType, MapData
 
     def lane(lid, x0, x1):
         return Lane(

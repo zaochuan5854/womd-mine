@@ -6,11 +6,11 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from womomine import conflict, evidence, synth
-from womomine.context import ScenarioContext
-from womomine.events import Evidence, Outcome
-from womomine.signals import SignalState, SignalView
-from womomine.types import AgentType, StopSign
+from womdmine import conflict, evidence, synth
+from womdmine.context import ScenarioContext
+from womdmine.events import Evidence, Outcome
+from womdmine.signals import SignalState, SignalView
+from womdmine.types import AgentType, StopSign
 
 REGION = np.array([[8.5, -1.5], [11.5, -1.5], [11.5, 1.5], [8.5, 1.5]], dtype=np.float64)
 
@@ -179,7 +179,7 @@ def test_red_signal_explains_only_before_stop_line():
     assert "signal" not in finding.explanations
 
     # Imputed red alone never explains a stop away.
-    from womomine.types import Signals
+    from womdmine.types import Signals
 
     scn_nosig = replace(
         scn,
@@ -639,7 +639,7 @@ def test_reflection_and_rotation_invariance():
 
 
 def test_summary_gap_metrics_only_bracketing_opponents():
-    from womomine.evidence import OpponentAssessment, PassageInterval
+    from womdmine.evidence import OpponentAssessment, PassageInterval
 
     def mk(opp_id, enter, exit_, evidence=True):
         return OpponentAssessment(

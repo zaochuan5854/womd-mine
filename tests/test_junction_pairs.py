@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from womomine.junction_pairs import is_stop_sign_order
+from womdmine.junction_pairs import is_stop_sign_order
 
 INF = float("inf")
 

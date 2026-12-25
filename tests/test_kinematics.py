@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from womomine import kinematics, synth
-from womomine.types import Agents, AgentType
+from womdmine import kinematics, synth
+from womdmine.types import Agents, AgentType
 
 
 def make_agents(n=1):

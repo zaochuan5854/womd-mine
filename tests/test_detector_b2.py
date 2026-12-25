@@ -7,12 +7,12 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from womomine import geometry, synth
-from womomine.context import ScenarioContext
-from womomine.detectors import b2
-from womomine.events import EventType, Evidence, Outcome
-from womomine.maneuvers import merges
-from womomine.types import Lane, LaneNeighbor, LaneType, MapData
+from womdmine import geometry, synth
+from womdmine.context import ScenarioContext
+from womdmine.detectors import b2
+from womdmine.events import EventType, Evidence, Outcome
+from womdmine.maneuvers import merges
+from womdmine.types import Lane, LaneNeighbor, LaneType, MapData
 
 
 def _ctx(scenario) -> ScenarioContext:
@@ -195,7 +195,7 @@ def test_distant_opponent_without_evidence_is_not_an_event():
 def test_evidence_near_miss_when_pet_just_over_two_seconds():
     # Long downstream lane so both vehicles are still on it when the second
     # one merges; the merge point itself is the same as synth.build_merge_map.
-    from womomine.types import Lane, LaneType, MapData
+    from womdmine.types import Lane, LaneType, MapData
 
     def _lane(lid, points, *, entry=None, exit=None):
         return Lane(

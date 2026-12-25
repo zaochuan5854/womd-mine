@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from womomine import synth
-from womomine.context import ScenarioContext
-from womomine.detectors import a4, a5
-from womomine.events import EventType, IntentSource, Outcome
-from womomine.maneuvers.junction_passes import find_junction_passes
-from womomine.signals import SignalControl
+from womdmine import synth
+from womdmine.context import ScenarioContext
+from womdmine.detectors import a4, a5
+from womdmine.events import EventType, IntentSource, Outcome
+from womdmine.maneuvers.junction_passes import find_junction_passes
+from womdmine.signals import SignalControl
 
 
 def _states(value: int) -> np.ndarray:
@@ -59,7 +59,7 @@ def _ctx(scenario):
 
 
 def test_a5_is_available_detector():
-    from womomine.detectors import available_detectors
+    from womdmine.detectors import available_detectors
 
     assert "a5" in available_detectors()
 

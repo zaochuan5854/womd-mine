@@ -8,7 +8,7 @@ from pathlib import Path
 import google_crc32c
 import numpy as np
 
-from womomine.protos.waymo_open_dataset.protos import map_pb2, scenario_pb2
+from womdmine.protos.waymo_open_dataset.protos import map_pb2, scenario_pb2
 
 N_STEPS = 91
 MASK_DELTA = 0xA282EAD8

@@ -4,13 +4,13 @@ import numpy as np
 import pytest
 
 from tests.helpers import make_proto_scenario, masked_crc32c, write_tfrecord
-from womomine.io.womd import (
+from womdmine.io.womd import (
     TFRecordError,
     WomdFormatError,
     iter_scenarios,
     iter_tfrecord_bytes,
 )
-from womomine.types import AgentType, LaneType
+from womdmine.types import AgentType, LaneType
 
 
 def write_raw_record(fh, payload: bytes, *, length_override: int | None = None) -> None:

@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 from shapely.geometry import Point, Polygon
 
-from womomine import evidence, regions, synth
-from womomine.context import ScenarioContext
-from womomine.types import AgentType
+from womdmine import evidence, regions, synth
+from womdmine.context import ScenarioContext
+from womdmine.types import AgentType
 
 
 def _ctx(scn) -> ScenarioContext:
@@ -481,7 +481,7 @@ def test_brief_shared_road_is_a_join_even_if_the_paths_part_again():
 @pytest.mark.data
 def test_crossing_region_precheck_agrees_with_polygon_on_real_routes():
     """The necessary-condition shortcut must not change any real route-pair answer."""
-    from womomine.io.cache import cache_path, load_scenario
+    from womdmine.io.cache import cache_path, load_scenario
 
     shards = (0, 20)
     for shard in shards:
