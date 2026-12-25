@@ -6,26 +6,23 @@ import numpy as np
 import pytest
 
 from tests.helpers import point_to_polyline_distances
-from womdmine.io import cache as cache_mod
+from womdmine.io.build_cache import raw_file_map
 from womdmine.io.cache import cache_path, iter_cache, load_scenario, validate_cache
 from womdmine.io.womd import iter_scenarios
 
 pytestmark = pytest.mark.data
 
-DEFAULT_DATA = Path("/home/user/projects/womd_mine/data")
-
 
 def find_raw(split: str, shard: int, total: int) -> Path:
+    try:
+        mapping = raw_file_map(split)
+    except ValueError:
+        pytest.skip("WOMDMINE_DATA is not set")
+    path = mapping.get(shard)
     name = f"{split}.tfrecord-{shard:05d}-of-{total:05d}"
-    candidates = [
-        cache_mod.data_root() / "raw" / split / name,
-        DEFAULT_DATA / "raw" / split / name,
-        Path("/mnt/nas_ro") / split / name,
-    ]
-    for path in candidates:
-        if path.exists():
-            return path
-    pytest.skip(f"raw data not available: {name}")
+    if path is None or path.name != name:
+        pytest.skip(f"raw data not available: {name}")
+    return path
 
 
 def test_training_00100_reference_counts():
@@ -127,7 +124,10 @@ def test_built_cache_scale_speed_and_roundtrip_training_00100():
 
 
 def test_built_cache_validation_00060_if_present():
-    cache_file = cache_path("validation", 60)
+    try:
+        cache_file = cache_path("validation", 60)
+    except ValueError:
+        pytest.skip("WOMDMINE_DATA is not set")
     if not cache_file.exists():
         pytest.skip("cache not built for validation shard 00060")
     assert validate_cache(cache_file)

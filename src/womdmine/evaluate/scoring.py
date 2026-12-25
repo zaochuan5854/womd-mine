@@ -29,7 +29,7 @@ from womdmine.evaluate.common import (
     validate_name,
 )
 from womdmine.evaluate.pack import key_path
-from womdmine.io.cache import data_root
+from womdmine.paths import data_root
 
 ANSWER_FIELDS = ("present", "opponents", "outcome", "evidence", "reject_reason")
 DEFAULT_AUDIT_FRACTION = 0.15

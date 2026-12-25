@@ -46,7 +46,7 @@ def test_raw_file_map_local_overrides_nas_and_lists_available(tmp_path, monkeypa
     (nas / "training" / "README.txt").write_text("ignore")
     (nas / "training" / "training.tfrecord-bad-of-10").write_text("ignore")
 
-    monkeypatch.setattr(bc, "NAS_RAW_ROOT", nas)
+    monkeypatch.setenv("WOMDMINE_RAW", str(nas))
     mapping = bc.raw_file_map("training", data)
     assert set(mapping) == {1, 2, 3}
     assert mapping[1] == local_p1
@@ -64,7 +64,7 @@ def test_build_shards_local_override_skip_force_and_rebuild(tmp_path, monkeypatc
     write_tfrecord(
         nas_p1, [make_proto_scenario("nas-wrong", with_map=False).SerializeToString()]
     )
-    monkeypatch.setattr(bc, "NAS_RAW_ROOT", nas)
+    monkeypatch.setenv("WOMDMINE_RAW", str(nas))
 
     results = bc.build_shards(
         "training", [1], nas_workers=1, decode_workers=1, min_free_bytes=0, root=data
@@ -114,7 +114,7 @@ def test_build_shards_parallel_decode_process_pool(tmp_path, monkeypatch):
     nas.mkdir()
     data = tmp_path / "data"
     make_raw_file(data, "training", 2, ["p0", "p1", "p2"])
-    monkeypatch.setattr(bc, "NAS_RAW_ROOT", nas)
+    monkeypatch.setenv("WOMDMINE_RAW", str(nas))
     results = bc.build_shards(
         "training", [2], nas_workers=1, decode_workers=2, min_free_bytes=0, root=data
     )
@@ -129,7 +129,7 @@ def test_build_shards_missing_and_insufficient_space(tmp_path, monkeypatch):
     nas.mkdir()
     data = tmp_path / "data"
     make_raw_file(data, "training", 4, ["x"])
-    monkeypatch.setattr(bc, "NAS_RAW_ROOT", nas)
+    monkeypatch.setenv("WOMDMINE_RAW", str(nas))
 
     with pytest.raises(FileNotFoundError):
         bc.build_shards("training", [4, 99], decode_workers=1, min_free_bytes=0, root=data)
@@ -168,7 +168,7 @@ def test_cli_list_shards_and_main_build(tmp_path, monkeypatch, capsys):
     data = tmp_path / "data"
     make_raw_file(data, "training", 1, ["cli-a"])
     make_raw_file(data, "training", 2, ["cli-b", "cli-c"])
-    monkeypatch.setattr(bc, "NAS_RAW_ROOT", nas)
+    monkeypatch.setenv("WOMDMINE_RAW", str(nas))
     monkeypatch.setenv("WOMDMINE_DATA", str(data))
 
     rc = bc.main(["--split", "training", "--list-shards"])
@@ -247,7 +247,7 @@ def test_build_shards_deduplicates_and_preserves_requested_order(tmp_path, monke
     data = tmp_path / "data"
     make_raw_file(data, "training", 1, ["a"])
     make_raw_file(data, "training", 2, ["b"])
-    monkeypatch.setattr(bc, "NAS_RAW_ROOT", nas)
+    monkeypatch.setenv("WOMDMINE_RAW", str(nas))
     results = bc.build_shards(
         "training",
         [2, 1],

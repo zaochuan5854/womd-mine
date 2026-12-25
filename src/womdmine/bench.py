@@ -33,7 +33,8 @@ from womdmine import geometry, kinematics
 from womdmine.context import ScenarioContext
 from womdmine.detectors import get_detector, run_detect, run_near_misses
 from womdmine.io.build_cache import parse_shard_spec
-from womdmine.io.cache import cache_path, data_root, load_scenario
+from womdmine.io.cache import cache_path, load_scenario
+from womdmine.paths import data_root
 from womdmine.signals import load_imputed_signals
 
 DEFAULT_DETECTORS = "a1,a3,b2"

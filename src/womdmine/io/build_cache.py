@@ -6,7 +6,7 @@ Usage:
     uv run python -m womdmine.io.build_cache --split training --list-shards
 
 Local raw files under ``$WOMDMINE_DATA/raw/<split>/`` take precedence over the
-read-only NAS copy under ``/mnt/nas_ro/<split>/``. At most ``--nas-workers``
+read-only root under ``$WOMDMINE_RAW/<split>/``. At most ``--nas-workers``
 (default 2) shards are read from disk concurrently; protobuf decoding and cache
 encoding run in a process pool (``--decode-workers``). Existing healthy caches
 are skipped. Building stops with an error if free space would fall below the
@@ -32,14 +32,13 @@ from womdmine.io.cache import (
     CONFIG,
     CacheConfig,
     cache_path,
-    data_root,
     encode_scene,
     validate_cache,
     write_cache_payloads,
 )
 from womdmine.io.womd import decode_scenario, iter_tfrecord_bytes
+from womdmine.paths import data_root, raw_root
 
-NAS_RAW_ROOT = Path("/mnt/nas_ro")
 DEFAULT_MIN_FREE_BYTES = 15 * 1024**3
 DEFAULT_NAS_WORKERS = 2
 # Conservative cache-size estimate relative to raw TFRecord size for pre-checks.
@@ -87,9 +86,11 @@ def raw_file_map(split: str, root: str | Path | None = None) -> dict[int, Path]:
     """Map available shard number -> raw TFRecord path, local overriding NAS."""
     base = Path(root) if root is not None else data_root()
     files = _scan_raw_dir(base / "raw" / split, split)
-    nas_files = _scan_raw_dir(NAS_RAW_ROOT / split, split)
-    for shard, path in nas_files.items():
-        files.setdefault(shard, path)
+    external = raw_root()
+    if external is not None:
+        external_files = _scan_raw_dir(external / split, split)
+        for shard, path in external_files.items():
+            files.setdefault(shard, path)
     return files
 
 

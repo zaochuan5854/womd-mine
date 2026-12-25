@@ -35,6 +35,7 @@ from womdmine.lane_order import (
 from womdmine.lane_paths import LanePath, lane_path
 from womdmine.maneuvers import lane_changes
 from womdmine.maneuvers.lane_changes import _LaneChangeDetector
+from womdmine.paths import data_root
 from womdmine.speed_phases import _prefixes, _solve_continuous_spline
 from womdmine.types import AgentType
 
@@ -224,11 +225,13 @@ def _ref_leader_masks(
 
 
 def _real_scenes(count: int = 2):
-    from womdmine.io.cache import data_root
-
-    if not cache_path("training", 0, data_root()).exists():
+    try:
+        root = data_root()
+    except ValueError:
+        pytest.skip("WOMDMINE_DATA is not set")
+    if not cache_path("training", 0, root).exists():
         pytest.skip("training cache shard 0 not available")
-    return [load_scenario("training", 0, idx, root=data_root()) for idx in range(count)]
+    return [load_scenario("training", 0, idx, root=root) for idx in range(count)]
 
 
 def _real_context(scn):

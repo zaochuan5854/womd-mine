@@ -28,7 +28,8 @@ from typing import Any
 import numpy as np
 
 from womdmine.io.build_cache import parse_shard_spec
-from womdmine.io.cache import cache_path, data_root, iter_cache
+from womdmine.io.cache import cache_path, iter_cache
+from womdmine.paths import data_root
 
 EVENT_COLUMNS = (
     "rank",

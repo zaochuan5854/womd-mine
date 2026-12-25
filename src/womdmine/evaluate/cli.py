@@ -24,7 +24,7 @@ from womdmine.evaluate.scoring import (
     score,
 )
 from womdmine.io.build_cache import parse_shard_spec
-from womdmine.io.cache import data_root
+from womdmine.paths import data_root
 
 
 def _parse_counts(tokens: list[str] | None) -> dict[str, int] | None:

@@ -48,7 +48,8 @@ from womdmine.detectors import (
 )
 from womdmine.events import Event, NearMiss, deduplicate_events
 from womdmine.io.build_cache import parse_shard_spec
-from womdmine.io.cache import _open_layout, cache_path, data_root, load_scenario
+from womdmine.io.cache import _open_layout, cache_path, load_scenario
+from womdmine.paths import data_root
 from womdmine.signals import ensure_signal_caches, load_imputed_signals
 
 _CONFIG_MODULES = (

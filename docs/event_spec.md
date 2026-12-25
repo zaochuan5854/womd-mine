@@ -2,7 +2,7 @@
 
 版: 1.13（2026-12-25）
 用途: 非商用
-対象データ: Waymo Open Motion Dataset v1.3.1（`/mnt/nas_ro`、読み取り専用）
+対象データ: Waymo Open Motion Dataset v1.3.1（`$WOMDMINE_RAW`、読み取り専用）
 
 ## 1. 目標
 

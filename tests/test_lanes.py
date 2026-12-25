@@ -402,7 +402,10 @@ def test_future_paths_observed_lane_straight_and_truncation():
 def test_real_cached_training_smoke():
     from womdmine.io.cache import cache_path, load_scenario
 
-    p = cache_path("training", 0)
+    try:
+        p = cache_path("training", 0)
+    except ValueError:
+        pytest.skip("WOMDMINE_DATA is not set")
     if not p.exists():
         pytest.skip("training cache shard 00000 not available")
     scn = load_scenario("training", 0, 0)

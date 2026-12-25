@@ -39,7 +39,8 @@ import google_crc32c
 import numpy as np
 import zstandard as zstd
 
-from womdmine.io.cache import cache_path, data_root, iter_cache
+from womdmine.io.cache import cache_path, iter_cache
+from womdmine.paths import data_root
 from womdmine.protos.waymo_open_dataset.protos import scenario_pb2
 from womdmine.types import Scenario, SignalState
 

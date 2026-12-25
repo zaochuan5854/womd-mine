@@ -41,8 +41,9 @@ from womdmine.evaluate.population import (
     LIKELY_RULES,
     get_population_rule,
 )
-from womdmine.io.cache import cache_path, data_root, iter_cache
+from womdmine.io.cache import cache_path, iter_cache
 from womdmine.lanes import LaneGraph
+from womdmine.paths import data_root
 from womdmine.types import subject_indices
 
 STRATA = ("det", "det_ambiguous", "near", "rand_likely", "rand_rest")

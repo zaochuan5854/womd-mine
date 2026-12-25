@@ -37,6 +37,7 @@ from pathlib import Path
 import numpy as np
 import zstandard as zstd
 
+from womdmine.paths import data_root as _data_root
 from womdmine.types import (
     Agents,
     Lane,
@@ -55,7 +56,6 @@ SCENE_MAGIC = b"SCN1"
 CACHE_VERSION = 1
 N_STEPS = 91
 
-DEFAULT_DATA_ROOT = "/home/user/projects/womd_mine/data"
 
 
 @dataclass(frozen=True)
@@ -81,13 +81,8 @@ class CacheError(ValueError):
     """Raised for corrupt, truncated, or unsupported cache files."""
 
 
-def data_root() -> Path:
-    """Root directory for writable work data (``$WOMDMINE_DATA``)."""
-    return Path(os.environ.get("WOMDMINE_DATA", DEFAULT_DATA_ROOT))
-
-
 def cache_path(split: str, shard: int, root: str | Path | None = None) -> Path:
-    base = Path(root) if root is not None else data_root()
+    base = Path(root) if root is not None else _data_root()
     return base / "cache" / split / f"{int(shard):05d}.wmc"
 
 

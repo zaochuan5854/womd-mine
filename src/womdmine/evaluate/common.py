@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from womdmine.io.cache import data_root
+from womdmine.paths import data_root
 
 VALID_SPLITS = ("training", "validation", "validation_interactive")
 

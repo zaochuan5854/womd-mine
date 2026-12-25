@@ -8,7 +8,8 @@ import pytest
 
 from tests.helpers import write_tfrecord
 from womdmine import synth
-from womdmine.io.cache import data_root, load_scenario, write_cache
+from womdmine.io.cache import load_scenario, write_cache
+from womdmine.paths import data_root
 from womdmine.protos.waymo_open_dataset.protos import scenario_pb2
 from womdmine.signals import (
     SIGNAL_CACHE_SUFFIX,
@@ -291,7 +292,10 @@ def test_classify_from_view_uses_recorded_imputed_and_other_lane(tmp_path):
 
 @pytest.mark.data
 def test_real_validation_00060_signal_reading():
-    root = data_root()
+    try:
+        root = data_root()
+    except ValueError:
+        pytest.skip("WOMDMINE_DATA is not set")
     zip_path = signal_zip_path("validation", root)
     cache_wmc = root / "cache" / "validation" / "00060.wmc"
     if not zip_path.exists() or not cache_wmc.exists():
@@ -314,7 +318,10 @@ def test_real_validation_00060_signal_reading():
 
 @pytest.mark.data
 def test_real_training_00000_signal_cache_if_present():
-    root = data_root()
+    try:
+        root = data_root()
+    except ValueError:
+        pytest.skip("WOMDMINE_DATA is not set")
     if not signal_cache_path("training", 0, root).exists():
         pytest.skip("training 00000 signal cache not built")
     imputed = load_imputed_signals("training", 0, root)

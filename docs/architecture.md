@@ -13,13 +13,14 @@
 
 | 内容 | 場所 |
 |---|---|
-| 元データ（読み取り専用） | `/mnt/nas_ro/{training,validation,validation_interactive}` |
-| 作業データの根 | 環境変数 `WOMDMINE_DATA`。既定は `/home/user/projects/womd_mine/data` |
+| 元データ（読み取り専用） | 環境変数 `WOMDMINE_RAW` の `<split>/<split>.tfrecord-...`。未設定なら `$WOMDMINE_DATA/raw` だけを探す |
+| 作業データの根 | 環境変数 `WOMDMINE_DATA`。未設定ならエラー。既定値は持たない |
 | 圧縮保存 | `$WOMDMINE_DATA/cache/<split>/<shard番号5桁>.wmc` |
 | 信号補正データ | `$WOMDMINE_DATA/signals/<split>/` |
 | 検出結果 | `$WOMDMINE_DATA/events/<実行名>/<split>/<shard番号5桁>.jsonl` |
 | 評価 | `$WOMDMINE_DATA/eval/<評価名>/` |
 
+- 設定はプロジェクト直下の `.env` に書く（`.env` はGitに入れない）。`.env.example` を写して使う。環境変数を先に読み、空の値は未設定と同じに扱う。相対パスはプロジェクト直下から解釈し、`~` は展開する。設定を読むのは `paths` だけ。
 - `data/` はGitに入れない。WOMD由来のデータや画像もコミットしない。
 - キャッシュは1シーン平均約30 KB（実測）。全データでも約10 GBの見込みで、すべてローカルに置ける。
 - ローカルの空きは約63 GB。`$WOMDMINE_DATA` の合計は40 GB以下とし、常に15 GB以上の空きを残す。
@@ -97,6 +98,7 @@ class Scenario:
 
 | モジュール | 公開するもの | 担当 |
 |---|---|---|
+| `paths` | `data_root() -> Path`、`raw_root() -> Path \| None` | T1 |
 | `io.womd` | `iter_scenarios(path, split, shard) -> Iterator[Scenario]` | T1 |
 | `io.cache` | `write_cache(scenarios, path)`、`iter_cache(path)`、`load_scenario(split, shard, index)` | T1 |
 | `synth` | 人工シーンの生成 | T1 |

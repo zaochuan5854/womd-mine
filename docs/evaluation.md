@@ -6,8 +6,10 @@
 
 すべて `--seed` を必須で取り、同じ入力・同じ種で同じ出力を書く。出力は `$WOMDMINE_DATA/eval/<name>/` 以下（`--root` でデータ根を上書き可）。`validation` は `run` と同じく `--final-eval` がなければ拒否する。確認は `training` 00000〜00480 で行い、`00500/00600/00700/00800` と `validation*` は見ない。
 
+`.env.example` を `.env` に写し、`WOMDMINE_DATA` を設定する。環境変数で渡してもよい。
+
 ```bash
-export WOMDMINE_DATA=/home/user/projects/womd_mine/data
+export WOMDMINE_DATA=/path/to/womdmine_data
 
 # 1. 層化抽出（run の events / near_misses を入力）
 uv run python -m womdmine.evaluate sample \

@@ -484,6 +484,10 @@ def test_crossing_region_precheck_agrees_with_polygon_on_real_routes():
     from womdmine.io.cache import cache_path, load_scenario
 
     shards = (0, 20)
+    try:
+        cache_path("training", shards[0])
+    except ValueError:
+        pytest.skip("WOMDMINE_DATA is not set")
     for shard in shards:
         if not cache_path("training", shard).exists():
             pytest.skip(f"training cache shard {shard:05d} not available")

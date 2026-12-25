@@ -24,7 +24,8 @@ from womdmine.evaluate.common import (
     validate_name,
 )
 from womdmine.evaluate.sampling import sample_manifest_path
-from womdmine.io.cache import data_root, load_scenario
+from womdmine.io.cache import load_scenario
+from womdmine.paths import data_root
 from womdmine.signals import load_imputed_signals
 
 RATER_NAMES = ("a", "b")
